@@ -1,0 +1,8 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <Description>Per-user isolated SQLite medical vault and control-plane onboarding allowlist persistence.</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\AiMedical.Domain\AiMedical.Domain.csproj" />
+  </ItemGroup>
+</Project>

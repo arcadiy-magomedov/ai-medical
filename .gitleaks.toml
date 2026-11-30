@@ -1,0 +1,58 @@
+title = "ai-medical Secret & PHI Detection Policy"
+
+[extend]
+useDefault = true
+
+[[rules]]
+id = "telegram-bot-api-token"
+description = "Telegram Bot API Token"
+regex = '''\b[0-9]{8,10}:[A-Za-z0-9_-]{35}\b'''
+keywords = ["telegram", "bot", ":"]
+tags = ["secret", "telegram"]
+
+[[rules]]
+id = "github-fine-grained-or-classic-token"
+description = "GitHub Personal Access or OAuth Token"
+regex = '''\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36,255}\b|\bgithub_pat_[A-Za-z0-9_]{80,255}\b'''
+tags = ["secret", "github"]
+
+[[rules]]
+id = "sqlite-encryption-key-assignment"
+description = "Hardcoded SQLite / SQLCipher Encryption Key"
+regex = '''(?i)(?:pragma\s+key|sqlcipher[_\s-]*key|db[_\s-]*encryption[_\s-]*key)\s*[:=]\s*['"][^'"]{12,}['"]'''
+tags = ["secret", "database"]
+
+[[rules]]
+id = "prohibited-medical-or-db-artifact"
+description = "Prohibited clinical PDF, FHIR bundle, SQLite database, secret config, or private key file outside synthetic test fixtures"
+path = '''(?i)(?:\.(?:pdf|dcm|dicom|hl7|fhir\.json|db|db-wal|db-shm|db-journal|sqlite|sqlite3|pfx|p12|pem|key|kdbx)|\.sqlite-[A-Za-z0-9_-]+|(?:^|/)(?:\.env(?:\..+)?|secrets\.json|appsettings(?:\.[^/]+)?\.local\.json))$'''
+tags = ["phi", "artifact"]
+  [rules.allowlist]
+  description = "Allow synthetic test fixtures and .env.example template"
+  paths = [
+    '''^tests/fixtures/synthetic/''',
+    '''(?:^|/)\.env\.example$'''
+  ]
+
+[[rules]]
+id = "czech-rodne-cislo-phi"
+description = "Potential Czech National Identifier (Rodne cislo, including post-2004 +20/+70 month codes) PHI pattern"
+regex = '''\b[0-9]{2}(?:0[1-9]|1[0-2]|2[1-9]|3[0-2]|5[1-9]|6[0-2]|7[1-9]|8[0-2])(?:0[1-9]|[12][0-9]|3[01])\s*/\s*[0-9]{3,4}\b'''
+tags = ["phi", "identifier"]
+
+[[rules]]
+id = "czech-labeled-national-id-phi"
+description = "Potential slashless Czech National or Health Insurance Identifier PHI pattern"
+regex = '''(?i)(?:rodn[eé]\s*[cč][ií]slo|\br[cč]\s*[:=]|[cč][ií]slo\s*poji[sš]t[eě]nce)\s*[:=]?\s*[0-9]{9,10}\b'''
+tags = ["phi", "identifier"]
+
+[allowlist]
+description = "Allow synthetic test fixtures and placeholder documentation examples (serial /0000 is never issued in Czech civil registry)"
+paths = [
+  '''^tests/fixtures/synthetic/''',
+  '''^\.gitleaks\.toml$'''
+]
+regexes = [
+  '''000000000:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA''',
+  '''\b[0-9]{6}\s*/\s*0000\b'''
+]

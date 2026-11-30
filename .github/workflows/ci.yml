@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  DOTNET_NOLOGO: "true"
+  DOTNET_SKIP_FIRST_TIME_EXPERIENCE: "true"
+  DOTNET_CLI_TELEMETRY_OPTOUT: "true"
+
+jobs:
+  build-lint-test:
+    name: Build, Analyze, Format & Test (.NET 10)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup .NET 10 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: Setup Node.js (for Squad health validation)
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Validate Squad health
+        run: npx --yes @bradygaster/squad-cli@2.0.0 health
+
+      - name: Restore dependencies (with NuGet vulnerability audit)
+        run: dotnet restore AiMedical.slnx
+
+      - name: Verify code formatting & style (.editorconfig)
+        run: dotnet format AiMedical.slnx --verify-no-changes --no-restore
+
+      - name: Build with all analyzers (-warnaserror)
+        run: dotnet build AiMedical.slnx --configuration Release --no-restore -warnaserror -p:ContinuousIntegrationBuild=true
+
+      - name: Run architecture & unit tests
+        run: dotnet test --solution AiMedical.slnx --configuration Release --no-build

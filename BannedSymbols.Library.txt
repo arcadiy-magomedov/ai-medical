@@ -1,0 +1,2 @@
+# Prevent accidental PHI leakage to raw console output outside AiMedical.Cli; use structured redacted ILogger
+T:System.Console;Do not write to System.Console outside AiMedical.Cli; use structured redacted ILogger.

@@ -1,0 +1,8 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <Description>Deterministic C# clinical calculators, pediatric/adult reference range evaluators, and longitudinal trend math.</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\AiMedical.Domain\AiMedical.Domain.csproj" />
+  </ItemGroup>
+</Project>

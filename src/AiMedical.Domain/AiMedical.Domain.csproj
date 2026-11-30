@@ -1,0 +1,5 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <Description>Core clinical domain primitives, patient/dependant contracts, and LOINC/RxNorm value types.</Description>
+  </PropertyGroup>
+</Project>

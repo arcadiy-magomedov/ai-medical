@@ -1,0 +1,8 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <Description>Authoritative clinical evidence retrieval contracts and citation-grounding models.</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\AiMedical.Domain\AiMedical.Domain.csproj" />
+  </ItemGroup>
+</Project>

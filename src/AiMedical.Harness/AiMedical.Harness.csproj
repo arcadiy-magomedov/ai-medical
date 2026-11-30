@@ -1,0 +1,10 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <Description>Multi-specialist Copilot SDK medical harness, language-mirroring router, entailment verifier, and safety gates.</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\AiMedical.ClinicalEngine\AiMedical.ClinicalEngine.csproj" />
+    <ProjectReference Include="..\AiMedical.Domain\AiMedical.Domain.csproj" />
+    <ProjectReference Include="..\AiMedical.Grounding\AiMedical.Grounding.csproj" />
+  </ItemGroup>
+</Project>

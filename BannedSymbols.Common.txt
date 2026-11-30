@@ -1,0 +1,12 @@
+# Ban non-cryptographic randomness (use System.Security.Cryptography.RandomNumberGenerator for tokens/OTPs)
+T:System.Random;Use System.Security.Cryptography.RandomNumberGenerator instead of System.Random.
+
+# Ban ambient wall-clock calls (inject System.TimeProvider for deterministic clinical & longitudinal calculations)
+P:System.DateTime.Now;Inject System.TimeProvider instead of calling DateTime.Now directly.
+P:System.DateTime.UtcNow;Inject System.TimeProvider instead of calling DateTime.UtcNow directly.
+P:System.DateTime.Today;Inject System.TimeProvider instead of calling DateTime.Today directly.
+P:System.DateTimeOffset.Now;Inject System.TimeProvider instead of calling DateTimeOffset.Now directly.
+P:System.DateTimeOffset.UtcNow;Inject System.TimeProvider instead of calling DateTimeOffset.UtcNow directly.
+
+# Ban arbitrary OS child-process spawning across all application and library projects
+T:System.Diagnostics.Process;Do not spawn OS processes from application or library assemblies.

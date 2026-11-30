@@ -1,0 +1,69 @@
+#!/usr/bin/env sh
+set -eu
+
+echo "[guard] Running pre-commit PHI, secret, and repository hygiene checks..."
+
+staged_files=$(git diff --cached --name-only --diff-filter=ACMR)
+if [ -z "$staged_files" ]; then
+  exit 0
+fi
+
+# 1. Block prohibited PHI documents, SQLite databases, local secret overrides, and private key files
+prohibited=$(printf '%s\n' "$staged_files" | grep -E -i '\.(pdf|dcm|dicom|hl7|fhir\.json|db|db-wal|db-shm|db-journal|sqlite|sqlite3|pfx|p12|pem|key|kdbx)$|\.sqlite-[A-Za-z0-9_-]+$|(^|/)(\.env(\..+)?|secrets\.json|appsettings(\.[^/]+)?\.local\.json)$' | grep -E -v '(^|/)\.env\.example$|^tests/fixtures/synthetic/' || true)
+if [ -n "$prohibited" ]; then
+  echo "[guard] BLOCKED: Prohibited PHI/database/secret file(s) staged:" >&2
+  printf '  - %s\n' $prohibited >&2
+  exit 1
+fi
+
+# 2. Scan staged added lines for high-confidence secret & PHI patterns (zero external dependencies)
+added_lines=$(git diff --cached -U0 -- . ':(exclude).gitleaks.toml' ':(exclude).githooks/pre-commit' ':(exclude)eng/scripts/verify-repo-guards.ps1' | grep -E '^\+[^+]' || true)
+if [ -n "$added_lines" ]; then
+  # Telegram bot token (per-match check so documented placeholder never masks a real token on the same line)
+  tg_hit=$(printf '%s\n' "$added_lines" | grep -oE '[0-9]{8,10}:[A-Za-z0-9_-]{35}' | grep -Ev '^000000000:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA$' || true)
+  if [ -n "$tg_hit" ]; then
+    echo "[guard] BLOCKED: Potential Telegram Bot API token detected in staged diff." >&2
+    exit 1
+  fi
+
+  # GitHub / LLM / Cloud API keys & hardcoded SQLCipher keys
+  key_hit=$(printf '%s\n' "$added_lines" | grep -E '(ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{80,}|sk-(proj-|ant-)?[A-Za-z0-9_-]{24,}|AKIA[0-9A-Z]{16}' || true)
+  sqlkey_hit=$(printf '%s\n' "$added_lines" | grep -E -i '(pragma[[:space:]]+key|sqlcipher[_[:space:]-]*key|db[_[:space:]-]*encryption[_[:space:]-]*key)[[:space:]]*[:=][[:space:]]*['"'"'"][^'"'"'"]{12,}['"'"'"]' || true)
+  if [ -n "$key_hit" ] || [ -n "$sqlkey_hit" ]; then
+    echo "[guard] BLOCKED: Potential API token or database encryption key detected in staged diff." >&2
+    exit 1
+  fi
+
+  # Multi-line PEM / OpenSSH private key block check (ignores bare header text in markdown docs without base64 body)
+  if printf '%s\n' "$added_lines" | grep -qE -e '-----BEGIN (RSA |EC |OPENSSH |ENCRYPTED )?PRIVATE KEY-----'; then
+    for f in $staged_files; do
+      case "$f" in
+        .gitleaks.toml|.githooks/pre-commit|eng/scripts/verify-repo-guards.ps1) continue ;;
+      esac
+      if git show ":$f" 2>/dev/null | awk '
+        /-----BEGIN (RSA |EC |OPENSSH |ENCRYPTED )?PRIVATE KEY-----/ { in_pem=1; next }
+        in_pem && /^[A-Za-z0-9+\/=]{32,}\r?$/ { found=1; exit 0 }
+        { in_pem=0 }
+        END { exit(found ? 0 : 1) }
+      '; then
+        echo "[guard] BLOCKED: Private key PEM block detected in staged file: $f" >&2
+        exit 1
+      fi
+    done
+  fi
+
+  # Czech Rodne cislo (including post-2004 +20/+70 month codes; /0000 serial is synthetic-only) & labeled slashless ID check
+  rc_hit=$(printf '%s\n' "$added_lines" | grep -oE '\b[0-9]{2}(0[1-9]|1[0-2]|2[1-9]|3[0-2]|5[1-9]|6[0-2]|7[1-9]|8[0-2])(0[1-9]|[12][0-9]|3[01])[[:space:]]*/[[:space:]]*[0-9]{3,4}\b' | grep -Ev '^[0-9]{6}[[:space:]]*/[[:space:]]*0000$' || true)
+  rc_labeled_hit=$(printf '%s\n' "$added_lines" | grep -E -i '(rodn[eé][[:space:]]*[cč][ií]slo|\br[cč][[:space:]]*[:=]|[cč][ií]slo[[:space:]]*poji[sš]t[eě]nce)[[:space:]]*[:=]?[[:space:]]*[0-9]{9,10}\b' || true)
+  if [ -n "$rc_hit" ] || [ -n "$rc_labeled_hit" ]; then
+    echo "[guard] BLOCKED: Potential national ID (Rodne cislo) PHI pattern detected in staged diff." >&2
+    exit 1
+  fi
+fi
+
+# 3. Run gitleaks if installed locally
+if command -v gitleaks >/dev/null 2>&1; then
+  gitleaks protect --staged --redact --config .gitleaks.toml
+fi
+
+echo "[guard] Pre-commit secret & PHI checks passed."

@@ -1,0 +1,28 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <Description>Architecture boundary and repository PHI/secret guardrail tests.</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="coverlet.collector">
+      <PrivateAssets>all</PrivateAssets>
+      <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
+    </PackageReference>
+    <PackageReference Include="Microsoft.NET.Test.Sdk" />
+    <PackageReference Include="NetArchTest.Rules" />
+    <PackageReference Include="xunit.runner.visualstudio">
+      <PrivateAssets>all</PrivateAssets>
+      <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
+    </PackageReference>
+    <PackageReference Include="xunit.v3" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\AiMedical.Bot.Host\AiMedical.Bot.Host.csproj" />
+    <ProjectReference Include="..\..\src\AiMedical.Cli\AiMedical.Cli.csproj" />
+    <ProjectReference Include="..\..\src\AiMedical.ClinicalEngine\AiMedical.ClinicalEngine.csproj" />
+    <ProjectReference Include="..\..\src\AiMedical.Domain\AiMedical.Domain.csproj" />
+    <ProjectReference Include="..\..\src\AiMedical.Grounding\AiMedical.Grounding.csproj" />
+    <ProjectReference Include="..\..\src\AiMedical.Harness\AiMedical.Harness.csproj" />
+    <ProjectReference Include="..\..\src\AiMedical.Storage\AiMedical.Storage.csproj" />
+  </ItemGroup>
+</Project>

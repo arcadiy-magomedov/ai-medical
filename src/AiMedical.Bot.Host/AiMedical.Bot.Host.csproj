@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <Description>Zero-inbound-port Telegram Bot worker host using outbound HTTPS long-polling.</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="AiMedical.Architecture.Tests" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\AiMedical.Domain\AiMedical.Domain.csproj" />
+    <ProjectReference Include="..\AiMedical.Harness\AiMedical.Harness.csproj" />
+    <ProjectReference Include="..\AiMedical.Storage\AiMedical.Storage.csproj" />
+  </ItemGroup>
+</Project>

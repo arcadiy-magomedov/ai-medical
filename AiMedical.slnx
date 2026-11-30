@@ -1,0 +1,26 @@
+<Solution>
+  <Folder Name="/eng/">
+    <File Path=".editorconfig" />
+    <File Path=".env.example" />
+    <File Path=".gitleaks.toml" />
+    <File Path="BannedSymbols.Common.txt" />
+    <File Path="BannedSymbols.Library.txt" />
+    <File Path="Directory.Build.props" />
+    <File Path="Directory.Build.targets" />
+    <File Path="Directory.Packages.props" />
+    <File Path="global.json" />
+  </Folder>
+  <Folder Name="/src/">
+    <Project Path="src/AiMedical.Domain/AiMedical.Domain.csproj" />
+    <Project Path="src/AiMedical.ClinicalEngine/AiMedical.ClinicalEngine.csproj" />
+    <Project Path="src/AiMedical.Grounding/AiMedical.Grounding.csproj" />
+    <Project Path="src/AiMedical.Storage/AiMedical.Storage.csproj" />
+    <Project Path="src/AiMedical.Harness/AiMedical.Harness.csproj" />
+    <Project Path="src/AiMedical.Bot.Host/AiMedical.Bot.Host.csproj" />
+    <Project Path="src/AiMedical.Cli/AiMedical.Cli.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/AiMedical.Architecture.Tests/AiMedical.Architecture.Tests.csproj" />
+    <Project Path="tests/AiMedical.UnitTests/AiMedical.UnitTests.csproj" />
+  </Folder>
+</Solution>
