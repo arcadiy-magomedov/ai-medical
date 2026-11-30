@@ -1,0 +1,74 @@
+# Squad: ignore runtime state (logs, inbox, sessions)
+# Note: .squad/casting/* is identity and MUST be committed to main, not ignored
+.squad/orchestration-log/
+.squad/log/
+.squad/decisions/inbox/
+.squad/sessions/
+.squad/.scratch/
+.squad/.cache/
+# Squad: SubSquad activation file (local to this machine)
+.squad-workstream
+
+# =============================================================================
+# CRITICAL: Personal Health Information (PHI), Clinical PDFs & Per-User Vaults
+# =============================================================================
+*.pdf
+*.PDF
+*.dcm
+*.dicom
+*.hl7
+*.fhir.json
+!tests/fixtures/synthetic/**/*.pdf
+!tests/fixtures/synthetic/**/*.fhir.json
+
+data/
+users/
+vault/
+!.squad/agents/data/
+!.squad/agents/data/**
+*.db
+*.db-shm
+*.db-wal
+*.db-journal
+*.sqlite
+*.sqlite3
+*.sqlite-*
+
+# =============================================================================
+# Secrets, Keys & Local Overrides
+# =============================================================================
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.pfx
+*.p12
+*.kdbx
+appsettings.Local.json
+appsettings.*.local.json
+secrets.json
+
+# =============================================================================
+# .NET Build, Test, Analyzer & IDE Artifacts
+# =============================================================================
+[Bb]in/
+[Oo]bj/
+[Aa]rtifacts/
+[Ll]og/
+[Ll]ogs/
+[Tt]est[Rr]esults/
+coverage/
+*.binlog
+*.nupkg
+*.snupkg
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+.vs/
+.idea/
+project.lock.json
+project.fragment.lock.json
+
+.squad/backend/
