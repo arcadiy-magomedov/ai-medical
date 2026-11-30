@@ -74,6 +74,43 @@
      - Inclusive terminology (`allowlist`/`blocklist`, `validation`/`smoke test`) and generic non-personal example paths (`/srv/aimed`, `C:\ProgramData\AiMedical`) across all docs.
 - **Why:** Eliminates every cross-spec and `.csproj`/`NetArchTest` contradiction identified by `reviewer` and `Rai` before Phase 1 coding starts.
 
+### 2026-11-30T13:16:57.055+01:00: ADR-008 — Pluggable LLM Inference Backends (Copilot Subscription, OpenAI-Compatible & Azure AI Foundry)
+- **By:** Arkady Magomedov & Squad
+- **What:** `AiMedical.Harness` supports three configurable LLM backend modes via `Microsoft.Copilot.SDK` v2 `CreateSessionOptions` (`AIMED__INFERENCE__MODE`):
+  1. `copilot` (default): GitHub Copilot subscription (`GitHub.Capi.Enabled = true`).
+  2. `openai_compatible`: Sets `GitHub.Capi.Enabled = false` and configures `SessionInferenceOptions` (`NamedProviderConfig` with `Type = "openai"`, `BaseUrl`, optional `ApiKey` or `BearerToken`, `WireApi = "completions" | "responses"`) for OpenAI, LiteLLM, vLLM, Ollama, Foundry Local, OpenRouter, etc.
+  3. `azure_foundry`: Sets `GitHub.Capi.Enabled = false` and supports both Azure AI Foundry's OpenAI-compatible v1 route (`Type = "openai"`, `BaseUrl = "https://<resource>.openai.azure.com/openai/v1/"` or Foundry `/models` v1 endpoint, `WireApi = "responses" | "completions"`) and native Azure/Foundry project URLs (`Type = "azure"`, `BaseUrl = "https://<host>/api/projects/<project>"`, optional `Azure.ApiVersion`), authenticating via **keyless Microsoft Entra ID** (`BearerTokenProvider` + `Azure.Identity` `DefaultAzureCredential` on scope `https://ai.azure.com/.default`) or `ApiKey`.
+  - `Inference.Providers` supports distinct `primary` and `verifier` named providers/models so cross-model `OnAgentStop` entailment verification works across all backend modes. Pin `Azure.Core` and `Azure.Identity` in `Directory.Packages.props`.
+- **Why:** Allows running the full medical and trainer harnesses on GitHub Copilot, self-hosted/third-party OpenAI-compatible endpoints, or enterprise Azure AI Foundry deployments without rewriting agent, tool, elicitation, or hook orchestration.
+
+### 2026-11-30T13:16:57.055+01:00: ADR-009 — Personal Trainer Dedicated Forum Topic, Training Diary & Read-Only Medical Safety Context
+- **By:** Arkady Magomedov & Squad
+- **What:**
+  1. **Dedicated Forum Topic (`control.db.topic_patient_routes`):** Add `topic_purpose TEXT NOT NULL DEFAULT 'clinical' CHECK (topic_purpose IN ('clinical', 'personal_trainer'))` with `UNIQUE (user_id, patient_id, topic_purpose)`. `/trainer start` creates/focuses a dedicated Forum Topic (`🏋️ Personal Trainer — <PatientName>`) in the same private bot chat with its own isolated `CopilotSession` (`session_purpose` `'clinical' | 'personal_trainer'` in `medical.db.copilot_sessions`).
+  2. **Training Diary Schema (`medical.db`):** Add normalized `STRICT` tables `training_goals`, `training_routines`, `workout_sessions`, and `workout_sets` capturing goals, prescribed routines (`based_on_diary_through_utc`, `medical_constraints_snapshot_json`), and user-reported performance feedback (e.g., *"3 sets of 10 reps of Romanian deadlift 80kg"*, RPE/RIR, bodyweight, pain/discomfort flags).
+  3. **Deterministic Progression Math (`AiMedical.ClinicalEngine`):** Compute tonnage (`sets * reps * load_kg`), Epley/Brzycki estimated 1RM (`e1RM`), progressive overload deltas, weekly volume-spike ratios, stall/deload signals, and pain-flag regressions strictly in C# (`TrainingAnalyticsCalculator`).
+  4. **Mandatory Diary Analysis & Read-Only Medical Scope:** Before prescribing any new routine (`TrainingRoutineProposalDto`), the Personal Trainer specialist MUST call `GetTrainingDiaryAnalysis` and `GetReadOnlyMedicalTrainingProfile` (enforced by `OnAgentStop`). Through `ITrainerPatientScope` (`AiMedical.Domain`), the trainer has **read-only** access to musculoskeletal injuries/limitations, chronic conditions, anthropometrics/weight/BMI trends, relevant labs, active meds/supplements, and pediatric safety bounds (`Age < 18`), and **zero** write access to clinical tables (writes restricted strictly to training goal/routine/diary tables). Same-language response mirroring (`ADR-005`) applies.
+- **Why:** Gives each patient a dedicated, longitudinal, medically safe strength/conditioning coach that grounds every new routine in actual logged workout history and real clinical/orthopedic constraints without risking mutation or contamination of clinical records.
+
+### 2026-11-30T13:16:57.055+01:00: ADR-010 — Post-Review Canonical Alignment for Inference Backends & Personal Trainer
+- **By:** Squad (Coordinator) enforcing `reviewer` & `Rai` review gates
+- **What:**
+  1. **Synthetic Test Canaries:** Never place strings matching `sk-*` or real key regexes in specs/tests; use `TEST_REDACTED_API_KEY_PLACEHOLDER` so `.githooks/pre-commit` and `verify-repo-guards.ps1` remain strict with zero exceptions.
+  2. **ADR-008 Inference & `Azure.Identity` Alignment:**
+     - `Azure.Core` and `Azure.Identity` are permitted in `AiMedical.Harness`, `AiMedical.Bot.Host`, and `AiMedical.Cli` (for `aimed doctor` Entra ID token checks), and forbidden in `Domain`, `ClinicalEngine`, `Grounding`, and `Storage`.
+     - `LlmInferenceOptions` includes `bool AllowLoopbackHttp = false` (`AIMED__INFERENCE__ALLOWLOOPBACKHTTP`), snake_case enum binding (`copilot`, `openai_compatible`, `azure_foundry`; `responses`, `completions`; `entra_id`, `api_key`, `none`), remote `https://` enforcement (e.g., `https://vllm.internal.example/v1`), `Type = "openai"` for `/openai/v1/` or Foundry `/models` routes vs `Type = "azure"` for native Azure resource or `/api/projects/<project>` routes, and explicit Zero-Data-Retention (ZDR) + PII-scrubbing guidance in `specs/03`, `.env.example`, and `README.md`.
+  3. **ADR-009 Trainer Schema, `decimal` Math & Safety Alignment:**
+     - `training_goals.goal_type`: `'hypertrophy' | 'weight_gain_hypertrophy' | 'strength' | 'fat_loss' | 'body_recomposition' | 'endurance' | 'rehab_mobility' | 'general_fitness'`; `session_minutes BETWEEN 15 AND 240`.
+     - `workout_sets.movement_pattern`: `'hinge' | 'squat' | 'horizontal_push' | 'horizontal_pull' | 'vertical_push' | 'vertical_pull' | 'lunge_single_leg' | 'carry' | 'core' | 'isolation' | 'cardio' | 'mobility'` (always `'hinge'`, never `'hip_hinge'`).
+     - `workout_sets` pain columns: `pain_flag INTEGER NOT NULL DEFAULT 0 CHECK (pain_flag IN (0, 1))`, `pain_location TEXT NULL`, `pain_severity INTEGER NULL CHECK (pain_severity IS NULL OR pain_severity BETWEEN 1 AND 10)`, `pain_notes TEXT NULL`.
+     - Use `decimal` (never `double`) for all externally facing `TrainingAnalyticsCalculator` and workout DTO values (`load_kg`, `tonnage_kg`, `e1rm_kg`, `rpe`, `acwr`).
+     - Youth `< 18y` bounds: prohibit `1RM` or `< 6`-rep max testing; require prescribed `reps >= 8` (`8..15` range) and `RPE <= 8.0` (`RIR >= 2`).
+     - `TrainingRoutineProposalDto` includes `Guid GoalId`, `DateTimeOffset BasedOnDiaryThroughUtc`, `int AnalyzedSessionCount`, `bool ExertionalRedFlagStopTriggered`, `string? ExertionalRedFlagEscalationMessage`, and `IReadOnlyList<string> AppliedMedicalConstraintNotes`.
+     - `ITrainerPatientScope` exposes `GetActiveTrainingGoalAsync`, `SetTrainingGoalAsync`, `LogWorkoutSessionAsync`, `UpdateWorkoutSetAsync` (for `[✏️ Edit Set]` / `[⚠️ Flag Pain]`), `GetTrainingDiaryAnalysisAsync`, `GetReadOnlyMedicalTrainingProfileAsync`, and `SaveTrainingRoutineAsync`, with zero clinical write/blob methods.
+     - Primary `self` clinical chat uses `message_thread_id = 0` (`topic_purpose = 'clinical'`); `/trainer start` always creates a dedicated Forum Topic (`message_thread_id > 0`, `topic_purpose = 'personal_trainer'`), and `medical.db.copilot_sessions` enforces `UNIQUE (patient_id, session_purpose)`.
+     - Clinical PDF/image uploads posted in a `personal_trainer` Topic are never ingested or stored from the trainer thread; the bot refuses trainer ingestion and directs the user (in their language) to upload clinical documents in that patient's Clinical Topic.
+- **Why:** Resolves all cross-spec schema, enum, numeric-type, and guard findings from `reviewer` and `Rai`.
+
 ## Governance
 
 - All meaningful changes require team consensus

@@ -8,6 +8,8 @@
   </ItemGroup>
 
   <ItemGroup Label="Core Runtime &amp; Domain Dependencies (Pinned for Upcoming Implementation)">
+    <PackageVersion Include="Azure.Core" Version="1.65.0" />
+    <PackageVersion Include="Azure.Identity" Version="1.21.0" />
     <PackageVersion Include="Microsoft.Copilot.SDK" Version="2.0.1" />
     <PackageVersion Include="Microsoft.Data.Sqlite.Core" Version="11.0.0" />
     <PackageVersion Include="Microsoft.Extensions.Hosting" Version="10.0.0" />

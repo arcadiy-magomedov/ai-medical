@@ -17,6 +17,20 @@ regex = '''\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36,255}\b|\bgithub_pat_[A-Za-z0
 tags = ["secret", "github"]
 
 [[rules]]
+id = "llm-inference-provider-secret"
+description = "OpenAI-Compatible or Azure AI Foundry Inference API Key / Bearer Secret"
+regex = '''\bsk-(?:proj-|ant-|or-v1-)?[A-Za-z0-9_-]{24,255}\b|(?i:(?:aimed__inference__(?:providers__[a-z0-9_]+__)?(?:apikey|bearertoken)|azure[_\s-]*openai[_\s-]*api[_\s-]*key|foundry[_\s-]*api[_\s-]*key))\s*[:=]\s*['"]?[A-Za-z0-9_./+=-]{16,256}['"]?'''
+tags = ["secret", "llm", "azure", "openai"]
+  [rules.allowlist]
+  description = "Allow template placeholders and redacted examples in .env.example and docs"
+  paths = [
+    '''(?:^|/)\.env\.example$'''
+  ]
+  regexes = [
+    '''(?i:REDACTED|PLACEHOLDER|YOUR[_-]|EXAMPLE|SYNTH[-_]|0{16,})'''
+  ]
+
+[[rules]]
 id = "sqlite-encryption-key-assignment"
 description = "Hardcoded SQLite / SQLCipher Encryption Key"
 regex = '''(?i)(?:pragma\s+key|sqlcipher[_\s-]*key|db[_\s-]*encryption[_\s-]*key)\s*[:=]\s*['"][^'"]{12,}['"]'''

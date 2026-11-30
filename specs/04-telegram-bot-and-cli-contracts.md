@@ -1,24 +1,24 @@
 # Spec 04 — Telegram Bot Host & Admin Provisioning CLI Contracts
 
-- **Status:** Approved Specification (ADR-007 Aligned)
+- **Status:** Approved Specification (ADR-007, ADR-008, ADR-009 & ADR-010 Aligned)
 - **Date:** 2026-11-30
-- **Owner:** `backend` (`AiMedical.Cli`, `AiMedical.Bot.Host`); ADR-007 revision by `devrel`
-- **Aligned Decisions:** ADR-001 (Zero-Inbound-Port Topology), ADR-002 (Single-Use Deep-Link Onboarding & Vault Isolation), ADR-003 (Household Dependants & Private-Chat Topics), ADR-004 (`Microsoft.Copilot.SDK` Harness), ADR-005 (Language Mirroring), ADR-006 (`.NET 10` Analyzer & PHI Guardrails), ADR-007 (Canonical Cross-Spec & Scaffold Contract Alignment)
+- **Owner:** `backend` (`AiMedical.Cli`, `AiMedical.Bot.Host`); ADR-007 & ADR-010 revisions by `devrel`
+- **Aligned Decisions:** ADR-001 (Zero-Inbound-Port Topology), ADR-002 (Single-Use Deep-Link Onboarding & Vault Isolation), ADR-003 (Household Dependants & Private-Chat Topics), ADR-004 (`Microsoft.Copilot.SDK` Harness), ADR-005 (Language Mirroring), ADR-006 (`.NET 10` Analyzer & PHI Guardrails), ADR-007 (Canonical Cross-Spec & Scaffold Contract Alignment), ADR-008 (Pluggable LLM Inference Backends), ADR-009 (Personal Trainer Dedicated Forum Topic, Training Diary & Read-Only Medical Safety Context), ADR-010 (Post-Review Canonical Alignment for Inference Backends & Personal Trainer)
 
 ---
 
 ## 1. Runtime Topology, Assembly Boundaries & Configuration Contract
 
-`ai-medical` runs entirely on a private home server behind NAT with **zero inbound ports, webhooks, reverse proxies, tunnels, or hosted Mini Apps** (ADR-001). Two executable `.NET 10` composition roots share `{DataRoot}` under the strict ADR-007 Clean Architecture DAG:
+`ai-medical` runs entirely on a private home server behind NAT with **zero inbound ports, webhooks, reverse proxies, tunnels, or hosted Mini Apps** (ADR-001). Two executable `.NET 10` composition roots share `{DataRoot}` under the strict ADR-007 & ADR-010 Clean Architecture DAG:
 
-1. **`AiMedical.Cli` (`AssemblyName=aimed`)** — Offline operator CLI executed locally by the host administrator to provision per-user vaults, manage single-use onboarding invites in SQLCipher-encrypted `{DataRoot}/control.db`, revoke access, and run operational validation checks. References **only** `AiMedical.Domain` and `AiMedical.Storage`.
+1. **`AiMedical.Cli` (`AssemblyName=aimed`)** — Offline operator CLI executed locally by the host administrator to provision per-user vaults, manage single-use onboarding invites in SQLCipher-encrypted `{DataRoot}/control.db`, revoke access, and run operational validation checks (`aimed doctor`). References **only** `AiMedical.Domain` and `AiMedical.Storage` as project dependencies (**never** `AiMedical.Harness` or `Microsoft.Copilot.SDK`). Per **ADR-010**, `Azure.Core` and `Azure.Identity` (centrally pinned in `Directory.Packages.props`) are permitted in `AiMedical.Harness`, `AiMedical.Bot.Host`, and `AiMedical.Cli` (enabling `aimed doctor` to verify Microsoft Entra ID token acquisition via `DefaultAzureCredential`), and are strictly forbidden in `AiMedical.Domain`, `AiMedical.ClinicalEngine`, `AiMedical.Grounding`, and `AiMedical.Storage`.
 2. **`AiMedical.Bot.Host`** — Long-running `Microsoft.Extensions.Hosting` worker service maintaining outbound HTTPS (`TLS 1.2+` on TCP `443`) long-polling to `api.telegram.org` via `Telegram.Bot` (`22.10.5`). References **only** `AiMedical.Domain`, `AiMedical.Harness`, and `AiMedical.Storage`.
-   - `AiMedical.Harness` references **only** `AiMedical.Domain`, `AiMedical.ClinicalEngine`, and `AiMedical.Grounding` (**never** `AiMedical.Storage`). `AiMedical.Bot.Host` bridges persistence and rendering into the harness per turn via `AiMedical.Domain` port contracts (`IPatientClinicalScope` / `PatientExecutionScope`, `GroundedClinicalAdviceDto`, `EvidenceChunk`, `EntailmentVerdictDto`).
+   - `AiMedical.Harness` references **only** `AiMedical.Domain`, `AiMedical.ClinicalEngine`, and `AiMedical.Grounding` (**never** `AiMedical.Storage`). `AiMedical.Bot.Host` bridges persistence and rendering into the harness per turn via `AiMedical.Domain` port contracts (`IPatientClinicalScope` / `PatientExecutionScope`, `ITrainerPatientScope`, `GroundedClinicalAdviceDto`, `TrainingRoutineProposalDto`, `EvidenceChunk`, `EntailmentVerdictDto`).
    - `AiMedical.Storage` references **only** `AiMedical.Domain` and implements SQLCipher persistence via `Microsoft.Data.Sqlite.Core` + `SQLitePCLRaw.bundle_e_sqlcipher`.
 
-### 1.1 Environment & `IOptions<T>` Binding
+### 1.1 Environment & `IOptions<T>` Binding (`TelegramOptions`, `AiMedOptions` & `LlmInferenceOptions`)
 
-Configuration loads from environment variables (and local gitignored `.env` in development, never committed) validated at startup via `AddOptionsWithValidateOnStart<T>()`:
+Configuration loads from environment variables (and local gitignored `.env` in development, never committed) validated at startup via `AddOptionsWithValidateOnStart<T>()`. All enum-backed `LlmInferenceOptions` values bind canonical `snake_case` tokens (ADR-010):
 
 | Environment Variable | Bound Property | Default | Required | Validation Rule |
 |---|---|---|---|---|
@@ -27,26 +27,51 @@ Configuration loads from environment variables (and local gitignored `.env` in d
 | `AIMED__DATAROOT` | `AiMedOptions.DataRoot` | `/srv/aimed` (Linux) / `C:\ProgramData\AiMedical` (Windows) | Yes | Canonicalized absolute path outside repository git index. |
 | `AIMED__INVITETTLMINUTES` | `AiMedOptions.InviteTtlMinutes` | `30` | No | Integer in `[5, 1440]`. |
 | `COPILOT_TELEMETRY_DISABLED` | Process env | `true` | Yes | Must evaluate to `true` or `1`; `AiMedical.Bot.Host` refuses startup otherwise. |
+| `AIMED__INFERENCE__MODE` | `LlmInferenceOptions.Mode` | `copilot` | Yes | `snake_case` enum (`LlmInferenceMode`): `'copilot' \| 'openai_compatible' \| 'azure_foundry'` (ADR-008 & ADR-010). |
+| `AIMED__INFERENCE__BASEURL` | `LlmInferenceOptions.BaseUrl` | `null` | Required when `Mode != copilot` | Remote endpoints **must** use absolute `https://` (e.g., `https://vllm.internal.example/v1`, `https://<resource>.openai.azure.com/openai/v1/`, `https://<host>/models`, `https://<resource>.openai.azure.com`, or `https://<host>/api/projects/<project>`). Cleartext `http://` is permitted **only** for verified loopback hosts (`127.0.0.1`, `[::1]`, `localhost`) when `AllowLoopbackHttp == true` (with `AllowAutoRedirect = false`); non-loopback `http://` is always rejected. |
+| `AIMED__INFERENCE__ALLOWLOOPBACKHTTP` | `LlmInferenceOptions.AllowLoopbackHttp` | `false` | No | `bool AllowLoopbackHttp = false`; explicit opt-in permitting cleartext `http://` strictly to verified loopback addresses (`127.0.0.1`, `[::1]`, `localhost`) for co-located Ollama / Foundry Local runtimes. |
+| `AIMED__INFERENCE__MODEL` | `LlmInferenceOptions.Model` | SDK default (`copilot`) | Required when `Mode != copilot` | Non-empty primary specialist model or Foundry deployment identifier bound to `Inference.Providers["primary"]`. |
+| `AIMED__INFERENCE__VERIFIERMODEL` | `LlmInferenceOptions.VerifierModel` | Distinct verifier model | Recommended (`Mode == copilot`) / Required (`Mode != copilot`) | Distinct model/deployment identifier (`!string.Equals(Model, VerifierModel, OrdinalIgnoreCase)`) bound to `Inference.Providers["verifier"]` for cross-model `OnAgentStop` entailment & safety verification. |
+| `AIMED__INFERENCE__WIREAPI` | `LlmInferenceOptions.WireApi` | `responses` | No | `snake_case` enum (`WireApi`): `'responses' \| 'completions'`; mapped onto OpenAI-compatible & Foundry v1 `NamedProviderConfig.WireApi`. |
+| `AIMED__INFERENCE__AUTH` | `LlmInferenceOptions.Auth` | `none` (`copilot`) / `entra_id` (`azure_foundry`) | Required when `Mode != copilot` | `snake_case` enum (`InferenceAuthMode`): `'entra_id' \| 'api_key' \| 'none'`; `'none'` is rejected unless `Mode == copilot` or loopback `AllowLoopbackHttp == true`. |
+| `AIMED__INFERENCE__APIKEY` | `LlmInferenceOptions.ApiKey` | `null` | Required iff `Auth == api_key` | Non-empty secret supplied via OS secret store / untracked `.env` (per-role overrides via `AIMED__INFERENCE__PROVIDERS__<ROLE>__APIKEY`); redacted from logs/exceptions and zeroed on disposal. Never place real keys or `sk`-prefixed strings in specs/tests (use `TEST_REDACTED_API_KEY_PLACEHOLDER`, ADR-010). |
+| `AIMED__INFERENCE__AZUREAPIVERSION` | `LlmInferenceOptions.AzureApiVersion` | `null` | Optional (`azure_foundry`) | Explicit `Azure.ApiVersion` override applied when `BaseUrl` resolves to `Type = "azure"` (native Azure resource root `https://<resource>.openai.azure.com` or Foundry project URL `https://<host>/api/projects/<project>`). |
+| `AZURE_TOKEN_CREDENTIALS` | Process env (`Azure.Identity`) | `null` (standard chain) | Optional (`Auth == entra_id`) | Selects `DefaultAzureCredential` credential source (`dev`, `prod`, `managedidentity`, `azurecli`, etc.) for keyless Entra ID `BearerTokenProvider` (`https://ai.azure.com/.default`). |
+
+#### `LlmInferenceOptions` -> `Microsoft.Copilot.SDK` v2 `CreateSessionOptions` Mapping & ZDR Policy (ADR-008 & ADR-010)
+
+`AiMedical.Harness` translates `LlmInferenceOptions` (`bool AllowLoopbackHttp = false`, `snake_case` enum bindings `copilot | openai_compatible | azure_foundry`, `responses | completions`, `entra_id | api_key | none`) into `CreateSessionOptions` without changing specialist definitions, tool closures, `OnElicitationRequest`, or `OnAgentStop` verification hooks:
+
+1. **`copilot` (Default):** Sets `GitHub.Capi.Enabled = true` and routes primary specialists (`Model`) and the `OnAgentStop` verifier (`VerifierModel`) through the authenticated GitHub Copilot subscription.
+2. **`openai_compatible`:** Sets `GitHub.Capi.Enabled = false` and populates `SessionInferenceOptions` (`Inference.Providers["primary"]` and `Inference.Providers["verifier"]`) using `NamedProviderConfig` with `Type = "openai"`, `BaseUrl` (`https://` required for all non-loopback hosts, e.g., `https://vllm.internal.example/v1`; loopback `http://` gated by `AllowLoopbackHttp == true`), `WireApi = "responses" | "completions"`, and `ApiKey` (`Auth == "api_key"`) or keyless loopback (`Auth == "none"`), supporting OpenAI, LiteLLM, vLLM, Ollama, Foundry Local, and OpenRouter.
+3. **`azure_foundry`:** Sets `GitHub.Capi.Enabled = false` and resolves `NamedProviderConfig.Type` deterministically from `BaseUrl` (ADR-010):
+   - **`/openai/v1/` & Foundry `/models` routes -> `Type = "openai"`:** When `BaseUrl` targets an `/openai/v1/` path (e.g., `https://<resource>.openai.azure.com/openai/v1/`) **or** an Azure AI Foundry `/models` v1 endpoint (e.g., `https://<host>/models`), sets `Type = "openai"` and `WireApi = "responses" | "completions"` (`Azure = null`).
+   - **Native Azure resource or Foundry project URL -> `Type = "azure"`:** When `BaseUrl` targets a native Azure OpenAI resource root (`https://<resource>.openai.azure.com`) **or** an Azure AI Foundry project URL (`https://<host>/api/projects/<project>`), sets `Type = "azure"`, `WireApi = "responses" | "completions"`, and optional `Azure.ApiVersion = LlmInferenceOptions.AzureApiVersion`.
+   - **Authentication:** When `Auth == "entra_id"`, `AiMedical.Harness` wires a keyless `BearerTokenProvider` backed by `Azure.Core` (`1.65.0`) + `Azure.Identity` (`1.21.0`) `DefaultAzureCredential` requesting scope `https://ai.azure.com/.default` (honoring `AZURE_TOKEN_CREDENTIALS`); when `Auth == "api_key"`, sets `ApiKey`.
+4. **Zero-Data-Retention (ZDR) & Pre-Inference PII Scrubbing (ADR-010):**
+   - Operators targeting any external `openai_compatible` or `azure_foundry` endpoint **must** enable **Zero-Data-Retention (ZDR)** on the provider (disabling prompt/completion storage, abuse-monitoring human review/logging, and model-training reuse).
+   - Across all inference modes, `AiMedical.Harness` scrubs direct PII identifiers (patient legal names, exact dates of birth, national IDs, street addresses, and phone/email contact details) prior to LLM prompt dispatch, while Zone C biomedical grounding queries remain 100% PHI-free.
 
 ### 1.2 Filesystem Layout, Identifiers & SQLCipher Vault Isolation
 
 ```text
 {DataRoot}/                          # e.g., /srv/aimed or C:\ProgramData\AiMedical
 ├── control.db                       # SQLCipher control plane: accounts, BLOB(32) invite hashes,
-│                                    # telegram_bindings, topic_patient_routes, processed_updates,
-│                                    # and append-only security_audit_events (zero clinical PHI)
+│                                    # telegram_bindings, topic_patient_routes (clinical + personal_trainer),
+│                                    # processed_updates, and append-only security_audit_events (zero clinical PHI)
 ├── keys/                            # Host AEAD root keyring (owner-only ACLs: 0700 / Windows service SID)
 └── users/
     └── {user_id}/                   # Physical tenant boundary: 36-char lowercase UUIDv7
                                      # (e.g., 01937b6c-8e4f-7a12-90b3-c4d5e6f70819)
-        ├── medical.db               # Dedicated per-account SQLCipher clinical vault (patients,
-        │                            # document_intake_staging, clinical_documents, lab_observations,
-        │                            # anthropometrics_timeseries, medications_and_supplements, sessions)
+        ├── medical.db               # Dedicated per-account SQLCipher vault (patients, clinical_documents,
+        │                            # document_intake_staging, lab_observations, anthropometrics_timeseries,
+        │                            # medications_and_supplements, training_goals, training_routines,
+        │                            # workout_sessions, workout_sets, copilot_sessions)
         └── blobs/                   # AES-256-GCM encrypted source uploads ({blob_id}.enc; quarantine
                                      # vs. verified state tracked in medical.db)
 ```
 
-- **Canonical Entity Identifiers (ADR-007):** Every primary entity ID (`user_id`, `patient_id`, `invite_id`, `document_id`, `observation_id`, `blob_id`) is a canonical 36-character lowercase **UUIDv7** (`Guid.CreateVersion7().ToString("D")` / `Guid.CreateVersion7(timeProvider.GetUtcNow()).ToString("D")`). Type-prefixed custom string identifiers are never used.
+- **Canonical Entity Identifiers (ADR-007 & ADR-009):** Every primary entity ID (`user_id`, `patient_id`, `invite_id`, `document_id`, `observation_id`, `blob_id`, `goal_id`, `routine_id`, `workout_session_id`, `workout_set_id`) is a canonical 36-character lowercase **UUIDv7** (`Guid.CreateVersion7().ToString("D")` / `Guid.CreateVersion7(timeProvider.GetUtcNow()).ToString("D")`). Type-prefixed custom string identifiers are never used.
 - **SQLCipher Encryption at Rest:** Both `{DataRoot}/control.db` and per-user `{DataRoot}/users/{user_id}/medical.db` use `Microsoft.Data.Sqlite.Core` + `SQLitePCLRaw.bundle_e_sqlcipher` with HKDF-SHA256 keys derived from the host root keyring and enforce `PRAGMA cipher_memory_security = ON; PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON; PRAGMA temp_store = MEMORY; PRAGMA secure_delete = ON;`.
 - **Compile-Time Banned Symbols (ADR-006 & ADR-007):** `System.Random`, `DateTime.Now/UtcNow/Today`, `DateTimeOffset.Now/UtcNow`, and `System.Diagnostics.Process` are banned across **all** `src/` projects (`System.TimeProvider` and `System.Security.Cryptography.RandomNumberGenerator` are mandatory). `System.Console` is banned across all `src/` projects **except** `AiMedical.Cli`.
 
@@ -68,7 +93,7 @@ Commands:
   user list           List provisioned user accounts and their lifecycle/binding status
   invite regenerate   Invalidate unconsumed invites and issue a fresh single-use onboarding link
   user revoke         Revoke Telegram allowlist access and invalidate active sessions/invites
-  doctor              Validate environment, SQLCipher DB integrity, vault ACLs, Copilot SDK, and Bot API
+  doctor              Validate environment, SQLCipher DB integrity, vault ACLs, Copilot SDK, inference backend, and Bot API
 
 Global Options:
   --data-root <path>        Override AIMED__DATAROOT for this invocation
@@ -98,7 +123,7 @@ Shared provisioning services live in `AiMedical.Storage` behind `AiMedical.Domai
 `control.db.accounts.status` enforces `CHECK (status IN ('pending_onboarding', 'active', 'suspended', 'revoked'))`:
 
 - `'pending_onboarding'` — `{DataRoot}/users/{user_id}/`, `{DataRoot}/users/{user_id}/blobs/`, and empty SQLCipher `medical.db` schema are initialized (`aimed user create`). Remains `'pending_onboarding'` after `/start <token>` redemption while the user completes the Telegram onboarding wizard; **no `patients` row exists yet** because `date_of_birth` and `sex_at_birth` are `NOT NULL`.
-- `'active'` — Bound `1:1` to `(telegram_user_id, telegram_chat_id)` in a private chat **and** primary `self` patient row (`date_of_birth` and `sex_at_birth` `NOT NULL`) committed in `medical.db.patients` with General topic route `(telegram_chat_id, message_thread_id = 0) -> patient_id` active in `control.db.topic_patient_routes`.
+- `'active'` — Bound `1:1` to `(telegram_user_id, telegram_chat_id)` in a private chat **and** primary `self` patient row (`date_of_birth` and `sex_at_birth` `NOT NULL`) committed in `medical.db.patients` with General clinical topic route `(telegram_chat_id, message_thread_id = 0, topic_purpose = 'clinical') -> patient_id` active in `control.db.topic_patient_routes`.
 - `'suspended'` — Temporarily paused operator blocklist/hold state; `AiMedical.Bot.Host` silently drops all updates while preserving bindings and the encrypted vault on disk.
 - `'revoked'` — Permanently disabled allowlist binding and invites; all updates are silently dropped by `AiMedical.Bot.Host`.
 
@@ -221,10 +246,14 @@ aimed doctor [--offline] [--data-root <path>] [--json]
 3. **`storage.controldb`**: Opens `{DataRoot}/control.db` via SQLCipher (`Microsoft.Data.Sqlite.Core` + `SQLitePCLRaw.bundle_e_sqlcipher`), runs `PRAGMA quick_check;`, and verifies WAL mode + schema migration version.
 4. **`storage.uservaults`**: Iterates non-purged `{DataRoot}/users/{user_id}/` directories, verifying HKDF-derived SQLCipher decryption + `PRAGMA quick_check;` on `medical.db` and `blobs/` accessibility without emitting any PHI.
 5. **`crypto.keyring`**: Runs in-memory host AEAD root key unwrap/seal validation smoke test.
-6. **`harness.copilotsdk`**: Verifies `Microsoft.Copilot.SDK` (`2.0.1`) initialization in `CopilotClientMode.Empty`.
-7. **`telegram.botapi`** *(skipped with `WARN` when `--offline` is set)*: Calls `getMe` and `getWebhookInfo` via outbound HTTPS:
+6. **`runtime.emptyjail`**: Verifies `{DataRoot}/runtime/empty-jail` directory existence, read-only ACLs, and `CopilotClientMode.Empty` host configuration invariants (without introducing any `AiMedical.Harness` or `Microsoft.Copilot.SDK` assembly reference into `AiMedical.Cli`).
+7. **`inference.backend`**: Validates `LlmInferenceOptions` (`AIMED__INFERENCE__*`) structural invariants (`Mode` `snake_case` enum `copilot | openai_compatible | azure_foundry`, `BaseUrl` remote `https://` enforcement vs `AllowLoopbackHttp` loopback gate, `WireApi` `responses | completions`, `Auth` `entra_id | api_key | none`, and distinct `Model` vs `VerifierModel`), and when `--offline` is **not** set, verifies outbound inference authentication & endpoint connectivity without sending any PHI:
+   - `mode = copilot`: Verifies Copilot subscription configuration readiness.
+   - `mode = openai_compatible`: Verifies `BaseUrl` (`https://` for remote endpoints or verified loopback `http://` when `AllowLoopbackHttp == true`) + `ApiKey` (`Auth == api_key`) or loopback connectivity (`Auth == none`) via a zero-PHI `/models` or readiness probe for `Model` and `VerifierModel`.
+   - `mode = azure_foundry`: Uses `Azure.Identity` `DefaultAzureCredential` directly in `AiMedical.Cli` (explicitly permitted per ADR-010) when `Auth == entra_id` to acquire a non-cached test bearer token on scope `https://ai.azure.com/.default` (honoring `AZURE_TOKEN_CREDENTIALS`), or validates non-empty redacted `ApiKey` when `Auth == api_key`; then verifies HTTPS reachability against the resolved `Type = "openai"` route (`/openai/v1/` or Foundry `/models`) or `Type = "azure"` route (native Azure resource root `https://<resource>.openai.azure.com` or Foundry project `/api/projects/<project>`). *(Network/token probe skipped with `WARN` when `--offline` is set.)*
+8. **`telegram.botapi`** *(skipped with `WARN` when `--offline` is set)*: Calls `getMe` and `getWebhookInfo` via outbound HTTPS:
    - Confirms token validity (`200 OK`) and `User.Username` case-insensitively equals `TELEGRAM__BOTUSERNAME`.
-   - Confirms **`User.HasTopicsEnabled == true`** (Telegram Bot API 9.4 Private-Chat Forum Topics enabled in `@BotFather`, required by ADR-003).
+   - Confirms **`User.HasTopicsEnabled == true`** (Telegram Bot API 9.4 Private-Chat Forum Topics enabled in `@BotFather`, required by ADR-003, ADR-009 & ADR-010).
    - Confirms `WebhookInfo.Url` is empty (guaranteeing pure outbound long-polling per ADR-001).
 
 Returns exit code `0` when all required checks pass, or `7` (`DoctorFailed`) if any check fails.
@@ -237,10 +266,11 @@ aimed doctor — Operational Readiness Validation
   [PASS] storage.controldb   SQLCipher WAL healthy (schema v1, 4 provisioned accounts)
   [PASS] storage.uservaults  4/4 SQLCipher user vaults passed PRAGMA quick_check
   [PASS] crypto.keyring      AES-256-GCM root keyring smoke test passed
-  [PASS] harness.copilotsdk  Microsoft.Copilot.SDK 2.0.1 ready (CopilotClientMode.Empty)
+  [PASS] runtime.emptyjail   /srv/aimed/runtime/empty-jail verified (CopilotClientMode.Empty)
+  [PASS] inference.backend   mode=azure_foundry type=openai auth=entra_id wire=responses (token+endpoint verified)
   [PASS] telegram.botapi     @aimed_assistant_bot reachable, webhook=none, has_topics_enabled=true
 
-Result: HEALTHY (7/7 checks passed)
+Result: HEALTHY (8/8 checks passed)
 ```
 
 ---
@@ -319,13 +349,13 @@ Telegram getUpdates(offset = high_water_mark + 1)
 
 1. **Non-Private Chat Leak Burn (ADR-007):**
    - If any update arrives with `Chat.Type != ChatType.Private` (`Group`, `Supergroup`, `Channel`), `AiMedical.Bot.Host` emits **zero bot reply** (silent drop).
-   - If that non-private message text matches `^/start(?:@[A-Za-z0-9_]+)?\s+([A-Za-z0-9_-]{43})$`, the host computes `byte[32] candidateHash = SHA256.HashData(Encoding.ASCII.GetBytes(token))`, scans unconsumed invites in `control.db.onboarding_invites` via `CryptographicOperations.FixedTimeEquals` inside `BEGIN IMMEDIATE`, atomically marks any matching unconsumed invite as **`revoked_leaked_in_group`** (`revoked_at_utc = now`), and inserts an append-only row into `control.db.security_audit_events`. The leaked link is permanently dead; an operator must issue a new secret via `aimed invite regenerate --user-id <uuid>`.
+   - If that non-private message text matches `^/start(?:@[A-Za-z0-9_]+)?\s+([A-Za-z0-9_-]{43})$`, the host computes `byte[32] candidateHash = SHA256.HashData(Encoding.ASCII.GetBytes(token))`, scans unconsumed invites (`invite_state = 'pending'`) in `control.db.onboarding_invites` via `CryptographicOperations.FixedTimeEquals` inside `BEGIN IMMEDIATE`, atomically marks any matching invite as **`invite_state = 'revoked_leaked_in_group'`** (`revocation_reason = 'revoked_leaked_in_group'`, `revoked_at_utc = now`), and inserts an append-only `'invite_revoked_leaked_in_group'` row into `control.db.security_audit_events`. The leaked link is permanently dead; an operator must issue a new secret via `aimed invite regenerate --user-id <uuid>`.
 2. **Private-Chat Redemption:**
    - User taps `https://t.me/<bot_username>?start=<token>` on their mobile device; Telegram opens a `ChatType.Private` chat (`chat.Id == from.Id`, `!from.IsBot`, `SenderChat == null`) and sends `/start <token>`.
    - `AiMedical.Bot.Host` matches `^/start\s+([A-Za-z0-9_-]{43})$`, computes the 32-byte `SHA256` digest, and opens a `BEGIN IMMEDIATE` transaction on `control.db`:
-     - Compares `candidateHash` against every active unconsumed row (`consumed_at_utc IS NULL AND revoked_at_utc IS NULL AND expires_at_utc > now`) without early-exit using `CryptographicOperations.FixedTimeEquals(candidateHash, row.TokenSha256)`.
+     - Compares `candidateHash` against every active unconsumed row (`invite_state = 'pending' AND expires_at_utc > now`) without early-exit using `CryptographicOperations.FixedTimeEquals(candidateHash, row.TokenSha256)`.
      - Verifies neither `from.Id` nor `chat.Id` is bound to a different account, and that `accounts.status == 'pending_onboarding'`.
-     - Marks the invite consumed (`consumed_at_utc = now`, `redeemed_telegram_user_id = from.Id`, `redeemed_telegram_chat_id = chat.Id`), inserts `(telegram_user_id, telegram_chat_id, user_id)` into `control.db.telegram_bindings`, increments `allowlist_revision`, and records `invite_redeemed` in `control.db.security_audit_events`.
+     - Marks the invite redeemed (`invite_state = 'redeemed'`, `redeemed_at_utc = now`, `redeemed_by_telegram_user_id = from.Id`, `redeemed_telegram_chat_id = chat.Id`), inserts `(telegram_user_id, telegram_chat_id, user_id)` into `control.db.telegram_bindings`, increments `allowlist_revision`, and records `'invite_redeemed'` in `control.db.security_audit_events`.
      - Immediately deletes the `/start <token>` message (`DeleteMessageAsync`) so the token disappears from Telegram cloud chat history, and starts the `self` onboarding wizard while `accounts.status` remains `'pending_onboarding'`.
 3. **Private-Chat Failure Semantics (ADR-002):** Invalid, expired, revoked, or already-consumed tokens from non-allowlisted chats produce **zero bot reply** (silent drop). If an already bound user taps an old `/start` link inside their bound private chat, the bot idempotently resumes incomplete onboarding (if `'pending_onboarding'`) or renders `/whoami` (if `'active'`).
 
@@ -340,46 +370,55 @@ Because `medical.db.patients` enforces `date_of_birth NOT NULL` and `sex_at_birt
 | 3 | **Sex at Birth** | Inline buttons: `[Female]`, `[Male]`, `[Intersex / Unknown]` | Validated against `'female' | 'male' | 'intersex' | 'unknown'` (with localized note explaining lab reference-interval & eGFR equation usage). |
 | 4 | **Baseline Height & Weight** | `ForceReplyMarkup` (`178 cm, 74.5 kg` — accepts `.` or `,` decimals) | Validates physiological bounds (`height_cm: 20..260`, `weight_kg: 0.3..450`); staged for initial `anthropometrics_timeseries` row. |
 | 5 | **Allergies & Intolerances** | Inline `[✅ No Known Allergies (NKDA)]` or `[✍️ Enter Allergies]` (`ForceReply`) | Captures explicit `NKDA` status or structured allergy list. |
-| 6 | **Confirmation & Activation** | Summary card + `[✅ Confirm Profile]` / `[✏️ Edit Field]` | Generates 36-char lowercase UUIDv7 `patient_id` (`Guid.CreateVersion7().ToString("D")`), inserts the primary `self` row into `medical.db.patients` (`relationship = 'self'`, `date_of_birth` `NOT NULL`, `sex_at_birth` `NOT NULL`) + initial `anthropometrics_timeseries` row, inserts the General topic route `(telegram_chat_id, message_thread_id = 0) -> patient_id` into `control.db.topic_patient_routes`, and flips `control.db.accounts.status` from `'pending_onboarding'` to `'active'`. Pins the `/whoami` patient header card and displays the **Telegram Auto-Delete & Mobile Privacy Checklist** (`24h`–`7d` chat auto-delete timer, lock-screen preview off, save-to-gallery off). |
+| 6 | **Confirmation & Activation** | Summary card + `[✅ Confirm Profile]` / `[✏️ Edit Field]` | Generates 36-char lowercase UUIDv7 `patient_id` (`Guid.CreateVersion7().ToString("D")`), inserts the primary `self` row into `medical.db.patients` (`relationship = 'self'`, `date_of_birth` `NOT NULL`, `sex_at_birth` `NOT NULL`) + initial `anthropometrics_timeseries` row, inserts the General clinical topic route `(telegram_chat_id, message_thread_id = 0, topic_purpose = 'clinical') -> patient_id` into `control.db.topic_patient_routes` (primary `self` clinical chat always uses `message_thread_id = 0`), and flips `control.db.accounts.status` from `'pending_onboarding'` to `'active'`. Pins the `/whoami` patient header card and displays the **Telegram Auto-Delete & Mobile Privacy Checklist** (`24h`–`7d` chat auto-delete timer, lock-screen preview off, save-to-gallery off). |
 
 ---
 
 ## 5. Dependants, Private-Chat Forum Topics (Bot API 9.4) & Command Contracts
 
-### 5.1 Topic-to-Patient Isolation Invariants (ADR-003 & ADR-007)
+### 5.1 Topic-to-Patient & Topic-Purpose Isolation Invariants (ADR-003, ADR-007, ADR-009 & ADR-010)
 
-Telegram Bot API 9.4 supports native Forum Topics inside `private` chats when `has_topics_enabled` is enabled for the bot. `AiMedical.Bot.Host` enforces strict `1:1` patient routing solely through `control.db`:
+Telegram Bot API 9.4 supports native Forum Topics inside `private` chats when `has_topics_enabled` is enabled for the bot. `AiMedical.Bot.Host` enforces deterministic patient and purpose routing solely through `control.db`:
 
 - **Canonical Routing Table (`control.db.topic_patient_routes`):**
-  - Topic routing lives **exclusively** in `control.db.topic_patient_routes` (`UNIQUE (telegram_chat_id, message_thread_id) -> patient_id`, where `0` represents the General topic bound to the primary `self` patient; `medical.db` contains **no** topic routing table).
-  - Every household dependant **must** occupy a dedicated Private-Chat Topic (`message_thread_id > 0`) created by the bot via `createForumTopic`.
-- **Unbound Topic Guard (Fail-Closed):** If a user manually creates a Topic in the Telegram client UI whose `(telegram_chat_id, message_thread_id)` has no `'active'` row in `control.db.topic_patient_routes`, the bot **blocks clinical execution and file ingestion** (never falling back to `self`), records `unmapped_topic_blocked` in `control.db.security_audit_events`, and renders an inline selector: `[🔗 Bind to Existing Patient]` / `[➕ Register New Dependant Here]`.
-- **Per-Topic Context Header:** Every Topic maintains a **pinned context banner**, and every clinical response or wizard card prepends a single-line active patient header in the user's language, e.g.:
+  - Topic routing lives **exclusively** in `control.db.topic_patient_routes` (`UNIQUE (telegram_chat_id, message_thread_id)`, `UNIQUE (user_id, patient_id, topic_purpose)`, and `CHECK (topic_purpose = 'clinical' OR message_thread_id > 0)` with `topic_purpose TEXT NOT NULL DEFAULT 'clinical' CHECK (topic_purpose IN ('clinical', 'personal_trainer'))`; `medical.db` contains **no** topic routing table).
+  - **Primary `self` Clinical Chat (`message_thread_id = 0`):** Always uses the General thread `message_thread_id = 0` bound to `(patient_id = self, topic_purpose = 'clinical')`.
+  - **Household Dependants (`message_thread_id > 0`, `topic_purpose = 'clinical'`):** Every household dependant (`relationship IN ('child', 'dependant')`) **must** occupy a dedicated Private-Chat `'clinical'` Forum Topic (`message_thread_id > 0`, `topic_purpose = 'clinical'`) created by the bot via `createForumTopic`.
+  - **Personal Trainer Forum Topics (`message_thread_id > 0`, `topic_purpose = 'personal_trainer'` — Always Dedicated, Including `self`):** Invoking `/trainer start` **always** creates (or focuses) a dedicated Bot API 9.4 Forum Topic (`message_thread_id > 0`, `topic_purpose = 'personal_trainer'`, titled `🏋️ Personal Trainer — <PatientName>`)—**even for `self`** (`message_thread_id = 0` is reserved strictly for `self` `'clinical'` chat and is never shared with trainer turns; Section 8).
+- **Unbound Topic Guard (Fail-Closed):** If a user manually creates a Topic in the Telegram client UI whose `(telegram_chat_id, message_thread_id)` has no `'active'` row in `control.db.topic_patient_routes`, the bot **blocks clinical/trainer execution and file ingestion** (never falling back to `self`), records `unmapped_topic_blocked` in `control.db.security_audit_events`, and renders an inline selector: `[🔗 Bind to Existing Patient]` / `[➕ Register New Dependant Here]`.
+- **Per-Topic Context Header:** Every Topic maintains a **pinned context banner**, and every clinical, trainer, or wizard card prepends a single-line active patient header in the user's language, e.g.:
   - `👤 Alex (Self · 38y · Male)`
   - `🧒 Maya (Child · 6y 4m · Female · Pediatric Mode · Wt: 21.4 kg [2026-11-12])`
-- **Harness & Pediatric Isolation (`IPatientClinicalScope` / `PatientExecutionScope`):**
-  - `AiMedical.Bot.Host` resolves `(telegram_chat_id, message_thread_id)` from `control.db.topic_patient_routes` into a sealed `PatientExecutionScope` (`IPatientClinicalScope` in `AiMedical.Domain`) binding `(UserId, PatientId)` before invoking `AiMedical.Harness`.
-  - `CopilotSession` instances are keyed `1:1` by `(UserId, PatientId)` in `CopilotClientMode.Empty` — messages in `🧒 Child: Maya` never enter `self`'s session context.
-  - `UserId` and `PatientId` are closure-bound inside C# tool handlers via `IPatientClinicalScope`; LLM tool JSON schemas omit user/patient IDs so the model cannot query cross-patient rows.
-  - When `Age < 18` years (derived deterministically from `DateOfBirth` and `TimeProvider` or specimen collection timestamp), `AiMedical.ClinicalEngine` automatically switches to **Pediatric Clinical Mode** (pediatric LOINC reference intervals, Bedside Schwartz eGFR, WHO/CDC growth Z-scores, FIB-4 pediatric block, and `mg/kg` dosing bounds requiring a fresh weight measurement).
+  - `🏋️ Alex (Self · Personal Trainer · Read-Only Medical Safety Active)`
+- **Harness, Session-Purpose & Pediatric Isolation (`IPatientClinicalScope` / `ITrainerPatientScope`):**
+  - `AiMedical.Bot.Host` resolves `(telegram_chat_id, message_thread_id)` from `control.db.topic_patient_routes` into `(PatientId, TopicPurpose)`:
+    - `topic_purpose == 'clinical'` -> constructs sealed `PatientExecutionScope` (`IPatientClinicalScope` in `AiMedical.Domain`).
+    - `topic_purpose == 'personal_trainer'` -> constructs sealed read-only medical + training diary scope (`ITrainerPatientScope` in `AiMedical.Domain`, Section 8.1).
+  - `CopilotSession` instances are keyed `1:1` by `(UserId, PatientId, SessionPurpose)` with `UNIQUE (patient_id, session_purpose)` enforced in `medical.db.copilot_sessions` (`session_purpose IN ('clinical', 'personal_trainer')`) inside `CopilotClientMode.Empty` — messages in `🧒 Child: Maya` never enter `self`'s session context, and workout diary chat in `🏋️ Personal Trainer — Alex` (`message_thread_id > 0`) never pollutes Alex's `'clinical'` session (`message_thread_id = 0`).
+  - `UserId` and `PatientId` are closure-bound inside C# tool handlers via `IPatientClinicalScope` / `ITrainerPatientScope`; LLM tool JSON schemas omit user/patient IDs so the model cannot query cross-patient rows.
+  - When `Age < 18` years (derived deterministically from `DateOfBirth` and `TimeProvider` or specimen collection timestamp), `AiMedical.ClinicalEngine` automatically switches to **Pediatric Clinical / Coaching Mode** (pediatric LOINC reference intervals, Bedside Schwartz eGFR, WHO/CDC growth Z-scores, FIB-4 pediatric block, `mg/kg` dosing bounds requiring a fresh weight measurement, and youth `< 18y` training bounds prohibiting `1RM` or `< 6`-rep max testing and requiring prescribed `reps >= 8` [`8..15`] with `RPE <= 8.0` / `RIR >= 2`).
 
 ### 5.2 Slash Command Reference
 
 | Command | Allowed Topic Scope | Contract & Side Effects |
 |---|---|---|
-| `/start <token>` | Private chat (unauthenticated redemption) | Verifies 32-byte `SHA-256` token digest via `CryptographicOperations.FixedTimeEquals` in `control.db`, binds `(telegram_user_id, telegram_chat_id)`, deletes `/start` message, and launches the `self` onboarding wizard (which inserts `medical.db.patients` and activates the account upon completion). |
-| `/dependant add` | Any Topic in active allowlisted chat | Runs guided dependant wizard -> calls `createForumTopic` (e.g., `🧒 Child: <Name>`) -> inserts UUIDv7 `patient_id` in `medical.db.patients` and `(telegram_chat_id, message_thread_id) -> patient_id` in `control.db.topic_patient_routes` -> pins `/whoami` header inside the new Topic. |
-| `/patients` | Any Topic in active allowlisted chat | Lists all household patients (`self` + dependants) with relationship, age, `Adult`/`Pediatric` mode, bound Topic title, document count, and latest lab date, plus `[➕ Add Dependant]` button. |
-| `/whoami` | Current Topic (`message_thread_id`) | Renders full active patient context card for the current Topic: Display Name, Relationship, DOB & exact age, Sex at Birth, Clinical Mode, latest Weight/Height + timestamp, Allergies, Document count, Language, and `message_thread_id`. |
-| `/export` | Current Topic (`message_thread_id`) | Prompts `[📦 Current Patient (<Name>)]` or `[🏠 Entire Household]`, then streams a portable archive (`manifest.json`, longitudinal labs CSV/JSON, clinical summary Markdown, and optional decrypted original PDFs) directly into the Topic with SHA-256 digest. |
-| `/delete_document` | Current Topic (`message_thread_id`) | Lists ingested documents belonging **only** to the active Topic's `PatientId` via paginated inline buttons; requires 2-step inline confirmation (`[🗑 Confirm Permanent Delete]` / `[✖️ Cancel]`); purges SQLCipher observations/citations and unlinks `{blob_id}.enc`. |
-| `/cancel` | Current Topic (`message_thread_id`) | Cancels any active onboarding, `/dependant add`, document quarantine prompt, or `OnElicitationRequest` wizard in that Topic. |
+| `/start <token>` | Private chat (unauthenticated redemption) | Verifies 32-byte `SHA-256` token digest via `CryptographicOperations.FixedTimeEquals` in `control.db`, binds `(telegram_user_id, telegram_chat_id)`, deletes `/start` message, and launches the `self` onboarding wizard (which inserts `medical.db.patients`, binds `self` clinical chat on `message_thread_id = 0`, and activates the account upon completion). |
+| `/dependant add` | Any Topic in active allowlisted chat | Runs guided dependant wizard -> calls `createForumTopic` (`message_thread_id > 0`, e.g., `🧒 Child: <Name>`) -> inserts UUIDv7 `patient_id` in `medical.db.patients` and `(telegram_chat_id, message_thread_id, topic_purpose = 'clinical') -> patient_id` in `control.db.topic_patient_routes` -> pins `/whoami` header inside the new Topic. |
+| `/patients` | Any Topic in active allowlisted chat | Lists all household patients (`self` + dependants) with relationship, age, `Adult`/`Pediatric` mode, bound `'clinical'` (`message_thread_id = 0` for `self`, `> 0` for dependants) & `'personal_trainer'` (`message_thread_id > 0`) Topic titles, document count, and latest lab date, plus `[➕ Add Dependant]` button. |
+| `/whoami` | Current Topic (`message_thread_id`) | Renders full active patient context card for the current Topic: Display Name, Relationship, DOB & exact age, Sex at Birth, Clinical Mode, Topic Purpose (`clinical` / `personal_trainer`), latest Weight/Height + timestamp, Allergies, Document count, Language, and `message_thread_id`. |
+| `/trainer start` | Any bound Topic in active allowlisted chat | **Always** creates (via Bot API 9.4 `createForumTopic`, `message_thread_id > 0`) or focuses the patient's dedicated `🏋️ Personal Trainer — <PatientName>` Forum Topic—even for `self`—ensuring `(user_id, patient_id, topic_purpose = 'personal_trainer')` exists in `control.db.topic_patient_routes` (Section 8.2). |
+| `/trainer goal` | Patient's `personal_trainer` Topic | Launches the interactive Elicitation wizard to capture/update canonical `goal_type`, `days_per_week`, `session_minutes` (`15..240`), and `available_equipment_json` in `medical.db.training_goals` via `SetTrainingGoalAsync` (Section 8.3). |
+| `/trainer routine` | Patient's `personal_trainer` Topic | Generates the next workout session or microcycle (`TrainingRoutineProposalDto`) after mandatorily executing `GetTrainingDiaryAnalysis` and `GetReadOnlyMedicalTrainingProfile` and persisting via `SaveTrainingRoutineAsync` (Section 8.4). |
+| `/trainer progress [exercise]` | Patient's `personal_trainer` Topic | Renders an **in-memory** server-side PNG progression chart (`decimal` `e1rm_kg`, session/weekly `tonnage_kg`, `acwr`, and `bodyweight_kg` over time) via `AiMedical.ClinicalEngine` + `AiMedical.Storage` and streams it to the Trainer Topic without writing unencrypted PNGs to disk (Section 8.6). |
+| `/export` | Current Topic (`message_thread_id`) | Prompts `[📦 Current Patient (<Name>)]` or `[🏠 Entire Household]`, then streams a portable archive (`manifest.json`, longitudinal labs & training diary CSV/JSON, clinical summary Markdown, and optional decrypted original PDFs) directly into the Topic with SHA-256 digest. |
+| `/delete_document` | Current `'clinical'` Topic (`message_thread_id`) | Lists ingested documents belonging **only** to the active Topic's `PatientId` via paginated inline buttons; requires 2-step inline confirmation (`[🗑 Confirm Permanent Delete]` / `[✖️ Cancel]`); purges SQLCipher observations/citations and unlinks `{blob_id}.enc`. |
+| `/cancel` | Current Topic (`message_thread_id`) | Cancels any active onboarding, `/dependant add`, `/trainer goal`, document quarantine prompt, or `OnElicitationRequest` wizard in that Topic. |
 
 ### 5.3 `/dependant add` Topic Creation Flow
 
 1. User invokes `/dependant add` (or taps `[➕ Add Dependant]` from `/patients`).
 2. Wizard collects:
-   - **Relationship:** `[🧒 Child]`, `[🧑 Spouse / Partner]`, `[🧓 Parent]`, `[👤 Other Dependant]`
+   - **Relationship:** `[🧒 Child]` (`relationship = 'child'`), `[🧑 Spouse / Partner]`, `[🧓 Parent]`, `[👤 Other Dependant]` (`relationship = 'dependant'`)
    - **Display & Legal Full Name:** e.g., `Maya` / `Maya Petrova`
    - **Date of Birth (`YYYY-MM-DD`):** e.g., `2020-07-14` (`NOT NULL`; automatically activates `Pediatric Mode` if `< 18y`)
    - **Sex at Birth:** `[Female]`, `[Male]`, `[Intersex / Unknown]` (`NOT NULL`)
@@ -431,7 +470,10 @@ Server-side state validates `(telegram_user_id, telegram_chat_id, message_thread
 
 ### 7.1 Streaming Upload & AEAD Vault Persistence
 
-1. **Accepted Attachments:**
+0. **Clinical-Only Topic Gate (`topic_purpose == 'clinical'` Required — ADR-010):**
+   - Clinical document and image ingestion is permitted **exclusively** inside `'clinical'` Topics (`message_thread_id = 0` for `self`, or a dependant's dedicated `'clinical'` Forum Topic `message_thread_id > 0`).
+   - If a user uploads a PDF or image (`Message.Document` or `Message.Photo`) inside a **`personal_trainer`** Forum Topic (`topic_purpose == 'personal_trainer'`), `AiMedical.Bot.Host` **never downloads, encrypts, stages, ingests, or stores** the attachment on disk or in `medical.db`; it refuses trainer-thread ingestion immediately and replies in the user's detected language (`ADR-005`) directing them to upload clinical documents in `<PatientName>`'s Clinical Topic (`message_thread_id = 0` General clinical chat for `self`, or `<PatientName>`'s Clinical Forum Topic for a dependant), where the Section 7.2 Hard DOB Mismatch Guard applies.
+1. **Accepted Attachments (in `'clinical'` Topics):**
    - `Message.Document`: `application/pdf`, `image/png`, `image/jpeg`, `image/webp`, `image/tiff` (verified by magic header bytes, not filename extension alone).
    - `Message.Photo`: Selects largest `PhotoSize`; if `Message.MediaGroupId` is present, buffers up to `400ms` (max `10` pages) into one multi-page document ingestion bundle.
    - **Size Guard:** Telegram Bot API `getFile` caps downloads at `20 MB`. Files `> 20 MB` are rejected before download with localized guidance to split or export the original digital PDF.
@@ -475,8 +517,104 @@ Longitudinal charts are rendered **100% server-side in-process** strictly into a
 
 ---
 
-## 8. Structured Observability & PHI Redaction Guarantees
+## 8. Personal Trainer Dedicated Forum Topic & Training Diary UX (ADR-009 & ADR-010)
 
-- **Permitted Structured Log Fields:** `TimestampUtc`, `LogLevel`, `EventId`, `UserId` (36-char lowercase UUIDv7), `PatientId` (36-char lowercase UUIDv7), `UpdateId`, `MessageThreadId`, `CommandOrFlow`, `LoincCodesCount`, `DurationMs`, `RetryAttempt`, `ExceptionType`.
-- **Strictly Redacted / Forbidden in Logs:** `TELEGRAM__BOTTOKEN`, raw `/start <token>`, `TelegramUserId`/`Username` in info logs, message bodies, callback labels, patient names, DOBs, national IDs, PDF filenames, OCR text, lab numeric values, and file paths containing user display names.
-- **Immutable Security Audit Trail (`control.db.security_audit_events`):** Security-sensitive lifecycle events (`account_provisioned`, `account_status_changed`, `invite_issued`, `invite_redeemed`, `revoked_leaked_in_group`, `unauthorized_update_dropped`, `unmapped_topic_blocked`, `topic_route_bound`, `topic_route_archived`, `pdf_identity_verified`, `pdf_identity_quarantined`, `pdf_identity_rerouted`, `pdf_identity_confirmed_alias`, `pdf_identity_discarded`, `document_deleted`, `vault_exported`) are recorded append-only with `TimeProvider` UTC timestamps and zero PHI.
+Each household patient (`self` or dependant) can activate a dedicated longitudinal strength and conditioning space inside the same private Telegram chat, backed by deterministic `decimal`-based C# training math (`TrainingAnalyticsCalculator` in `AiMedical.ClinicalEngine`) and **strictly read-only** clinical safety context (`ITrainerPatientScope` in `AiMedical.Domain`).
+
+### 8.1 Topic Routing, Session Separation & Read-Only Medical Boundary
+
+- **Dedicated Forum Topic Route (`control.db.topic_patient_routes`, Always `message_thread_id > 0`):**
+  - While primary `self` clinical chat uses `message_thread_id = 0` (`topic_purpose = 'clinical'`), `/trainer start` **always** provisions a dedicated Bot API 9.4 Forum Topic (`message_thread_id > 0`, `topic_purpose = 'personal_trainer'`, titled `🏋️ Personal Trainer — <PatientName>`)—**even for `self`**—enforced by `CHECK (topic_purpose = 'clinical' OR message_thread_id > 0)`, `UNIQUE (user_id, patient_id, topic_purpose)`, and `UNIQUE (telegram_chat_id, message_thread_id)`.
+- **Isolated `CopilotSession` (`UNIQUE (patient_id, session_purpose)`):**
+  - Keyed by `(UserId, PatientId, SessionPurpose = 'personal_trainer')` and enforced by `UNIQUE (patient_id, session_purpose)` in `medical.db.copilot_sessions` (`CopilotClientMode.Empty`), preventing workout set-logging chatter from displacing clinical anamnesis context while keeping per-patient isolation airtight.
+- **`ITrainerPatientScope` Read/Write Enforcement (`AiMedical.Domain.Training` — ADR-010):**
+  - Exposes **only** these seven patient-pinned async methods (`ITrainerPatientScope` never inherits from `IPatientClinicalScope` and exposes **zero** clinical write or blob methods):
+    1. `GetActiveTrainingGoalAsync(CancellationToken ct)` — Reads the active `training_goals` row for pre-populating `/trainer goal` and `/trainer start` status cards.
+    2. `SetTrainingGoalAsync(SetTrainingGoalRequestDto request, CancellationToken ct)` — Inserts/updates `medical.db.training_goals` (`goal_id` UUIDv7).
+    3. `LogWorkoutSessionAsync(LogWorkoutSessionRequestDto request, CancellationToken ct)` — Inserts `medical.db.workout_sessions` (`workout_session_id` UUIDv7) and normalized `workout_sets` (`workout_set_id` UUIDv7).
+    4. `UpdateWorkoutSetAsync(UpdateWorkoutSetRequestDto request, CancellationToken ct)` — Mutates an existing `workout_sets` row in place (`WorkoutSetId`, `Reps`, `LoadKg`, `DurationSeconds`, `DistanceMeters`, `Rir`, `Rpe`, `PainFlag`, `PainLocation`, `PainSeverity`, `PainNotes`) when the user taps `[✏️ Edit Set]` or `[⚠️ Flag Pain]`.
+    5. `GetTrainingDiaryAnalysisAsync(int lookbackDays, CancellationToken ct)` — Computes deterministic `decimal` longitudinal progression metrics via `TrainingAnalyticsCalculator`.
+    6. `GetReadOnlyMedicalTrainingProfileAsync(CancellationToken ct)` — Projects **read-only** clinical safety context (musculoskeletal injuries/orthopedic restrictions, chronic diagnoses, longitudinal weight/BMI/anthropometrics, exercise-relevant lab flags, active medications/supplements including NSAID/fluoroquinolone/hypoglycemia precautions, and deterministic youth `< 18y` bounds via `DateOfBirth` + `TimeProvider`).
+    7. `SaveTrainingRoutineAsync(TrainingRoutineProposalDto proposal, string medicalConstraintsSnapshotJson, CancellationToken ct)` — Persists a verified `TrainingRoutineProposalDto` into `medical.db.training_routines` (`routine_id` UUIDv7, archiving any prior `'active'` routine to `'superseded'`).
+  - **Youth `< 18y` Resistance-Training Bounds (ADR-010):** Whenever `Age < 18`, `TrainingAnalyticsCalculator` and `OnAgentStop` strictly **prohibit `1RM` or `< 6`-rep max testing** and require prescribed working `reps >= 8` (`8..15` range) and `RPE <= 8.0` (`RIR >= 2`), alongside open epiphyseal/apophyseal load precautions and mandatory adult supervision notes.
+  - **Trainer-Topic Document Upload Refusal (ADR-010):** Clinical PDFs and images posted in a `personal_trainer` Topic are **never downloaded, ingested, staged, or stored** from the trainer thread; `AiMedical.Bot.Host` refuses trainer ingestion and replies in the user's language (`ADR-005`) directing them to upload clinical documents in that patient's Clinical Topic (`message_thread_id = 0` for `self`, or `<PatientName>`'s `'clinical'` Forum Topic `message_thread_id > 0`).
+  - **Language Mirroring (`ADR-005`):** All trainer cards, inline buttons, coaching cues, and safety caveats mirror the user's per-turn message language while normalizing canonical `snake_case` English exercise slugs internally for longitudinal analytics.
+
+### 8.2 `/trainer start` — Dedicated Forum Topic Provisioning & Focus
+
+1. User sends `/trainer start` inside any bound Topic for `<PatientName>` (e.g., General `message_thread_id = 0` for `self`, or `🧒 Child: Maya` for `Maya`).
+2. `AiMedical.Bot.Host` resolves `(user_id, patient_id)` from `control.db.topic_patient_routes` and checks for an existing `'active'` row with `(user_id, patient_id, topic_purpose = 'personal_trainer')`:
+   - **Provision New Trainer Topic (when absent — always `message_thread_id > 0`, even for `self`):**
+     - Generates lowercase 36-char UUIDv7 `route_id = Guid.CreateVersion7().ToString("D")`.
+     - Calls Telegram Bot API 9.4 `CreateForumTopic(chatId, name: $"🏋️ Personal Trainer — {patient.DisplayName}")` (returning `topic.MessageThreadId > 0`; General `message_thread_id = 0` remains exclusively `self` `'clinical'`).
+     - Atomically inserts/updates `topic_patient_routes(route_id, user_id, telegram_chat_id, topic.MessageThreadId, patient_id, topic_purpose = 'personal_trainer', route_status = 'active')` + `topic_route_bound` row into `control.db.security_audit_events`.
+     - Sends and pins the Trainer Safety & Context Header inside `topic.MessageThreadId` (`🏋️ <PatientName> · Personal Trainer · Read-Only Medical Safety Active`, plus `🧒 Pediatric Coaching Mode (No 1RM / <6-Rep Max · Reps 8–15 · RPE ≤ 8.0)` if `Age < 18`) with a quick-action button `[🎯 Set Training Goal (/trainer goal)]`, and posts a pointer reply in the originating Topic.
+   - **Focus Existing Trainer Topic (idempotent):**
+     - Queries `ITrainerPatientScope.GetActiveTrainingGoalAsync` and posts a concise status card inside the existing `🏋️ Personal Trainer — <PatientName>` Topic (`message_thread_id > 0`) summarizing the active `training_goals` profile and most recent `workout_sessions` entry, and (if invoked from the `'clinical'` Topic) replies with a direct thread pointer without creating a duplicate Forum Topic.
+
+### 8.3 `/trainer goal` — Interactive Goal & Equipment Elicitation Wizard
+
+Invoking `/trainer goal` inside the `personal_trainer` Topic (or tapping `[🎯 Set Training Goal]`) pre-loads any current goal via `ITrainerPatientScope.GetActiveTrainingGoalAsync` and runs a structured wizard through `TelegramElicitationBridge` (Stage 3 non-deadlocking fast-path using compact `<= 64`-byte `callback_data`, e.g., `trn:8a31f0c2:1:s:2`):
+
+| Step | Parameter | Native Telegram Control | Validation & Persistence (`medical.db.training_goals` via `SetTrainingGoalAsync`) |
+|---:|---|---|---|
+| 1 | **Primary Goal Type** | 8 inline buttons: `[💪 Hypertrophy]`, `[📈 Weight Gain & Hypertrophy]`, `[🏋️ Strength]`, `[🔥 Fat Loss]`, `[⚖️ Body Recomposition]`, `[🏃 Endurance]`, `[🧘 Rehab & Mobility]`, `[❤️ General Fitness]` | Maps `1:1` to canonical `training_goals.goal_type` enum (`'hypertrophy' \| 'weight_gain_hypertrophy' \| 'strength' \| 'fat_loss' \| 'body_recomposition' \| 'endurance' \| 'rehab_mobility' \| 'general_fitness'`, ADR-010; youth `< 18y` `'fat_loss'` applies growth-safe body-composition guardrails). |
+| 2 | **Days per Week** | Inline buttons: `[2d]` `[3d]` `[4d]` `[5d]` `[6d]` (`[1d]` / `[7d]` available) | Integer `days_per_week` (`BETWEEN 1 AND 7`). |
+| 3 | **Session Duration** | Inline buttons: `[30 min]` `[45 min]` `[60 min]` `[90 min]` `[120 min]` `[✍️ Custom 15–240 min]` | Integer `session_minutes` (`BETWEEN 15 AND 240`, ADR-010). |
+| 4 | **Available Equipment** | Multi-select checklist: `[☑️ Barbell & Rack]`, `[☑️ Dumbbells]`, `[⬜ Machines / Cables]`, `[⬜ Kettlebells / Bands]`, `[⬜ Bodyweight / Pull-up Bar]`, `[⬜ Cardio Erg]` + `[✔️ Confirm]` | Normalized canonical equipment array JSON (`available_equipment_json`). |
+| 5 | **Target Summary & Notes** | `ForceReplyMarkup` (`target_summary`, optional `target_weight_kg`) + `[⏭ Use Default Summary]` | Non-empty `target_summary` (`<= 500` chars); commits UUIDv7 `goal_id` in `training_goals` via `ITrainerPatientScope.SetTrainingGoalAsync` and renders `[📋 Generate Next Routine (/trainer routine)]`. |
+
+### 8.4 `/trainer routine` — Diary-Grounded & Medically Constrained Prescription
+
+When the user invokes `/trainer routine` in the Trainer Topic:
+
+1. **Mandatory Two-Tool Safety Gate (`ADR-009` & `ADR-010`):** Before emitting a structured `TrainingRoutineProposalDto`, the Personal Trainer specialist in `AiMedical.Harness` **must** call:
+   - `GetTrainingDiaryAnalysis` (`ITrainerPatientScope.GetTrainingDiaryAnalysisAsync`, backed by deterministic `decimal`-based `TrainingAnalyticsCalculator` in `AiMedical.ClinicalEngine`: per-lift `decimal` `e1rm_kg` trends, `tonnage_kg`, progressive overload readiness, weekly acute:chronic `acwr` volume-spike ratios, stall/deload indicators, and unresolved pain flags).
+   - `GetReadOnlyMedicalTrainingProfile` (`ITrainerPatientScope.GetReadOnlyMedicalTrainingProfileAsync`: musculoskeletal/orthopedic restrictions, chronic conditions, cardiovascular/medication precautions, recent anthropometrics/labs, and youth `< 18y` bounds).
+   - **Canonical `TrainingRoutineProposalDto` Contract (`AiMedical.Domain.Training` — ADR-010):** Carries `Guid RoutineId`, `Guid GoalId`, `string Title`, `DateTimeOffset BasedOnDiaryThroughUtc`, `int AnalyzedSessionCount`, `bool ExertionalRedFlagStopTriggered`, `string? ExertionalRedFlagEscalationMessage`, `IReadOnlyList<string> AppliedMedicalConstraintNotes`, `IReadOnlyList<PrescribedWorkoutDayDto> WorkoutDays` (`PrescribedExerciseDto` items with `decimal? TargetLoadKg`, `decimal? TargetRpe`, `int? TargetRir`, `int RestSeconds`, and `string? CoachingAndSafetyCueLocalized`), `IReadOnlyList<string> CalculationProvenanceIds`, `IReadOnlyList<EvidenceCitationDto> EvidenceCitations`, and `string UserLanguageTag`.
+   - The `OnAgentStop` verifier mechanically blocks any routine proposal that skipped either tool, contradicted `decimal` diary metrics, loaded an injured structure without modification, or violated youth `< 18y` bounds (`1RM` or `< 6`-rep max testing forbidden; prescribed `reps >= 8` [`8..15` range] and `RPE <= 8.0` [`RIR >= 2`] required).
+2. **Exertional Red-Flag Escalation vs Routine Card Persistence:**
+   - If `ExertionalRedFlagStopTriggered == true` (e.g., exertional chest pain, syncope, acute dyspnea, or acute radicular/structural trauma reported in turn), `AiMedical.Bot.Host` suppresses workout prescription and renders `ExertionalRedFlagEscalationMessage` immediately with stop-exercise and local emergency evaluation instructions (`112` / `155` / `911`).
+   - Otherwise, renders the localized session or microcycle card displaying `AppliedMedicalConstraintNotes` safety/adaptation badges, `BasedOnDiaryThroughUtc` (`AnalyzedSessionCount` sessions reviewed), ordered exercises, target sets × rep ranges, `decimal` target load (`kg`) or `RPE`/`RIR`, rest timers, and inline buttons `[✅ Adopt Routine]` / `[🔄 Swap Exercise or Duration]`, persisting a UUIDv7 `routine_id` row in `medical.db.training_routines` (`goal_id`, `based_on_diary_through_utc`, `analyzed_session_count`, `medical_constraints_snapshot_json`, `prescribed_plan_json`) via `ITrainerPatientScope.SaveTrainingRoutineAsync`.
+
+### 8.5 Free-Text Workout Diary Logging in the Trainer Topic
+
+Any non-command free-text workout report sent inside `🏋️ Personal Trainer — <PatientName>` (e.g., *"did 3 sets of 10 reps of romanian dead lift 80kg"*, *"squat 100kg x 5, 5, 5 @ RPE 8, bodyweight 78.4kg"*, or localized Russian/Czech equivalents) flows through the structured diary intake pipeline:
+
+1. **Structured Extraction + Deterministic `decimal` C# Math (ADR-010):**
+   - Parses performed exercise(s) mapped to canonical `snake_case` `exercise_code` slugs and canonical `workout_sets.movement_pattern` values:
+     `'hinge' | 'squat' | 'horizontal_push' | 'horizontal_pull' | 'vertical_push' | 'vertical_pull' | 'lunge_single_leg' | 'carry' | 'core' | 'isolation' | 'cardio' | 'mobility'`
+     *(always `'hinge'`, **never** `'hip_hinge'` — e.g., `"romanian dead lift"` normalizes to `exercise_code = 'romanian_deadlift'`, `movement_pattern = 'hinge'`).*
+   - Captures set count, `reps` per set, `decimal? load_kg` (converting `lb` -> `kg` deterministically in `decimal` C# math when needed), optional `decimal? rpe` (`1.0m..10.0m`) / `int? rir` (`0..10`), optional `decimal? bodyweight_kg`, and structured `workout_sets` pain columns (`pain_flag` `0 | 1`, `pain_location TEXT NULL`, `pain_severity INTEGER NULL` `1..10`, `pain_notes TEXT NULL`).
+   - `TrainingAnalyticsCalculator` (`AiMedical.ClinicalEngine`) deterministically computes all externally facing metrics as **`decimal` (never `double`)**:
+     - **Exercise & Session Tonnage (`decimal tonnage_kg`):** $\sum (\text{reps}_i \times \text{load\_kg}_i)$ (e.g., $3 \times 10 \times 80.0\text{m}\,\text{kg} = 2{,}400.0\text{m}\,\text{kg}$).
+     - **Estimated 1RM (`decimal? e1rm_kg`), `decimal? acwr` & Overload Delta:** Deterministic `1..12` rep-capped Epley/Brzycki `e1rm_kg`, rolling `acwr`, and exact `decimal` delta (`+kg` / `%`) against the patient's prior logged exposures for that canonical exercise.
+   - Commits UUIDv7 `workout_session_id` (`workout_sessions`) and `workout_set_id` (`workout_sets`) rows in `medical.db` via `ITrainerPatientScope.LogWorkoutSessionAsync`.
+2. **Structured Confirmation Card & `UpdateWorkoutSetAsync` Inline Controls (`<= 64`-Byte Callbacks):**
+   - Replies in the user's language with a concise confirmation card:
+     ```text
+     🏋️ Alex · Workout Logged (2026-11-30)
+     • Romanian Deadlift (hinge): 3 × 10 @ 80.0 kg
+     • Session Tonnage: 2,400.0 kg  |  Est. 1RM (e1RM): 106.7 kg (+2.7 kg vs last session)
+     ```
+   - Attaches inline action buttons (`wlog:<state8>:edit`, `wlog:<state8>:pain`):
+     - **`[✏️ Edit Set]` (`ITrainerPatientScope.UpdateWorkoutSetAsync` / `UpdateWorkoutSetRequestDto`)** — Opens an inline correction step (`Reps`, `decimal LoadKg`, `DurationSeconds`, `DistanceMeters`, `Rir`, or `decimal Rpe`), persists the updated set row in `medical.db.workout_sets` via `UpdateWorkoutSetAsync(UpdateWorkoutSetRequestDto request, CancellationToken ct)`, recomputes deterministic `decimal` `tonnage_kg` & `e1rm_kg` in `AiMedical.ClinicalEngine`, and edits the confirmation card in place.
+     - **`[⚠️ Flag Pain]` (`ITrainerPatientScope.UpdateWorkoutSetAsync` / `UpdateWorkoutSetRequestDto`)** — Prompts via `TelegramElicitationBridge` for `PainLocation` (anatomical site), `PainSeverity` (`1..10`), and `PainNotes` (movement trigger / symptom character), persists `PainFlag = true` (`pain_flag = 1`), `PainLocation`, `PainSeverity`, and `PainNotes` on the target `workout_sets` row(s) via `UpdateWorkoutSetAsync(UpdateWorkoutSetRequestDto request, CancellationToken ct)` so `TrainingAnalyticsCalculator` automatically regresses/substitutes that movement pattern on the next `/trainer routine`, and immediately displays an urgent exertional red-flag stop/evaluation banner if acute red-flag symptoms (e.g., audible pop/tear, radicular numbness/weakness, chest pain, syncope) are indicated.
+
+### 8.6 `/trainer progress [exercise]` — In-Memory Server-Side PNG Progression Charting
+
+1. **Command Resolution:**
+   - `/trainer progress <exercise>` (e.g., `/trainer progress romanian deadlift`) fuzzy-matches `<exercise>` (across English and localized aliases) to the patient's logged canonical `exercise_code` slug in `medical.db.workout_sets`.
+   - `/trainer progress` (without arguments) renders a multi-panel summary (`decimal` weekly `tonnage_kg` + `acwr` + `bodyweight_kg` + top compound lift `e1rm_kg` trajectories) alongside quick-pick inline buttons (`tprg:<state8>:<idx>`) for individual logged exercises.
+2. **Strict In-Memory Rendering & Streaming (`ADR-007`, `ADR-009` & `ADR-010`):**
+   - `AiMedical.Bot.Host` coordinates `AiMedical.Storage` + `TrainingAnalyticsCalculator` (`AiMedical.ClinicalEngine`) to render a high-DPI (`2x`, `1200×720 px`, Latin + Cyrillic glyph support) PNG chart **exclusively into an in-memory `MemoryStream`**.
+   - Unencrypted `.png` files are **never** written to `{DataRoot}` or OS temporary directories, and external charting APIs are never called.
+   - Plots proportional calendar dates on the X-axis (`TimeProvider` UTC), primary `decimal` `e1rm_kg` curve (suppressed when `Age < 18` or `reps > 12` in favor of submaximal work/tonnage progression), per-session/weekly `tonnage_kg` bars, optional `bodyweight_kg` trend overlay, and `⚠️` markers on `pain_flag = 1` sessions, then streams the `MemoryStream` directly into the patient's `🏋️ Personal Trainer — <PatientName>` Topic via `SendPhoto` (`message_thread_id`, `ProtectContent = true`) with a localized progression summary caption.
+
+---
+
+## 9. Structured Observability & PHI Redaction Guarantees
+
+- **Permitted Structured Log Fields:** `TimestampUtc`, `LogLevel`, `EventId`, `UserId` (36-char lowercase UUIDv7), `PatientId` (36-char lowercase UUIDv7), `TopicPurpose` (`clinical` | `personal_trainer`), `InferenceMode` (`copilot` | `openai_compatible` | `azure_foundry`), `UpdateId`, `MessageThreadId`, `CommandOrFlow`, `LoincCodesCount`, `DurationMs`, `RetryAttempt`, `ExceptionType`.
+- **Strictly Redacted / Forbidden in Logs:** `TELEGRAM__BOTTOKEN`, `AIMED__INFERENCE__APIKEY`, Entra ID bearer tokens, raw `/start <token>`, `TelegramUserId`/`Username` in info logs, message bodies, workout diary notes/loads/pain descriptions, callback labels, patient names, DOBs, national IDs, PDF filenames, OCR text, lab numeric values, and file paths containing user display names.
+- **Immutable Security Audit Trail (`control.db.security_audit_events`):** Security-sensitive lifecycle events (`account_provisioned`, `account_status_changed`, `onboarding_completed`, `invite_issued`, `invite_redeemed`, `invite_revoked`, `invite_revoked_leaked_in_group`, `invite_rejected`, `unauthorized_update_dropped`, `unmapped_topic_blocked`, `topic_route_bound`, `topic_route_archived`, `pdf_identity_verified`, `pdf_identity_quarantined`, `pdf_identity_rerouted`, `pdf_identity_confirmed_alias`, `pdf_identity_discarded`, `vault_integrity_error`) are recorded append-only with `TimeProvider` UTC timestamps and zero PHI.

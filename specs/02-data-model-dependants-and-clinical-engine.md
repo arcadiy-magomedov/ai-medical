@@ -1,12 +1,12 @@
 # Specification 02 — Data Model, Dependants Isolation & Deterministic Clinical Engine
 
-- **Author:** `data` (Data Engineer) · **Revised By:** `lead` (Technical Lead — ADR-007 Reconciliation)
-- **Status:** Approved Baseline (ADR-007 Aligned)
+- **Author:** `data` (Data Engineer) · **Revised By:** `lead` (ADR-007 Reconciliation), `data` (ADR-008 & ADR-009 Personal Trainer & Diary Extension), `lead` (ADR-010 Post-Review Canonical Alignment)
+- **Status:** Approved Baseline (ADR-007, ADR-008, ADR-009 & ADR-010 Aligned)
 - **Date:** 2026-11-30
-- **Implements:** ADR-002 (Per-User Vault Isolation), ADR-003 (Household Dependants & Pediatric Isolation), ADR-004 (Layer 1 Deterministic Clinical Math), ADR-005 (Multilingual Intake + Canonical LOINC/RxNorm), ADR-006 (`TimeProvider` & Zero-PHI Leak Guardrails), ADR-007 (Canonical Cross-Spec & Scaffold Contract Alignment)
+- **Implements:** ADR-002 (Per-User Vault Isolation), ADR-003 (Household Dependants & Pediatric Isolation), ADR-004 (Layer 1 Deterministic Clinical Math), ADR-005 (Multilingual Intake + Canonical LOINC/RxNorm), ADR-006 (`TimeProvider` & Zero-PHI Leak Guardrails), ADR-007 (Canonical Cross-Spec & Scaffold Contract Alignment), ADR-008 (Inference-Agnostic Deterministic Engine & Verifier Contracts), ADR-009 (Personal Trainer Dedicated Forum Topic, Training Diary & Read-Only Medical Safety Context), ADR-010 (Post-Review Canonical Alignment for Inference Backends & Personal Trainer)
 - **Target Assemblies:** `AiMedical.Domain`, `AiMedical.Storage`, `AiMedical.ClinicalEngine`
 
-> **Synthetic Data Notice:** All patient names, dates of birth, identifiers, hashes, and lab measurements in this specification are 100% synthetic examples generated for schema documentation.
+> **Synthetic Data Notice:** All patient names, dates of birth, identifiers, hashes, lab measurements, and workout diary entries in this specification are 100% synthetic examples generated for schema documentation.
 
 ---
 
@@ -23,16 +23,16 @@
 ├── control.db-shm
 └── users/
     └── {user_id}/                               # Provisioned by `aimed user create` (36-char lowercase UUIDv7)
-        ├── medical.db                           # SQLCipher-encrypted per-account household PHI vault
+        ├── medical.db                           # SQLCipher-encrypted per-account household PHI & training diary vault
         ├── medical.db-wal
         ├── medical.db-shm
         └── blobs/
             └── {blob_id}.enc                    # AES-256-GCM encrypted source blobs (never unencrypted .pdf on disk)
 ```
 
-#### Canonical Provisioning, Identifier & Blob Storage Invariants (ADR-007)
+#### Canonical Provisioning, Identifier & Blob Storage Invariants (ADR-007, ADR-009 & ADR-010)
 
-1. **UUIDv7 Primary Identifiers:** Every primary entity ID (`user_id`, `patient_id`, `invite_id`, `document_id`, `observation_id`, `blob_id`, `staging_id`, `measurement_id`, `regimen_id`, `exposure_id`, `episode_id`) is a lowercase 36-character **UUIDv7** string generated via `Guid.CreateVersion7().ToString("D")`.
+1. **UUIDv7 Primary Identifiers:** Every primary entity ID (`user_id`, `patient_id`, `invite_id`, `binding_id`, `route_id`, `document_id`, `observation_id`, `blob_id`, `staging_id`, `measurement_id`, `regimen_id`, `exposure_id`, `episode_id`, `session_binding_id`, `goal_id`, `routine_id`, `workout_session_id`, `workout_set_id`) is a lowercase 36-character **UUIDv7** string generated via `Guid.CreateVersion7().ToString("D")`.
 2. **Offline `aimed` CLI Grammar & Deferred `self` Patient Insertion:**
    - Canonical admin commands:
      - `aimed user create --display-name "<name>" [--ttl-minutes <int>]` (default `30`, range `5..1440`)
@@ -41,11 +41,11 @@
      - `aimed user revoke --user-id <uuid> [--reason "<text>"]`
      - `aimed doctor`
    - `aimed user create` creates `{DataRoot}/users/{user_id}/` and `{DataRoot}/users/{user_id}/blobs/`, initializes SQLCipher-encrypted `{DataRoot}/users/{user_id}/medical.db` with full schema DDL **without inserting any placeholder `patients` row**, and inserts `accounts` (`status = 'pending_onboarding'`) plus `onboarding_invites` (`token_sha256` 32-byte `BLOB`) in `control.db`.
-   - The primary `self` row in `medical.db.patients` (requiring both `date_of_birth` `NOT NULL` and `sex_at_birth` `NOT NULL`) is inserted **only** upon completing the `/start <token>` onboarding wizard in a private Telegram chat, which atomically binds the General topic (`message_thread_id = 0`) in `control.db.topic_patient_routes` and transitions `control.db.accounts.status` from `'pending_onboarding'` to `'active'`.
+   - The primary `self` row in `medical.db.patients` (requiring both `date_of_birth` `NOT NULL` and `sex_at_birth` `NOT NULL`) is inserted **only** upon completing the `/start <token>` onboarding wizard in a private Telegram chat, which atomically binds the primary `self` clinical chat to the General topic (`message_thread_id = 0`, `topic_purpose = 'clinical'`) in `control.db.topic_patient_routes` and transitions `control.db.accounts.status` from `'pending_onboarding'` to `'active'`. By contrast, `/trainer start` **always** creates a dedicated Forum Topic (`message_thread_id > 0`, `topic_purpose = 'personal_trainer'`) even for `self`.
 3. **Encrypted-Only On-Disk Blobs & In-Memory Charts:**
    - All uploaded documents—both unverified quarantined uploads and verified clinical documents—are streamed from Telegram HTTPS into memory (`<= 20 MiB`) and persisted on disk **exclusively** at `{DataRoot}/users/{user_id}/blobs/{blob_id}.enc` encrypted with **AES-256-GCM** using a per-user HKDF-SHA256 derived key `K_blob(user_id)`. Unencrypted `.pdf` or image paths **never** exist on disk.
    - Quarantine vs. verified lifecycle state is tracked strictly inside `medical.db` (`document_intake_staging` vs. `clinical_documents`).
-   - Longitudinal biomarker and anthropometric PNG trend charts are rendered strictly in-memory (`MemoryStream`) and are never written unencrypted to disk.
+   - Longitudinal biomarker, anthropometric, and training progression (`e1RM` / weekly tonnage) PNG trend charts are rendered strictly in-memory (`MemoryStream`) and are never written unencrypted to disk.
 
 ### 1.2 Storage Engine & Connection Invariants
 
@@ -207,9 +207,15 @@ CREATE INDEX IF NOT EXISTS ix_telegram_bindings_active_lookup
     ON telegram_bindings(telegram_user_id, telegram_chat_id)
     WHERE is_active = 1;
 
--- 4. 1:1 Topic -> Patient routing table (SINGLE SOURCE OF TRUTH in control.db; never duplicated in medical.db)
---    message_thread_id = 0 represents the default General topic (`self`);
---    message_thread_id > 0 represents a Bot API 9.4 Private-Chat Forum Topic (`self` or dependant).
+-- 4. Purpose-isolated Topic -> (Patient, Purpose) routing table (SINGLE SOURCE OF TRUTH in control.db; never duplicated in medical.db)
+--    * message_thread_id = 0 represents the primary `self` clinical chat (General topic, strictly topic_purpose = 'clinical');
+--    * message_thread_id > 0 represents a Bot API 9.4 Private-Chat Forum Topic:
+--      - topic_purpose = 'clinical' for household dependants (`child` / `dependant`), OR
+--      - topic_purpose = 'personal_trainer' for dedicated Personal Trainer topics (`🏋️ Personal Trainer — <PatientName>`).
+--        `/trainer start` ALWAYS creates a dedicated Forum Topic (`message_thread_id > 0`, `topic_purpose = 'personal_trainer'`),
+--        EVEN FOR `self` (General topic `message_thread_id = 0` is never shared with trainer sessions).
+--    * If a user deletes a Forum Topic in Telegram UI and re-runs `/trainer start` or `/dependant`, AiMedical.Storage
+--      atomically updates `message_thread_id` and `route_status = 'active'` in-place via `ON CONFLICT(user_id, patient_id, topic_purpose)`.
 CREATE TABLE IF NOT EXISTS topic_patient_routes (
     route_id           TEXT    NOT NULL PRIMARY KEY
                        CHECK (length(route_id) = 36 AND route_id = lower(route_id)),
@@ -218,23 +224,28 @@ CREATE TABLE IF NOT EXISTS topic_patient_routes (
     message_thread_id  INTEGER NOT NULL CHECK (message_thread_id >= 0),
     patient_id         TEXT    NOT NULL
                        CHECK (length(patient_id) = 36 AND patient_id = lower(patient_id)),
+    topic_purpose      TEXT    NOT NULL DEFAULT 'clinical'
+                       CHECK (topic_purpose IN ('clinical', 'personal_trainer')),
     route_status       TEXT    NOT NULL DEFAULT 'active'
                        CHECK (route_status IN ('active', 'archived')),
     created_at_utc     TEXT    NOT NULL,
     updated_at_utc     TEXT    NOT NULL,
+    -- Personal Trainer ALWAYS lives in a dedicated Forum Topic (message_thread_id > 0), even for `self`;
+    -- General topic (message_thread_id = 0) is reserved exclusively for primary `self` clinical chat.
+    CHECK (topic_purpose = 'clinical' OR message_thread_id > 0),
     UNIQUE (telegram_chat_id, message_thread_id),
+    UNIQUE (user_id, patient_id, topic_purpose),
     -- Composite FK guarantees a chat thread can NEVER route to a user_id that does not own telegram_chat_id
     FOREIGN KEY (user_id, telegram_chat_id)
         REFERENCES telegram_bindings(user_id, telegram_chat_id) ON DELETE RESTRICT
 ) STRICT;
 
--- Each active patient profile maps to at most one active topic in the chat
-CREATE UNIQUE INDEX IF NOT EXISTS ux_topic_patient_routes_active_patient
-    ON topic_patient_routes(user_id, patient_id)
-    WHERE route_status = 'active';
+-- Route lookup by patient + purpose (`'clinical'` vs `'personal_trainer'`) and status
+CREATE INDEX IF NOT EXISTS ix_topic_patient_routes_patient_purpose
+    ON topic_patient_routes(user_id, patient_id, topic_purpose, route_status);
 
 CREATE INDEX IF NOT EXISTS ix_topic_patient_routes_lookup
-    ON topic_patient_routes(telegram_chat_id, message_thread_id, route_status);
+    ON topic_patient_routes(telegram_chat_id, message_thread_id, route_status, topic_purpose);
 
 -- 5. Immutable append-only security & isolation audit log (zero PHI in details_json)
 CREATE TABLE IF NOT EXISTS security_audit_events (
@@ -735,34 +746,215 @@ CREATE INDEX IF NOT EXISTS ix_symptom_episodes_patient_onset
 CREATE INDEX IF NOT EXISTS ix_symptom_episodes_patient_system
     ON symptom_episodes(patient_id, body_system, onset_at_utc DESC);
 
--- 9. 1:1 Isolated Copilot sessions (`PatientId -> CopilotSessionId`)
+-- 9. Purpose-Isolated Copilot sessions (`(PatientId, SessionPurpose) -> CopilotSessionId`)
+--    Enforces `UNIQUE (patient_id, session_purpose)` across all rows so Clinical (`'clinical'`) and
+--    Personal Trainer (`'personal_trainer'`) sessions NEVER share conversation memory or duplicate bindings.
+--    When a patient crosses the 18th-birthday boundary (`pediatric -> adult`), rotation updates `copilot_session_id`,
+--    `previous_copilot_session_id`, `clinical_mode_snapshot`, and `rotated_at_utc` atomically in-place on the
+--    existing `(patient_id, session_purpose)` row while keeping `session_state = 'active'`.
 CREATE TABLE IF NOT EXISTS copilot_sessions (
-    session_binding_id      TEXT NOT NULL PRIMARY KEY
-                            CHECK (length(session_binding_id) = 36 AND session_binding_id = lower(session_binding_id)),
-    patient_id              TEXT NOT NULL,
-    copilot_session_id      TEXT NOT NULL UNIQUE
-                            CHECK (length(trim(copilot_session_id)) > 0),
-    session_state           TEXT NOT NULL DEFAULT 'active'
-                            CHECK (session_state IN ('active', 'rotated', 'closed')),
-    clinical_mode_snapshot  TEXT NOT NULL
-                            CHECK (clinical_mode_snapshot IN ('pediatric', 'adult')),
-    last_user_language_tag  TEXT NOT NULL DEFAULT 'en',
-    created_at_utc          TEXT NOT NULL,
-    last_turn_at_utc        TEXT NOT NULL,
-    closed_at_utc           TEXT,
+    session_binding_id          TEXT NOT NULL PRIMARY KEY
+                                CHECK (length(session_binding_id) = 36 AND session_binding_id = lower(session_binding_id)),
+    patient_id                  TEXT NOT NULL,
+    session_purpose             TEXT NOT NULL DEFAULT 'clinical'
+                                CHECK (session_purpose IN ('clinical', 'personal_trainer')),
+    copilot_session_id          TEXT NOT NULL UNIQUE
+                                CHECK (length(trim(copilot_session_id)) > 0),
+    previous_copilot_session_id TEXT
+                                CHECK (previous_copilot_session_id IS NULL OR length(trim(previous_copilot_session_id)) > 0),
+    session_state               TEXT NOT NULL DEFAULT 'active'
+                                CHECK (session_state IN ('active', 'closed')),
+    clinical_mode_snapshot      TEXT NOT NULL
+                                CHECK (clinical_mode_snapshot IN ('pediatric', 'adult')),
+    last_user_language_tag      TEXT NOT NULL DEFAULT 'en',
+    created_at_utc              TEXT NOT NULL,
+    last_turn_at_utc            TEXT NOT NULL,
+    rotated_at_utc              TEXT,
+    closed_at_utc               TEXT,
+    UNIQUE (patient_id, session_purpose),
     CHECK (
         (session_state = 'active' AND closed_at_utc IS NULL)
-        OR (session_state != 'active' AND closed_at_utc IS NOT NULL)
+        OR (session_state = 'closed' AND closed_at_utc IS NOT NULL)
     ),
     FOREIGN KEY (patient_id) REFERENCES patients(patient_id) ON DELETE CASCADE
 ) STRICT;
 
--- Guarantees at most ONE active CopilotSession per PatientId while keeping rotated history
-CREATE UNIQUE INDEX IF NOT EXISTS ux_copilot_sessions_active_patient
-    ON copilot_sessions(patient_id)
-    WHERE session_state = 'active';
+-- 10. Personal Trainer goals (ADR-009 & ADR-010; writable via ITrainerPatientScope)
+CREATE TABLE IF NOT EXISTS training_goals (
+    goal_id                  TEXT    NOT NULL PRIMARY KEY
+                             CHECK (length(goal_id) = 36 AND goal_id = lower(goal_id)),
+    patient_id               TEXT    NOT NULL,
+    goal_type                TEXT    NOT NULL
+                             CHECK (goal_type IN (
+                                 'hypertrophy',
+                                 'weight_gain_hypertrophy',
+                                 'strength',
+                                 'fat_loss',
+                                 'body_recomposition',
+                                 'endurance',
+                                 'rehab_mobility',
+                                 'general_fitness'
+                             )),
+    target_summary           TEXT    NOT NULL
+                             CHECK (length(trim(target_summary)) > 0),
+    target_weight_kg         REAL    CHECK (target_weight_kg IS NULL OR (target_weight_kg > 0.0 AND target_weight_kg <= 450.0)),
+    days_per_week            INTEGER NOT NULL CHECK (days_per_week BETWEEN 1 AND 7),
+    session_minutes          INTEGER NOT NULL CHECK (session_minutes BETWEEN 15 AND 240),
+    available_equipment_json TEXT    NOT NULL DEFAULT '[]'
+                             CHECK (json_valid(available_equipment_json) AND json_type(available_equipment_json) = 'array'),
+    status                   TEXT    NOT NULL DEFAULT 'active'
+                             CHECK (status IN ('active', 'achieved', 'archived')),
+    created_at_utc           TEXT    NOT NULL,
+    updated_at_utc           TEXT    NOT NULL,
+    UNIQUE (patient_id, goal_id), -- Composite key target for training_routines
+    FOREIGN KEY (patient_id) REFERENCES patients(patient_id) ON DELETE RESTRICT
+) STRICT;
 
--- 10. Unified Timeline View for Diet / Supplement / Symptom / Lab Correlation
+CREATE INDEX IF NOT EXISTS ix_training_goals_patient_status
+    ON training_goals(patient_id, status, updated_at_utc DESC);
+
+-- 11. Prescribed Personal Trainer routines (ADR-009; proves diary freshness & medical constraint snapshot)
+--     Activating a newly prescribed routine atomically transitions any prior 'active' routine for that patient_id to 'superseded'.
+CREATE TABLE IF NOT EXISTS training_routines (
+    routine_id                        TEXT    NOT NULL PRIMARY KEY
+                                      CHECK (length(routine_id) = 36 AND routine_id = lower(routine_id)),
+    patient_id                        TEXT    NOT NULL,
+    goal_id                           TEXT    NOT NULL,
+    title                             TEXT    NOT NULL
+                                      CHECK (length(trim(title)) BETWEEN 1 AND 200),
+    -- Deterministic UTC watermark proving GetTrainingDiaryAnalysis ran across all diary history up through this timestamp
+    based_on_diary_through_utc        TEXT    NOT NULL,
+    analyzed_session_count            INTEGER NOT NULL CHECK (analyzed_session_count >= 0),
+    medical_constraints_snapshot_json TEXT    NOT NULL
+                                      CHECK (
+                                          json_valid(medical_constraints_snapshot_json)
+                                          AND json_type(medical_constraints_snapshot_json) = 'object'
+                                      ),
+    prescribed_plan_json              TEXT    NOT NULL
+                                      CHECK (
+                                          json_valid(prescribed_plan_json)
+                                          AND json_type(prescribed_plan_json) = 'object'
+                                      ),
+    status                            TEXT    NOT NULL DEFAULT 'active'
+                                      CHECK (status IN ('active', 'superseded', 'archived')),
+    created_at_utc                    TEXT    NOT NULL,
+    UNIQUE (patient_id, routine_id), -- Composite key target for workout_sessions
+    FOREIGN KEY (patient_id) REFERENCES patients(patient_id) ON DELETE RESTRICT,
+    FOREIGN KEY (patient_id, goal_id)
+        REFERENCES training_goals(patient_id, goal_id) ON DELETE RESTRICT
+) STRICT;
+
+CREATE UNIQUE INDEX IF NOT EXISTS ux_training_routines_single_active
+    ON training_routines(patient_id)
+    WHERE status = 'active';
+
+CREATE INDEX IF NOT EXISTS ix_training_routines_patient_created
+    ON training_routines(patient_id, created_at_utc DESC);
+
+-- 12. Logged workout sessions (ADR-009 training diary header; links optionally to active/historical routine_id)
+CREATE TABLE IF NOT EXISTS workout_sessions (
+    workout_session_id  TEXT    NOT NULL PRIMARY KEY
+                        CHECK (length(workout_session_id) = 36 AND workout_session_id = lower(workout_session_id)),
+    patient_id          TEXT    NOT NULL,
+    routine_id          TEXT,
+    performed_at_utc    TEXT    NOT NULL,
+    duration_minutes    INTEGER CHECK (duration_minutes IS NULL OR (duration_minutes BETWEEN 1 AND 720)),
+    perceived_readiness INTEGER CHECK (perceived_readiness IS NULL OR (perceived_readiness BETWEEN 1 AND 10)),
+    session_rpe         INTEGER CHECK (session_rpe IS NULL OR (session_rpe BETWEEN 1 AND 10)),
+    bodyweight_kg       REAL    CHECK (bodyweight_kg IS NULL OR (bodyweight_kg >= 0.3 AND bodyweight_kg <= 450.0)),
+    raw_user_feedback   TEXT    NOT NULL
+                        CHECK (length(trim(raw_user_feedback)) > 0),
+    notes               TEXT,
+    created_at_utc      TEXT    NOT NULL,
+    UNIQUE (patient_id, workout_session_id), -- Composite key target blocking cross-patient set attachment
+    FOREIGN KEY (patient_id) REFERENCES patients(patient_id) ON DELETE RESTRICT,
+    FOREIGN KEY (patient_id, routine_id)
+        REFERENCES training_routines(patient_id, routine_id) ON DELETE RESTRICT
+) STRICT;
+
+-- Primary rolling-window index (7d/28d ACWR, weekly volume spikes, adherence, diary freshness watermark)
+CREATE INDEX IF NOT EXISTS ix_workout_sessions_patient_performed
+    ON workout_sessions(patient_id, performed_at_utc DESC);
+
+CREATE INDEX IF NOT EXISTS ix_workout_sessions_patient_routine
+    ON workout_sessions(patient_id, routine_id, performed_at_utc DESC)
+    WHERE routine_id IS NOT NULL;
+
+-- 13. Normalized workout sets (ADR-009 & ADR-010; composite FK prevents cross-patient set attachment)
+--     Note on SQLite STRICT vs C# decimal: SQLite STRICT tables require REAL affinity for fractional columns (`load_kg`, `rpe`, `distance_meters`),
+--     while AiMedical.Storage converts at the repository boundary to exact C# `decimal` (never exposing `double` in Domain/ClinicalEngine DTOs).
+CREATE TABLE IF NOT EXISTS workout_sets (
+    workout_set_id        TEXT    NOT NULL PRIMARY KEY
+                          CHECK (length(workout_set_id) = 36 AND workout_set_id = lower(workout_set_id)),
+    workout_session_id    TEXT    NOT NULL,
+    patient_id            TEXT    NOT NULL,
+    set_order             INTEGER NOT NULL CHECK (set_order >= 1),
+    exercise_code         TEXT    NOT NULL
+                          CHECK (
+                              length(exercise_code) BETWEEN 2 AND 80
+                              AND exercise_code GLOB '[a-z0-9_]*'
+                              AND exercise_code NOT GLOB '_*'
+                              AND exercise_code NOT GLOB '*_'
+                          ), -- Canonical snake_case slug, e.g. 'romanian_deadlift'
+    exercise_display_name TEXT    NOT NULL
+                          CHECK (length(trim(exercise_display_name)) > 0),
+    movement_pattern      TEXT    NOT NULL
+                          CHECK (movement_pattern IN (
+                              'hinge',
+                              'squat',
+                              'horizontal_push',
+                              'horizontal_pull',
+                              'vertical_push',
+                              'vertical_pull',
+                              'lunge_single_leg',
+                              'carry',
+                              'core',
+                              'isolation',
+                              'cardio',
+                              'mobility'
+                          )), -- Canonical slug: always 'hinge' (never 'hip_hinge')
+    is_unilateral         INTEGER NOT NULL DEFAULT 0
+                          CHECK (is_unilateral IN (0, 1)),
+    reps                  INTEGER NOT NULL CHECK (reps >= 0 AND reps <= 1000),
+    load_kg               REAL    CHECK (load_kg IS NULL OR (load_kg >= 0.0 AND load_kg <= 1000.0)), -- NULL for unweighted bodyweight; mapped to decimal? in C#
+    duration_seconds      INTEGER CHECK (duration_seconds IS NULL OR (duration_seconds > 0 AND duration_seconds <= 86400)),
+    distance_meters       REAL    CHECK (distance_meters IS NULL OR (distance_meters > 0.0 AND distance_meters <= 250000.0)),
+    rir                   INTEGER CHECK (rir IS NULL OR (rir BETWEEN 0 AND 10)),
+    rpe                   REAL    CHECK (rpe IS NULL OR (rpe >= 1.0 AND rpe <= 10.0)), -- Mapped to decimal? in C#
+    pain_flag             INTEGER NOT NULL DEFAULT 0
+                          CHECK (pain_flag IN (0, 1)),
+    pain_location         TEXT NULL,
+    pain_severity         INTEGER NULL
+                          CHECK (pain_severity IS NULL OR pain_severity BETWEEN 1 AND 10),
+    pain_notes            TEXT NULL,
+    UNIQUE (workout_session_id, set_order),
+    -- Non-degenerate work guard: every set records positive reps, duration, or distance
+    CHECK (reps > 0 OR duration_seconds IS NOT NULL OR distance_meters IS NOT NULL),
+    FOREIGN KEY (patient_id) REFERENCES patients(patient_id) ON DELETE RESTRICT,
+    FOREIGN KEY (patient_id, workout_session_id)
+        REFERENCES workout_sessions(patient_id, workout_session_id) ON DELETE CASCADE
+) STRICT;
+
+-- Fast per-exercise progression & last-N exposure lookup
+CREATE INDEX IF NOT EXISTS ix_workout_sets_patient_exercise_session
+    ON workout_sets(patient_id, exercise_code, is_unilateral, workout_session_id, set_order);
+
+-- Fast rolling-window session -> sets join for 7d/28d tonnage & hard-set aggregation
+CREATE INDEX IF NOT EXISTS ix_workout_sets_patient_session_order
+    ON workout_sets(patient_id, workout_session_id, set_order);
+
+-- Movement-pattern volume distribution & substitution balance
+CREATE INDEX IF NOT EXISTS ix_workout_sets_patient_pattern_session
+    ON workout_sets(patient_id, movement_pattern, workout_session_id);
+
+-- Partial index for O(1) pain-flag regression alert scans
+CREATE INDEX IF NOT EXISTS ix_workout_sets_patient_pain
+    ON workout_sets(patient_id, exercise_code, movement_pattern, workout_session_id)
+    WHERE pain_flag = 1;
+
+-- 14. Unified Timeline View for Diet / Supplement / Symptom / Workout / Lab Correlation
+--     Including workout_sessions allows the Clinical Lab Analyst to correlate heavy eccentric exercise
+--     with transient 48-96h AST/ALT/CK elevations or musculoskeletal symptom onset while keeping clinical tables read-only to the trainer.
 CREATE VIEW IF NOT EXISTS v_patient_clinical_timeline AS
 SELECT
     patient_id,
@@ -802,7 +994,20 @@ SELECT
     episode_id                AS entity_id,
     symptom_canonical_en      AS summary_en,
     body_system               AS qualifier
-FROM symptom_episodes;
+FROM symptom_episodes
+UNION ALL
+SELECT
+    patient_id,
+    performed_at_utc          AS event_at_utc,
+    performed_at_utc          AS window_end_utc,
+    'workout_session'         AS event_kind,
+    workout_session_id        AS entity_id,
+    raw_user_feedback         AS summary_en,
+    CASE
+        WHEN session_rpe IS NOT NULL THEN 'rpe_' || CAST(session_rpe AS TEXT)
+        ELSE 'logged'
+    END                       AS qualifier
+FROM workout_sessions;
 ```
 
 #### Structured JSON Column Contracts & Query Patterns
@@ -863,11 +1068,97 @@ FROM symptom_episodes;
    ORDER BY s.onset_at_utc DESC, lag_hours ASC;
    ```
 
+3. **`training_routines.medical_constraints_snapshot_json` & `prescribed_plan_json` Contracts (ADR-009 & ADR-010):**
+   - `training_goals.available_equipment_json`: Array of canonical equipment slugs (e.g., `["barbell", "squat_rack", "adjustable_bench", "dumbbells_2_to_32kg", "pull_up_bar", "resistance_bands"]`).
+   - `training_routines.medical_constraints_snapshot_json`: Immutable point-in-time read-only safety context captured from `ITrainerPatientScope.GetReadOnlyMedicalTrainingProfileAsync` at routine creation time (`movement_pattern` always uses canonical slugs such as `'hinge'`, never `'hip_hinge'`):
+     ```json
+     {
+       "captured_at_utc": "2026-11-30T13:16:57.055Z",
+       "clinical_mode": "adult",
+       "age_completed_years": 34,
+       "pediatric_guardrails_active": false,
+       "chronic_conditions": ["lumbar_disc_protrusion_l4_l5"],
+       "active_musculoskeletal_episodes": [
+         {
+           "episode_id": "01937c8a-4f10-7b22-9a11-0242ac120004",
+           "symptom_canonical_en": "Right anterior shoulder impingement discomfort",
+           "severity_1_to_10": 4,
+           "onset_at_utc": "2026-11-18T09:00:00.000Z"
+         }
+       ],
+       "recent_pain_flagged_exercises": [
+         {
+           "exercise_code": "barbell_overhead_press",
+           "movement_pattern": "vertical_push",
+           "pain_location": "right_anterior_shoulder",
+           "pain_severity": 4,
+           "last_pain_at_utc": "2026-11-22T17:30:00.000Z"
+         }
+       ],
+       "latest_anthropometrics": {
+         "measured_at_utc": "2026-11-28T07:30:00.000Z",
+         "weight_kg": 82.4,
+         "height_cm": 180.0,
+         "bmi_kg_m2": 25.43
+       },
+       "exercise_relevant_medications": [],
+       "exercise_relevant_lab_flags": []
+     }
+     ```
+   - `training_routines.based_on_diary_through_utc`: Stores `coalesce(max(workout_sessions.performed_at_utc), :analysis_executed_at_utc)` returned by `GetTrainingDiaryAnalysisAsync`, proving freshness of diary review prior to routine persistence (even on day-0 cold start when `analyzed_session_count = 0`).
+
+4. **Per-Exercise Last-$N$ Exposures & Rolling 28-Day Workload Query (`workout_sets` $\bowtie$ `workout_sessions`):**
+   ```sql
+   WITH recent_exposures AS (
+       SELECT DISTINCT
+           ws.workout_session_id,
+           ws.performed_at_utc,
+           ws.perceived_readiness,
+           ws.session_rpe
+       FROM workout_sessions AS ws
+       INNER JOIN workout_sets AS wset
+           ON wset.patient_id = ws.patient_id
+          AND wset.workout_session_id = ws.workout_session_id
+       WHERE ws.patient_id = :patient_id
+         AND wset.exercise_code = :exercise_code
+         AND wset.is_unilateral = :is_unilateral
+       ORDER BY ws.performed_at_utc DESC
+       LIMIT :last_n_exposures
+   )
+   SELECT
+       re.workout_session_id,
+       re.performed_at_utc,
+       re.perceived_readiness,
+       re.session_rpe,
+       wset.workout_set_id,
+       wset.set_order,
+       wset.exercise_code,
+       wset.movement_pattern,
+       wset.is_unilateral,
+       wset.reps,
+       wset.load_kg,
+       wset.duration_seconds,
+       wset.distance_meters,
+       wset.rir,
+       wset.rpe,
+       wset.pain_flag,
+       wset.pain_location,
+       wset.pain_severity,
+       wset.pain_notes
+   FROM recent_exposures AS re
+   INNER JOIN workout_sets AS wset
+       ON wset.patient_id = :patient_id
+      AND wset.workout_session_id = re.workout_session_id
+      AND wset.exercise_code = :exercise_code
+      AND wset.is_unilateral = :is_unilateral
+   ORDER BY re.performed_at_utc ASC, wset.set_order ASC;
+   ```
+
 ---
 
-## 2. Dependants & Pediatric Clinical Mode
+## 2. Dependants, Purpose-Isolated Topics & Pediatric Clinical Mode
 
-### 2.1 Deterministic `(telegram_chat_id, message_thread_id) -> (user_id, patient_id)` Isolation Rules
+### 2.1 Deterministic `(telegram_chat_id, message_thread_id) -> (user_id, patient_id, topic_purpose)` Isolation Rules
 
 Every inbound Telegram update passes through a **fail-closed** context resolver before any vault connection or `Microsoft.Copilot.SDK` session is touched:
 
@@ -879,17 +1170,19 @@ Every inbound Telegram update passes through a **fail-closed** context resolver 
    - Unbound chats are silently ignored (except valid `/start <token>` redemption in a `private` chat verified via `CryptographicOperations.FixedTimeEquals` against 32-byte `onboarding_invites.token_sha256`) and logged to `security_audit_events` (`unauthorized_update_dropped`, rate-limited).
    - Accounts in `status IN ('suspended', 'revoked')` are silently dropped. Accounts in `status = 'pending_onboarding'` that have bound `(telegram_user_id, telegram_chat_id)` may execute **only** the deterministic initial onboarding wizard until the primary `self` row (`date_of_birth` `NOT NULL`, `sex_at_birth` `NOT NULL`) is inserted into `medical.db.patients` and `accounts.status` transitions to `'active'`.
 3. **Thread Normalization:**
-   - `Message.MessageThreadId is null` (General topic / non-threaded private message) $\rightarrow$ `normalized_thread_id = 0`.
-   - `Message.MessageThreadId > 0` (Telegram Bot API 9.4 Private-Chat Forum Topic) $\rightarrow$ `normalized_thread_id = Message.MessageThreadId.Value`.
-4. **Strict Topic Route Resolution (`control.db.topic_patient_routes` — Single Source of Truth):**
-   - Query `control.db.topic_patient_routes` (the sole routing table; never duplicated in `medical.db`) for `(telegram_chat_id, normalized_thread_id) WHERE route_status = 'active'`.
-   - **Fail-Closed Unmapped Topic Rule:** If `normalized_thread_id > 0` has **no** active row in `topic_patient_routes` (for example, the user manually created a Telegram topic in the client UI instead of using `/dependant add`), the bot **MUST NOT** fall back to `normalized_thread_id = 0` (`self`). It logs `unmapped_topic_blocked`, halts clinical execution, and renders an inline prompt asking the user to bind the topic to a new or existing patient profile.
-5. **Server-Injected Tool Scope (`IPatientClinicalScope` / `PatientExecutionScope`):**
-   - Resolution + hydration from `{DataRoot}/users/{user_id}/medical.db` yields an immutable `PatientExecutionScope` implementing `IPatientClinicalScope` (`UserId`, `PatientId`, `TelegramChatId`, `MessageThreadId`, `DateOfBirth`, `SexAtBirth`, `ClinicalMode`, `DetectedTurnLanguage`).
-   - Every `AIFunction` tool registered on the `CopilotSession` captures `IPatientClinicalScope` (`PatientExecutionScope`) in its server-side closure. **`user_id` and `patient_id` are never exposed as LLM-callable tool parameters**, eliminating prompt-injection cross-patient IDOR.
-6. **1:1 `CopilotSession` Isolation:**
-   - `copilot_sessions` maps each `PatientId` to its own `CopilotSessionId` (`ux_copilot_sessions_active_patient`).
-   - If a patient crosses the 18th-birthday boundary (`clinical_mode_snapshot == 'pediatric'` while current mode is `'adult'`), the session is atomically rotated (`session_state = 'rotated'`) so system prompts and specialist instructions reflect adult mode cleanly without losing SQLite longitudinal history.
+   - `Message.MessageThreadId is null` (General topic / non-threaded private message) $\rightarrow$ `normalized_thread_id = 0` (reserved exclusively for primary `self` clinical chat; `topic_purpose` is strictly `'clinical'`).
+   - `Message.MessageThreadId > 0` (Telegram Bot API 9.4 Private-Chat Forum Topic) $\rightarrow$ `normalized_thread_id = Message.MessageThreadId.Value` (`topic_purpose` is `'clinical'` for household dependants or `'personal_trainer'` for dedicated trainer topics).
+4. **Strict Topic Route & Purpose Resolution (`control.db.topic_patient_routes` — Single Source of Truth):**
+   - Query `control.db.topic_patient_routes` (the sole routing table; never duplicated in `medical.db`) for `(telegram_chat_id, normalized_thread_id) WHERE route_status = 'active'`, yielding `(user_id, patient_id, topic_purpose)`.
+   - Primary `self` clinical chat always uses `message_thread_id = 0` (`topic_purpose = 'clinical'`). `/trainer start` **always** creates (or focuses) a dedicated Forum Topic (`message_thread_id > 0`, `topic_purpose = 'personal_trainer'`, titled `🏋️ Personal Trainer — <PatientName>`) in the same private bot chat—**even for `self`**—and binds `(user_id, patient_id, topic_purpose = 'personal_trainer')` under `UNIQUE (user_id, patient_id, topic_purpose)`.
+   - **Fail-Closed Unmapped Topic Rule:** If `normalized_thread_id > 0` has **no** active row in `topic_patient_routes` (for example, the user manually created a Telegram topic in the client UI instead of using `/dependant add` or `/trainer start`), the bot **MUST NOT** fall back to `normalized_thread_id = 0` (`self`). It logs `unmapped_topic_blocked`, halts execution, and renders an inline prompt asking the user to bind the topic to a new or existing `(patient_id, topic_purpose)` route.
+5. **Server-Injected Purpose-Segregated Scopes (`IPatientClinicalScope` vs `ITrainerPatientScope`):**
+   - When `topic_purpose == 'clinical'`: Hydration from `{DataRoot}/users/{user_id}/medical.db` yields an immutable `PatientExecutionScope` implementing `IPatientClinicalScope` (`UserId`, `PatientId`, `TelegramChatId`, `MessageThreadId`, `DateOfBirth`, `SexAtBirth`, `ClinicalMode`, `DetectedTurnLanguage`).
+   - When `topic_purpose == 'personal_trainer'`: Hydration yields an immutable `TrainerExecutionScope` implementing `ITrainerPatientScope` (ADR-009 & ADR-010). Through `ITrainerPatientScope`, trainer `AIFunction` tools possess **read-only** access to clinical safety context (`chronic_conditions_json`, `known_allergies_json`, musculoskeletal/cardiopulmonary `symptom_episodes`, `anthropometrics_timeseries`, exercise-relevant `lab_observations` and `medications_and_supplements`, and `ExactClinicalAge`) and **zero write or blob methods** against any clinical table or blob store—writes are physically restricted to `training_goals`, `training_routines`, `workout_sessions`, and `workout_sets`. Clinical PDF/image uploads posted in a `'personal_trainer'` Topic are **never** ingested, staged, or stored to disk from the trainer thread; the bot refuses trainer ingestion and directs the user (in their detected turn language) to upload clinical documents in that patient's Clinical Topic (`message_thread_id = 0` for `self`, or the dependant's `'clinical'` Forum Topic).
+   - **`user_id` and `patient_id` are never exposed as LLM-callable tool parameters** in either scope, eliminating prompt-injection cross-patient IDOR.
+6. **Purpose-Isolated `CopilotSession` Binding (`UNIQUE (patient_id, session_purpose)`):**
+   - `medical.db.copilot_sessions` enforces `UNIQUE (patient_id, session_purpose)` (`session_purpose IN ('clinical', 'personal_trainer')`), guaranteeing that a patient's clinical specialist conversation and Personal Trainer coaching conversation **never share session state, conversation memory, or duplicate binding rows**.
+   - If a patient crosses the 18th-birthday boundary (`clinical_mode_snapshot == 'pediatric'` while current mode is `'adult'`), the matching `(patient_id, session_purpose)` row is atomically rotated in-place (`previous_copilot_session_id = copilot_session_id`, `copilot_session_id = <new_id>`, `clinical_mode_snapshot = 'adult'`, `session_state = 'active'`, `rotated_at_utc = now`) so system prompts and pediatric/adult guardrails switch cleanly without losing SQLite longitudinal clinical or workout history.
 
 ---
 
@@ -1140,21 +1433,289 @@ Operates strictly on homogeneous series grouped by `(patient_id, loinc_code, can
 
 ---
 
+#### 2.4.9 Personal Trainer Progression, Workload & Youth Resistance-Training Guardrails (`TrainingAnalyticsCalculator`)
+
+Per **ADR-009** and **ADR-010**, all strength, conditioning, workload-ratio, adherence, pain-regression, and pediatric youth resistance-training calculations run deterministically in C# inside `AiMedical.ClinicalEngine.Training.TrainingAnalyticsCalculator` (zero LLM arithmetic, zero `Storage` or `HttpClient` dependencies, anchored strictly to `TimeProvider`-supplied `asOfUtc`). Every externally facing workout and `TrainingAnalyticsCalculator` numeric value (`load_kg`, `tonnage_kg`, `e1rm_kg`, `rpe`, `acwr`, weekly deltas, adherence percentages) uses exact C# **`decimal`** (never `double`), rounded deterministically with `MidpointRounding.AwayFromZero`.
+
+```csharp
+namespace AiMedical.ClinicalEngine.Training;
+
+public enum AcwrRiskZone
+{
+    InsufficientChronicHistory = 0,
+    UndertrainingOrDeload,     // < 0.80m
+    OptimalSweetSpot,          // 0.80m .. 1.30m
+    ElevatedCautionZone,       // > 1.30m .. 1.50m
+    HighInjuryRiskSpike        // > 1.50m
+}
+
+public enum ExerciseProgressionState
+{
+    InsufficientExposures = 0,
+    ProgressiveOverloadAchieved,
+    Maintaining,
+    PlateauDetected,
+    DeloadRecommended,
+    PainLimitedRegression
+}
+
+public sealed record WorkoutSetCalculationInput(
+    string WorkoutSetId,
+    int SetOrder,
+    string ExerciseCode,
+    string MovementPattern,           // 'hinge' | 'squat' | 'horizontal_push' | 'horizontal_pull' | 'vertical_push' | 'vertical_pull' | 'lunge_single_leg' | 'carry' | 'core' | 'isolation' | 'cardio' | 'mobility'
+    bool IsUnilateral,
+    int Reps,
+    decimal? LoadKg,
+    int? DurationSeconds,
+    decimal? DistanceMeters,
+    int? Rir,
+    decimal? Rpe,
+    bool PainFlag,
+    string? PainLocation,
+    int? PainSeverity,                // 1..10 when present
+    string? PainNotes);
+
+public sealed record WorkoutSessionCalculationInput(
+    string WorkoutSessionId,
+    DateTimeOffset PerformedAtUtc,
+    int? DurationMinutes,
+    int? PerceivedReadiness,
+    int? SessionRpe,
+    decimal? BodyweightKg,
+    IReadOnlyList<WorkoutSetCalculationInput> Sets);
+
+public sealed record SetStrengthMetrics(
+    string WorkoutSetId,
+    decimal TonnageKg,                // Exact: reps * load_kg (0m when load_kg is null or <= 0m or reps == 0)
+    decimal? EpleyE1RmKg,             // Computed ONLY for valid 1..12 rep domain with load_kg > 0m (and Age >= 18y)
+    decimal? BrzyckiE1RmKg,           // Computed ONLY for valid 1..12 rep domain with load_kg > 0m (and Age >= 18y)
+    decimal? ConsensusE1RmKg,         // Mean of Epley & Brzycki for 1..12 reps (exact load_kg at reps == 1)
+    decimal? HighRepTopSetWorkKgReps, // Exact: reps * load_kg when reps > 12 (where e1RM is suppressed)
+    string? DomainGuardCode);
+
+public sealed record RollingWorkloadMetrics(
+    decimal Acute7dTonnageKg,
+    decimal Chronic28dWeeklyAvgTonnageKg,
+    decimal? CoupledAcwr,
+    decimal? UncoupledAcwr,
+    decimal? WeekOverWeekDeltaPct,
+    AcwrRiskZone RiskZone,
+    bool WeeklyVolumeSpikeOver15Pct,
+    bool IsPostDeloadRebound,
+    IReadOnlyList<string> GuardCodes);
+
+public sealed record ExerciseProgressionEvaluation(
+    string ExerciseCode,
+    bool IsUnilateral,
+    ExerciseProgressionState State,
+    decimal? LatestBestE1RmKg,
+    decimal? PreviousBestE1RmKg,
+    decimal LatestExposureTonnageKg,
+    decimal? MeanWorkingRpe,
+    int ExposureCount,
+    IReadOnlyList<string> GuardCodes);
+
+public sealed record AdherenceMetrics(
+    int CompletedSessions,
+    decimal PlannedSessions,
+    decimal RawAdherencePct,
+    decimal CappedAdherencePct,
+    string AdherenceClassification);
+
+public sealed record PainRegressionAlert(
+    string ExerciseCode,
+    string MovementPattern,
+    string? PainLocation,
+    int? MaxPainSeverity,
+    decimal? LastPainFreeLoadKg,
+    decimal? PainTriggerLoadKg,
+    string AlertCode);
+
+public sealed record PediatricTrainingEnvelope(
+    bool IsPediatric,
+    bool StructuredExternalLoadAllowed,
+    bool OneRmOrSubSixRepMaxTestingAllowed, // Always false when IsPediatric == true
+    int? MinimumTargetReps,                 // >= 8 (8..15 range) across all structured youth resistance training
+    int? MaximumTargetReps,                 // 15 across structured youth resistance training
+    decimal? MaxAllowedRpe,                 // <= 8.0m across all youth < 18y
+    int? MinRequiredRir,                    // >= 2 across all youth < 18y
+    decimal MaxWeeklyLoadIncrementPct,
+    IReadOnlyList<string> GuardCodes);
+
+public static class TrainingAnalyticsCalculator
+{
+    public static SetStrengthMetrics ComputeSetMetrics(WorkoutSetCalculationInput set, ExactClinicalAge currentAge);
+    public static decimal ComputeSessionTonnage(IReadOnlyList<WorkoutSetCalculationInput> sets);
+    public static RollingWorkloadMetrics ComputeRollingWorkload(IReadOnlyList<WorkoutSessionCalculationInput> sessions, DateTimeOffset asOfUtc);
+    public static ExerciseProgressionEvaluation EvaluateExerciseProgression(IReadOnlyList<WorkoutSessionCalculationInput> recentExposures, ExactClinicalAge currentAge);
+    public static AdherenceMetrics ComputeAdherence(IReadOnlyList<WorkoutSessionCalculationInput> sessions, int targetDaysPerWeek, DateTimeOffset windowStartUtc, DateTimeOffset windowEndUtc);
+    public static IReadOnlyList<PainRegressionAlert> EvaluatePainRegressions(IReadOnlyList<WorkoutSessionCalculationInput> recentSessions);
+    public static PediatricTrainingEnvelope ResolvePediatricEnvelope(ExactClinicalAge currentAge, string? activeGoalType);
+}
+```
+
+1. **Set, Session & Weekly External Tonnage (`ComputeSessionTonnage`):**
+   - **Set Tonnage (`decimal`):** For any `workout_sets` row $s$:
+     $$V_{\text{set}}(s) = \begin{cases} \text{reps}_s \times \text{load\_kg}_s, & \text{load\_kg}_s \neq \text{null} \land \text{load\_kg}_s > 0\text{m} \land \text{reps}_s > 0 \\ 0\text{m}, & \text{otherwise (unweighted bodyweight, timed hold, or cardio)} \end{cases}$$
+     *(Unweighted bodyweight movements track `TotalReps` and `WorkingSetCount` in parallel so calisthenics volume is never misclassified as zero work; `is_unilateral` partitions `(exercise_code, is_unilateral)` progression series so single-limb loads are never conflated with bilateral barbell loads.)*
+   - **Session & Rolling Weekly Tonnage:**
+     $$V_{\text{session}}(\sigma) = \sum_{s \in \sigma} V_{\text{set}}(s), \qquad V_{\text{week}}(T) = \sum_{\sigma :\, \text{performed\_at\_utc}(\sigma) \in (T - 7\text{d},\, T]} V_{\text{session}}(\sigma)$$
+
+2. **Epley & Brzycki Estimated 1RM (`ComputeSetMetrics` — Strict `1..12` Rep Domain Cap & `< 18y` Guard):**
+   - When `currentAge.CompletedYears < 18`, `EpleyE1RmKg`, `BrzyckiE1RmKg`, and `ConsensusE1RmKg` return `null` (`DomainGuardCode = "PEDIATRIC_MAX_EFFORT_1RM_FORBIDDEN"`).
+   - For adults (`currentAge.CompletedYears >= 18`), requires `load_kg > 0m` and `reps >= 1`. Partitioned strictly by `reps` using `decimal` arithmetic:
+     - **Single-Rep Lift (`reps == 1`):**
+       $$\text{e1RM}_{\text{Epley}} = \text{load\_kg}, \qquad \text{e1RM}_{\text{Brzycki}} = \text{load\_kg}, \qquad \text{e1RM}_{\text{Consensus}} = \text{load\_kg}$$
+       *(Avoids Epley's unphysical $+3.33\%$ artifact at `reps = 1`.)*
+     - **Submaximal Valid `e1RM` Domain (`2 <= reps <= 12`):**
+       $$\text{e1RM}_{\text{Epley}} = \text{load\_kg} \times \left(1\text{m} + \frac{\text{reps}}{30\text{m}}\right), \qquad \text{e1RM}_{\text{Brzycki}} = \text{load\_kg} \times \frac{36\text{m}}{37\text{m} - \text{reps}}$$
+       $$\text{e1RM}_{\text{Consensus}} = \frac{\text{e1RM}_{\text{Epley}} + \text{e1RM}_{\text{Brzycki}}}{2\text{m}}$$
+     - **High-Rep Domain (`reps > 12`):**
+       - Both `EpleyE1RmKg` and `BrzyckiE1RmKg` return `null` with `DomainGuardCode = "E1RM_REP_DOMAIN_EXCEEDED_OVER_12_REPS"` (preventing hyperbolic divergence as $\text{reps} \to 37$).
+       - Progression uses the **Raw Top-Set Work Metric** (`decimal`):
+         $$W_{\text{top\_set}} = \text{reps} \times \text{load\_kg} \quad (\text{kg}\cdot\text{reps})$$
+         alongside `(TopSetLoadKg, TopSetReps)`.
+
+3. **Rolling 7-Day vs 28-Day Acute:Chronic Workload Ratio (`ACWR`) & `>15%` Weekly Volume-Spike Warning (`ComputeRollingWorkload`):**
+   - Anchored at $T = \text{asOfUtc}$, define weekly buckets $W_k = (T - 7(k+1)\text{d},\; T - 7k\text{d}]$ for $k \in \{0, 1, 2, 3\}$, where acute load is $A_{7\text{d}} = W_0$ and 28-day chronic weekly average is $C_{28\text{d}} = \frac{1}{4\text{m}}(W_0 + W_1 + W_2 + W_3)$.
+   - Evaluated across three parallel workload currencies (`decimal`): (a) external `TonnageKg`, (b) internal Foster session-RPE load $\text{sRPE}_{\text{AU}} = \sum (\text{duration\_minutes} \times \text{session\_rpe})$ (covering cardio/bodyweight/mixed sessions), and (c) `HardWorkingSetCount` (`rpe IS NULL OR rpe >= 6.0m`, globally and per `movement_pattern`).
+   - **Cold-Start Guard:** Requires diary history spanning $> 14\text{ days}$ with $\ge 4$ logged sessions across $W_{0..3}$ and $\sum_{k=1}^{3} W_k > 0\text{m}$; otherwise returns `AcwrRiskZone.InsufficientChronicHistory` (`"INSUFFICIENT_CHRONIC_WORKLOAD_HISTORY_UNDER_14D"`), preventing the mathematical week-1 coupled artifact $W_0 / (W_0 / 4\text{m}) = 4.00\text{m}$.
+   - **Exact Coupled & Uncoupled `ACWR` (`decimal`):**
+     $$\text{ACWR}_{\text{coupled}} = \frac{W_0}{\frac{1}{4\text{m}}\sum_{k=0}^{3} W_k}, \qquad \text{ACWR}_{\text{uncoupled}} = \frac{W_0}{\frac{1}{3\text{m}}\sum_{k=1}^{3} W_k}$$
+     Risk classification on $\text{ACWR}_{\text{coupled}}$: `< 0.80m` `UndertrainingOrDeload`, `0.80m..1.30m` `OptimalSweetSpot`, `> 1.30m..1.50m` `ElevatedCautionZone` (`"WORKLOAD_ACWR_CAUTION_OVER_1_30"`), `> 1.50m` `HighInjuryRiskSpike` (`"WORKLOAD_ACWR_DANGER_OVER_1_50"`).
+   - **`>15%` Weekly Volume-Spike Warning:** Whenever $W_1 > 0\text{m}$ and week-over-week growth
+     $$\Delta\%_{\text{WoW}} = \frac{W_0 - W_1}{W_1} \times 100\text{m} > 15.0\text{m}$$
+     (evaluated on weekly tonnage, total hard sets, or per-`movement_pattern` hard sets), emits `"WEEKLY_VOLUME_SPIKE_OVER_15_PCT"` along with a boolean `IsPostDeloadRebound` flag ($W_1 < 0.70\text{m} \times \frac{W_2 + W_3}{2\text{m}}$ AND $W_0 \le 1.10\text{m} \times \frac{W_2 + W_3}{2\text{m}}$) so genuine unconditioned spikes are distinguished from returning to pre-deload baseline.
+
+4. **Progressive Overload / Plateau / Deload Detection Across Last $N$ Exposures (`EvaluateExerciseProgression`):**
+   - Evaluates the last $k \le N$ chronological exposures ($e_1, \dots, e_k$, default $N = 4$) for `(patient_id, exercise_code, is_unilateral)`. Each exposure $e_i$ resolves a deterministic `decimal` primary performance metric $P_i$: $\max \text{e1RM}_{\text{Consensus}}$ when best working set has `1..12` reps (adults), $\max (\text{reps} \times \text{load\_kg})$ when working sets have `reps > 12` (or youth `< 18y` external load), $\max \text{reps}$ for unweighted bodyweight, or $\max (\text{distance\_meters} ?? \text{duration\_seconds})$ for cardio/timed sets, paired with exposure tonnage $V_i$ and mean working RPE $\overline{\text{RPE}}_i$ (`decimal`, where $\text{implied RPE} = 10\text{m} - \text{rir}$ when only `rir` is logged):
+     - **`PainLimitedRegression` (Priority 1):** Any set in $e_{k-1}$ or $e_k$ has `pain_flag == 1` $\rightarrow$ blocks load/volume increases on `exercise_code`.
+     - **`InsufficientExposures`:** $k < 2$.
+     - **`ProgressiveOverloadAchieved`:** $P_k > 1.005\text{m} \times \max_{1 \le i < k} P_i$ ($\ge +0.5\%$ gain), OR equal $P_k$ at $\overline{\text{RPE}}_k \le \overline{\text{RPE}}_{k-1} - 1.0\text{m}$, OR $V_k \ge 1.05\text{m} \times V_{k-1}$ at $\overline{\text{RPE}}_k \le \overline{\text{RPE}}_{k-1} + 0.5\text{m}$ with zero pain flags.
+     - **`DeloadRecommended` ($k \ge 3$):** Triggered when $P_k < 0.95\text{m} \times P_{k-1}$ ($\ge 5\%$ performance regression) or 2 consecutive declines ($P_k < P_{k-1} < P_{k-2}$) under high fatigue ($\overline{\text{RPE}}_k \ge 8.5\text{m}$ or `session_rpe >= 9` or `perceived_readiness <= 4`), OR systemic fatigue across the diary (mean `perceived_readiness <= 4.5m` and mean `session_rpe >= 8.5m` across $\ge 3$ sessions in 14 days, $\ge 2$ `movement_pattern`s simultaneously plateaued/regressing, or `ACWR > 1.50m`). Prescribes a deterministic 30–50% working-set reduction and 10–15% intensity/RPE backoff.
+     - **`PlateauDetected` ($k \ge 3$):** $P_k \le 1.005\text{m} \times \max_{1 \le i \le k-2} P_i$ across $\ge 3$ exposures while training near capacity ($\overline{\text{RPE}} \ge 8.0\text{m}$ or $\overline{\text{RIR}} \le 2$, or flat/declining tonnage when effort is unlogged).
+     - **`Maintaining`:** Stable output within $\pm 2.5\%$ at submaximal effort ($\overline{\text{RPE}} < 8.0\text{m}$).
+
+5. **Adherence Rate (`ComputeAdherence`):**
+   - Against active `training_goals.days_per_week` ($D \in [1, 7]$) over an evaluation window $[t_a, t_b]$ of $\Delta d = \max((t_b - t_a)_{\text{days}}, 1\text{m})$:
+     $$S_{\text{planned}} = D \times \frac{\Delta d}{7\text{m}}, \qquad \text{AdherencePct}_{\text{raw}} = \frac{S_{\text{completed}}}{S_{\text{planned}}} \times 100\text{m}, \qquad \text{AdherencePct}_{\text{capped}} = \min(100\text{m}, \text{AdherencePct}_{\text{raw}})$$
+   - Classifies `< 50.0m` as `LowAdherence_ConsolidateFrequencyRecommended` (prompting schedule simplification, e.g., 2–3x/week full-body), `50.0m..<80.0m` as `ModerateAdherence`, `80.0m..110.0m` as `HighConsistentAdherence`, and `> 110.0m` (`raw`) as `UnplannedExtraFrequency`.
+
+6. **Pain-Flag Regression Alerts (`EvaluatePainRegressions`):**
+   - Scans `workout_sets WHERE pain_flag = 1` (`pain_location`, `pain_severity` `1..10`, `pain_notes`) over the rolling 28-day window and cross-references active `musculoskeletal` `symptom_episodes`:
+     - **`AcuteExercisePainFlag`:** `pain_flag == 1` in the latest exposure of `exercise_code` $\rightarrow$ emits `"PAIN_FLAG_ACTIVE_EXERCISE_BLOCK"` and computes `decimal? LastPainFreeLoadKg` vs `decimal? PainTriggerLoadKg` alongside `pain_location` and `MaxPainSeverity`.
+     - **`RecurrentMovementPatternPain`:** $\ge 2$ sessions in 28 days with `pain_flag == 1` within the same `movement_pattern` (or acute `pain_severity >= 7`) $\rightarrow$ emits `"RECURRENT_MOVEMENT_PATTERN_PAIN_ALERT"` requiring biomechanically unloaded/modified pattern substitution and surfacing a clinician-assessment advisory when persistent or severe.
+
+7. **Pediatric Youth Resistance-Training Guardrails (`CurrentPatientAge.CompletedYears < 18` — ADR-010):**
+   - Evaluated via `CurrentPatientAge` (`timeProvider.GetUtcNow()`) in `TrainingAnalyticsCalculator.ResolvePediatricEnvelope` and enforced deterministically on every `TrainingRoutineProposalDto` before presentation or persistence (aligned with AAP 2020, NSCA Youth Resistance Training guidelines, and **ADR-010**):
+     - **Hard Prohibition of `1RM` & `< 6`-Rep Max Testing (`All Youth < 18y`):** `OneRmOrSubSixRepMaxTestingAllowed = false` (`GuardCode = "PEDIATRIC_MAX_EFFORT_1RM_FORBIDDEN"`). Prescribing `1RM` or `< 6`-rep max testing (`1..5` rep max sets), maximal single-effort lifts, concentric failure sets (`RPE > 8.0m` or `RIR < 2`), or loaded depth-jump shock plyometrics is **strictly prohibited** across all ages `< 18` to protect open epiphyseal growth plates and apophyseal insertions.
+     - **Universal Youth Submaximal Prescription Floor (`reps >= 8` in `8..15` Range, `RPE <= 8.0m`, `RIR >= 2`):** Every structured youth resistance exercise (`7 <= CompletedYears <= 17`) MUST prescribe target working reps `>= 8` within the **`8..15` rep range** (`TargetRepsMin >= 8`, `TargetRepsMax <= 15`) and cap target effort at **`RPE <= 8.0m` (`RIR >= 2`)**:
+       - `CompletedYears < 7`: `StructuredExternalLoadAllowed = false` (`"PEDIATRIC_UNDER_7Y_PLAY_AND_MOTOR_SKILLS_ONLY"`); external barbell/dumbbell prescriptions are rejected in favor of unstructured active play, balance, and bodyweight motor skills.
+       - `7 <= CompletedYears <= 11` (Child): `StructuredExternalLoadAllowed = true`, `MinimumTargetReps = 10`, `MaximumTargetReps = 15` (`10..15` within `8..15`), `MaxAllowedRpe = 7.0m`, `MinRequiredRir = 3`, `MaxWeeklyLoadIncrementPct = 5.0m`, mandatory adult supervision & technique-first mastery.
+       - `12 <= CompletedYears <= 14` (Early Adolescent / Peak Height Velocity window): `StructuredExternalLoadAllowed = true`, `MinimumTargetReps = 8`, `MaximumTargetReps = 15` (`8..15` range), `MaxAllowedRpe = 8.0m`, `MinRequiredRir = 2`, `MaxWeeklyLoadIncrementPct = 5.0m`; any `pain_flag == 1` at knee/calcaneal/lumbar apophyseal sites emits `"PEDIATRIC_APOPHYSEAL_GROWTH_PAIN_STOP"`.
+       - `15 <= CompletedYears <= 17` (Late Adolescent): `StructuredExternalLoadAllowed = true`, `MinimumTargetReps = 8`, `MaximumTargetReps = 15` (`8..15` range), `MaxAllowedRpe = 8.0m`, `MinRequiredRir = 2`, `MaxWeeklyLoadIncrementPct = 7.5m` (prohibiting `1RM` or `< 6`-rep max testing and requiring prescribed `reps >= 8` and `RPE <= 8.0m` / `RIR >= 2`).
+     - **Pediatric Body-Composition Guard:** When `Age < 18` and `goal_type IN ('fat_loss', 'body_recomposition')` (or aggressive mass targets under `'weight_gain_hypertrophy'`), blocks adult caloric-cut / rapid weight-manipulation prescriptions (`"PEDIATRIC_GROWTH_SAFE_BODY_COMPOSITION_GUARD"`), anchoring guidance to CDC/WHO BMI-for-age Z-scores and clinician-supervised growth-safe habits.
+
+---
+
 ## 3. Architectural Boundary & Canonical Shared Domain Contracts
 
 ### 3.1 Shared `AiMedical.Domain` Contracts Consumed or Hydrated by This Layer
 
-Per **ADR-007**, `AiMedical.Domain` owns the canonical cross-assembly interfaces and DTO contracts so `AiMedical.Harness` never references `AiMedical.Storage` directly (`AiMedical.Bot.Host` wires `Storage` implementations to `Harness` consumers):
+Per **ADR-007**, **ADR-008**, **ADR-009**, and **ADR-010**, `AiMedical.Domain` owns the canonical cross-assembly interfaces and DTO contracts so `AiMedical.Harness` never references `AiMedical.Storage` directly (`AiMedical.Bot.Host` wires `Storage` implementations to `Harness` consumers across all configured inference backends—Copilot subscription, OpenAI-compatible, and Azure AI Foundry):
 
-- **`IPatientClinicalScope` / `PatientExecutionScope`:** Immutable server-injected tenant and patient execution context (`UserId`, `PatientId`, `TelegramChatId`, `MessageThreadId`, `DateOfBirth`, `SexAtBirth`, `ClinicalMode`, `DetectedTurnLanguage`) resolved from `control.db` (`telegram_bindings` + `topic_patient_routes`) and hydrated from `medical.db.patients`. Closed over by all `AIFunction` tools; never exposed in LLM tool parameter schemas.
+- **`TopicPurpose` (`Clinical` | `PersonalTrainer`):** Canonical routing and session-isolation discriminator persisted in `control.db.topic_patient_routes.topic_purpose` and `medical.db.copilot_sessions.session_purpose` (`UNIQUE (patient_id, session_purpose)`).
+- **`IPatientClinicalScope` / `PatientExecutionScope`:** Immutable server-injected clinical tenant and patient execution context (`UserId`, `PatientId`, `TelegramChatId`, `MessageThreadId`, `DateOfBirth`, `SexAtBirth`, `ClinicalMode`, `DetectedTurnLanguage`) resolved for `topic_purpose = 'clinical'` routes (`message_thread_id = 0` for `self`, `message_thread_id > 0` for dependants). Closed over by clinical `AIFunction` tools; never exposed in LLM tool parameter schemas.
+- **`ITrainerPatientScope` / `TrainerExecutionScope` (ADR-009 & ADR-010):** Least-privilege Personal Trainer port interface (intentionally **does not** inherit from `IPatientClinicalScope`) resolved exclusively for dedicated `topic_purpose = 'personal_trainer'` Forum Topics (`message_thread_id > 0`). Exposes **read-only** clinical safety context and **write-scoped** training goal/diary/routine operations, with **zero** clinical write or blob methods:
+
+  ```csharp
+  namespace AiMedical.Domain.Training;
+
+  // All entity Guid values use UUIDv7 (Guid.CreateVersion7()) persisted as lowercase 36-char "D" strings in SQLite STRICT tables.
+  public interface ITrainerPatientScope
+  {
+      TrainerExecutionScope ExecutionScope { get; } // TopicPurpose == TopicPurpose.PersonalTrainer; MessageThreadId > 0
+
+      // Training goals (training_goals)
+      Task<TrainingGoalDto?> GetActiveTrainingGoalAsync(CancellationToken ct);
+      Task<TrainingGoalDto> SetTrainingGoalAsync(SetTrainingGoalRequestDto request, CancellationToken ct);
+
+      // Workout diary logging & inline [✏️ Edit Set] / [⚠️ Flag Pain] updates (workout_sessions + workout_sets; decimal math)
+      Task<WorkoutSessionLoggedDto> LogWorkoutSessionAsync(LogWorkoutSessionRequestDto request, CancellationToken ct);
+      Task<WorkoutSetUpdatedDto> UpdateWorkoutSetAsync(UpdateWorkoutSetRequestDto request, CancellationToken ct);
+
+      // Mandatory pre-prescription analysis & read-only clinical safety projection (zero clinical write/blob methods)
+      Task<TrainingDiaryAnalysisDto> GetTrainingDiaryAnalysisAsync(int lookbackDays, CancellationToken ct);
+      Task<ReadOnlyMedicalTrainingProfileDto> GetReadOnlyMedicalTrainingProfileAsync(CancellationToken ct);
+
+      // Validated routine persistence (training_routines; supersedes prior active routine atomically)
+      Task<TrainingRoutineSavedDto> SaveTrainingRoutineAsync(
+          TrainingRoutineProposalDto proposal,
+          string medicalConstraintsSnapshotJson,
+          CancellationToken ct);
+  }
+
+  public sealed record UpdateWorkoutSetRequestDto(
+      Guid WorkoutSetId,
+      int? Reps,
+      decimal? LoadKg,
+      int? DurationSeconds,
+      decimal? DistanceMeters,
+      int? Rir,
+      decimal? Rpe,
+      bool? PainFlag,
+      string? PainLocation,
+      int? PainSeverity, // 1..10 when present
+      string? PainNotes);
+  ```
+
+- **`TrainingDiaryAnalysisDto` & `TrainingRoutineProposalDto` (ADR-009 & ADR-010):** Structured trainer contracts using exact `decimal` metrics (`load_kg`, `tonnage_kg`, `e1rm_kg`, `rpe`, `acwr`) and binding every proposed routine to deterministic `TrainingAnalyticsCalculator` outputs, read-only medical constraint notes, and exertional red-flag stop semantics, verified by `OnAgentStop` before user presentation or persistence:
+
+  ```csharp
+  namespace AiMedical.Domain.Training;
+
+  public sealed record TrainingRoutineProposalDto(
+      Guid RoutineId,                                          // UUIDv7 -> training_routines.routine_id
+      Guid GoalId,                                             // UUIDv7 -> training_routines.goal_id
+      string Title,
+      DateTimeOffset BasedOnDiaryThroughUtc,                   // Must match in-turn GetTrainingDiaryAnalysisAsync watermark
+      int AnalyzedSessionCount,                                // >= 0 sessions analyzed through BasedOnDiaryThroughUtc
+      bool ExertionalRedFlagStopTriggered,                     // True on chest pain, syncope, acute tear/pop, radicular deficit -> 0 exercises prescribed
+      string? ExertionalRedFlagEscalationMessage,              // Localized urgent stop-exertion & medical escalation message when triggered
+      IReadOnlyList<string> AppliedMedicalConstraintNotes,     // Explicit injury, chronic-condition, lab/medication, or youth <18y accommodations
+      IReadOnlyList<PrescribedWorkoutDayDto> WorkoutDays,      // Empty when ExertionalRedFlagStopTriggered == true
+      IReadOnlyList<string> CalculationProvenanceIds,
+      IReadOnlyList<EvidenceCitationDto> EvidenceCitations,
+      string UserLanguageTag);
+
+  public sealed record PrescribedWorkoutDayDto(
+      int DayOrder,
+      string DayTitleLocalized,
+      IReadOnlyList<PrescribedExerciseDto> Exercises);
+
+  public sealed record PrescribedExerciseDto(
+      string ExerciseCode,
+      string LocalizedDisplayName,
+      string MovementPattern,                                  // 'hinge' | 'squat' | 'horizontal_push' | 'horizontal_pull' | 'vertical_push' | 'vertical_pull' | 'lunge_single_leg' | 'carry' | 'core' | 'isolation' | 'cardio' | 'mobility'
+      int Sets,
+      int TargetRepsMin,                                       // Youth <18y: >= 8 (8..15 range); 1RM / <6-rep max testing prohibited
+      int TargetRepsMax,                                       // Youth <18y: <= 15
+      decimal? TargetLoadKg,                                   // decimal (never double)
+      decimal? TargetRpe,                                      // Youth <18y: <= 8.0m
+      int? TargetRir,                                          // Youth <18y: >= 2
+      int RestSeconds,
+      string? CoachingAndSafetyCueLocalized);
+  ```
+
 - **`EvidenceChunk`:** Immutable provenance-hashed medical literature excerpt (`EvidenceSourceId`, `EvidenceChunkId`, `VerbatimText`, `ChunkSha256`) persisted via `AiMedical.Domain` grounding-cache port interfaces implemented in `AiMedical.Storage` (strictly zero PHI).
 - **`GroundedClinicalAdviceDto`:** Strict `ResponseSchema` output contract binding every localized clinical statement to verified `medical.db` entity IDs (`observation_id`, `document_id`, `regimen_id`), deterministic `AiMedical.ClinicalEngine` `CalculationOutcome<T>` provenance IDs, and `EvidenceChunk` citations, alongside in-memory longitudinal chart specifications.
-- **`EntailmentVerdictDto`:** Cross-model `OnAgentStop` safety and NLI verification contract auditing `GroundedClinicalAdviceDto` claims against verbatim `medical.db` observations, deterministic `AiMedical.ClinicalEngine` outputs (`EffectiveRange`, `EvaluatedAbnormalFlag`, pediatric vs. adult mode, assay-interference tags), and cited `EvidenceChunk` excerpts before any response is sent to Telegram.
+- **`EntailmentVerdictDto`:** Cross-model `OnAgentStop` safety and NLI verification contract (runnable across distinct `primary` and `verifier` providers configured per ADR-008) auditing `GroundedClinicalAdviceDto` and `TrainingRoutineProposalDto` claims against verbatim `medical.db` records, deterministic `AiMedical.ClinicalEngine` outputs, pediatric/medical guardrails, and cited `EvidenceChunk` excerpts before any response is sent to Telegram.
 
-### 3.2 Clean Architecture Assembly DAG Summary (ADR-007)
+### 3.2 Clean Architecture Assembly DAG Summary (ADR-007, ADR-008, ADR-009 & ADR-010)
 
 | Concern | Owning Project | Permitted Dependencies |
 |---|---|---|
-| UUIDv7 entity IDs, ontology value objects (`LoincCode`, `RxCui`, `UcumUnit`, `ExactClinicalAge`), repository/cache ports, and shared contracts (`IPatientClinicalScope`, `PatientExecutionScope`, `GroundedClinicalAdviceDto`, `EvidenceChunk`, `EntailmentVerdictDto`) | `AiMedical.Domain` | BCL only (`System.TimeProvider`) |
-| Reference intervals, unit converters, CKD-EPI / Schwartz, LMS Z-scores, HOMA-IR, Non-HDL-C, FIB-4, OLS trends, `mg/kg` bounds | `AiMedical.ClinicalEngine` | `AiMedical.Domain` only (zero LLM, zero DB, zero network) |
-| SQLCipher `control.db` + per-user `medical.db` connections, AES-256-GCM `{blob_id}.enc` store, migrations, composite-FK repositories, quarantine staging, in-memory PNG chart rendering | `AiMedical.Storage` | `AiMedical.Domain`, `Microsoft.Data.Sqlite.Core`, `SQLitePCLRaw.bundle_e_sqlcipher` |
+| UUIDv7 entity IDs, ontology value objects (`LoincCode`, `RxCui`, `UcumUnit`, `ExactClinicalAge`, `TopicPurpose`), repository/cache ports, and shared contracts (`IPatientClinicalScope`, `PatientExecutionScope`, `ITrainerPatientScope`, `TrainerExecutionScope`, `GroundedClinicalAdviceDto`, `TrainingDiaryAnalysisDto`, `TrainingRoutineProposalDto`, `EvidenceChunk`, `EntailmentVerdictDto`) | `AiMedical.Domain` | BCL only (`System.TimeProvider`; zero `Azure.Core`, `Azure.Identity`, `Storage`, or `Copilot` packages) |
+| Reference intervals, unit converters, CKD-EPI / Schwartz, LMS Z-scores, HOMA-IR, Non-HDL-C, FIB-4, OLS trends, `mg/kg` bounds, and `decimal`-based `TrainingAnalyticsCalculator` (tonnage, `1..12` rep-capped Epley/Brzycki `e1RM`, 7d:28d `ACWR`, `>15%` volume-spike, overload/plateau/deload, adherence, pain alerts, `<18y` youth resistance guardrails) | `AiMedical.ClinicalEngine` | `AiMedical.Domain` only (zero LLM, zero DB, zero network, zero `Azure.*` packages) |
+| SQLCipher `control.db` + per-user `medical.db` connections (clinical + normalized training diary `STRICT` tables), AES-256-GCM `{blob_id}.enc` store, migrations, composite-FK repositories, quarantine staging, in-memory PNG chart rendering | `AiMedical.Storage` | `AiMedical.Domain`, `Microsoft.Data.Sqlite.Core`, `SQLitePCLRaw.bundle_e_sqlcipher` (zero `Azure.Core`, `Azure.Identity`, `ClinicalEngine`, `Grounding`, or `Harness` packages) |
