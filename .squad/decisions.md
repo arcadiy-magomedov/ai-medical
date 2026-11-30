@@ -111,6 +111,21 @@
      - Clinical PDF/image uploads posted in a `personal_trainer` Topic are never ingested or stored from the trainer thread; the bot refuses trainer ingestion and directs the user (in their language) to upload clinical documents in that patient's Clinical Topic.
 - **Why:** Resolves all cross-spec schema, enum, numeric-type, and guard findings from `reviewer` and `Rai`.
 
+### 2026-11-30T13:25:00.000+01:00: ADR-011 — Production Linux Release Pipeline (`release.yml`), `--data-root` Precedence & `System.CommandLine`
+- **By:** Arkady Magomedov & Squad
+- **What:**
+  1. **CLI Parser Library (`System.CommandLine` `3.0.0`):** Centrally pin Microsoft's official `System.CommandLine` (`3.0.0`) in `Directory.Packages.props`. Permitted in `AiMedical.Cli` (`aimed`) and `AiMedical.Bot.Host` (for `--data-root <path>`, `--help`, `--version`); forbidden in `Domain`, `ClinicalEngine`, `Grounding`, `Storage`, and `Harness`.
+  2. **OS-Reinstall-Safe `--data-root <path>` Precedence (Both `AiMedical.Bot.Host` & `aimed`):**
+     - Resolution order: (1) explicit `--data-root <path>` CLI argument, (2) `AIMED__DATAROOT` environment variable (sourced from `/etc/aimed/aimed.env` on Linux), (3) platform default (`/var/lib/aimed` on Linux, `%ProgramData%\AiMedical` on Windows, `./data` in dev).
+     - Storing `control.db` and `users/{user_id}/medical.db` + `blobs/*.enc` on a dedicated mount (e.g., `--data-root /mnt/data/aimed`) preserves all user allowlists, Forum Topic routes, and encrypted vaults across OS reinstalls.
+  3. **Single-Word Terminal `aimed` Launcher & Dedicated `aimed-svc` Linux Account:**
+     - Run the Linux daemon under dedicated system account `aimed-svc` (preserving strict `0700`/`0600` owner-only vault ACLs per ADR-002/007).
+     - Install `/usr/local/bin/aimed` wrapper (`deploy/linux/aimed-launcher.sh`) that loads `/etc/aimed/aimed.env` and, when invoked by a `sudo`-capable admin (`id -un != aimed-svc`), transparently delegates to `sudo -u aimed-svc /opt/aimed/current/bin/aimed "$@"` so operators simply run `aimed user create --display-name "..."` from any terminal while SQLite WAL mode safely coordinates concurrent daemon + CLI access on `control.db`.
+  4. **GitHub Actions Release Pipeline (`.github/workflows/release.yml`) & Atomic Symlink Updates:**
+     - Triggered on `v*.*.*` tags and `workflow_dispatch`; runs full CI/PHI/Squad gates, publishes self-contained `linux-x64` and `linux-arm64` bundles (`PublishSingleFile=false` so native `copilot-runtime`, `runtime.node`, and `libe_sqlcipher.so` sidecars remain intact alongside `AiMedical.Bot.Host` and `aimed`), includes `deploy/linux/{install-or-update.sh,aimed-bot.service,aimed-launcher.sh,aimed.env.example}`, emits `SHA256SUMS.txt`, and uploads to GitHub Releases.
+     - `install-or-update.sh` verifies `SHA256SUMS.txt`, extracts into `/opt/aimed/releases/<version>/`, atomically flips `/opt/aimed/current`, restarts `aimed-bot.service` (auto-applying forward-only idempotent SQLCipher schema migrations without touching `--data-root`), and retains the previous 2 releases for instant symlink rollback.
+- **Why:** Delivers immediate turnkey Linux installation, zero-data-loss OS reinstall survival, clean terminal `aimed` ergonomics, and atomic upgrades/rollbacks.
+
 ## Governance
 
 - All meaningful changes require team consensus

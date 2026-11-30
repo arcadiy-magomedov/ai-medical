@@ -12,7 +12,7 @@ Mobile Telegram Client (Private Chat + Bot API 9.4 Clinical & Personal Trainer F
         │  │  Outbound HTTPS (443) Long-Polling ONLY — Zero Inbound Ports / Zero Mini Apps
         ▼  │
 ┌─────────────────────────────────────────────────────────────────────────────────────────┐
-│ Home Server (.NET 10 — DataRoot: /srv/aimed or C:\ProgramData\AiMedical)                │
+│ Home Server (.NET 10 — DataRoot: /mnt/vault/aimed, /var/lib/aimed, or %ProgramData%)    │
 │                                                                                         │
 │  AiMedical.Cli (`aimed`) ──► AiMedical.Storage ──► {DataRoot}/control.db (SQLCipher)    │
 │                                                                                         │
@@ -39,10 +39,11 @@ Mobile Telegram Client (Private Chat + Bot API 9.4 Clinical & Personal Trainer F
 - **Multilingual Clinical Ingestion & Language Mirroring (ADR-005):** Parses multilingual lab PDFs (e.g., Czech, Russian, English), executes ontology/evidence retrieval in canonical English/LOINC/RxNorm, renders longitudinal PNG trend charts strictly in-memory, and responds in the exact language spoken by the user.
 - **Pluggable LLM Inference Backends (ADR-008 & ADR-010):** `AIMED__INFERENCE__MODE` switches `AiMedical.Harness` seamlessly across **`copilot`** (GitHub Copilot subscription), **`openai_compatible`** (OpenAI, LiteLLM, vLLM, Ollama, Foundry Local, OpenRouter via `responses` or `completions` wire APIs; remote endpoints require `https://`, with `AIMED__INFERENCE__ALLOWLOOPBACKHTTP=false` by default), and **`azure_foundry`** (`/openai/v1/` or Foundry `/models` routes mapped to `Type = "openai"`, and native Azure resource or `/api/projects/<project>` routes mapped to `Type = "azure"`, authenticated keyless via **Microsoft Entra ID** `DefaultAzureCredential` + `BearerTokenProvider` on `https://ai.azure.com/.default`, or `api_key`), with independent `primary` and `verifier` model routing. External `openai_compatible` and `azure_foundry` deployments require **Zero-Data-Retention (ZDR)** (provider prompt/abuse logging and model training disabled) paired with `AiMedical.Harness` pre-inference PII scrubbing of direct patient identifiers.
 - **Personal Trainer Dedicated Forum Topic & Training Diary (ADR-009 & ADR-010):** `/trainer start` always provisions a dedicated `🏋️ Personal Trainer — <PatientName>` Forum Topic (`message_thread_id > 0`, `topic_purpose = 'personal_trainer'`)—even for `self`—with an isolated `CopilotSession`, structured `/trainer goal` Elicitation wizard (`session_minutes` `15..240`), free-text workout diary logging (`decimal`-based `TrainingAnalyticsCalculator` computing `tonnage_kg`, Epley/Brzycki `e1rm_kg`, and `acwr`, plus `[✏️ Edit Set]` / `[⚠️ Flag Pain]` inline mutations via `UpdateWorkoutSetAsync`), `/trainer routine` prescriptions gated on mandatory diary + **read-only** clinical safety checks (`ITrainerPatientScope`—zero clinical write/blob methods, youth `< 18y` `1RM`/`< 6`-rep prohibition with `reps >= 8` and `RPE <= 8.0`), refusal/redirect of clinical PDF/image uploads to the patient's Clinical Topic, and in-memory `/trainer progress` PNG charts.
+- **Production Linux Releases, OS-Reinstall-Safe `--data-root` & Atomic Symlink Updates (ADR-011):** Both `AiMedical.Bot.Host` and `aimed` parse CLI options via `System.CommandLine` (`3.0.0`) with `--data-root <path>` > `AIMED__DATAROOT` > platform-default (`/var/lib/aimed`, `%ProgramData%\AiMedical`, `./data`) precedence so placing vaults on a persistent mount (e.g., `/mnt/vault/aimed`) survives OS reinstalls; `.github/workflows/release.yml` publishes self-contained `linux-x64` / `linux-arm64` bundles (`PublishSingleFile=false` preserving native `copilot-runtime`, `runtime.node`, and `libe_sqlcipher.so` sidecars) deployed atomically under `/opt/aimed/current -> /opt/aimed/releases/<version>` as dedicated user `aimed-svc` with a single-word `/usr/local/bin/aimed` terminal wrapper.
 
 ### Solution Layout & Strict Dependency DAG (`AiMedical.slnx`)
 
-Per **ADR-007** and **ADR-010**, `AiMedical.Architecture.Tests` enforces the exact unidirectional project reference DAG below (`Harness` **never** references `Storage`; `Storage` references **only** `Domain`; `Azure.Core` and `Azure.Identity` are permitted only in `Harness`, `Bot.Host`, and `Cli`, and forbidden in `Domain`, `ClinicalEngine`, `Grounding`, and `Storage`):
+Per **ADR-007**, **ADR-010**, and **ADR-011**, `AiMedical.Architecture.Tests` enforces the exact unidirectional project reference DAG below (`Harness` **never** references `Storage`; `Storage` references **only** `Domain`; `Azure.Core` and `Azure.Identity` are permitted only in `Harness`, `Bot.Host`, and `Cli`; `System.CommandLine` `3.0.0` is permitted **only** in `Bot.Host` and `Cli`, and forbidden in `Domain`, `ClinicalEngine`, `Grounding`, `Storage`, and `Harness`):
 
 | Project | Allowed Project References | Responsibility |
 |---|---|---|
@@ -51,8 +52,8 @@ Per **ADR-007** and **ADR-010**, `AiMedical.Architecture.Tests` enforces the exa
 | `src/AiMedical.Grounding` | `Domain` | Read-only, PHI-free medical evidence connectors (MedlinePlus Connect, NCBI StatPearls, Practice Guidelines/PubMed, OpenFDA/DailyMed). |
 | `src/AiMedical.Storage` | `Domain` | SQLCipher WAL repositories (`Microsoft.Data.Sqlite.Core` + `SQLitePCLRaw.bundle_e_sqlcipher`) for `control.db` and per-user `medical.db` (clinical + training diary tables), AES-256-GCM `{blob_id}.enc` vault, provisioning, and in-memory clinical & trainer PNG chart rendering. |
 | `src/AiMedical.Harness` | `Domain`, `ClinicalEngine`, `Grounding` | `Microsoft.Copilot.SDK` v2 clinical & Personal Trainer orchestration in `CopilotClientMode.Empty`, pluggable `LlmInferenceOptions` (`copilot` / `openai_compatible` / `azure_foundry` with `Azure.Identity`), closure-bound `IPatientClinicalScope` & `ITrainerPatientScope` tools, and `OnAgentStop` verifier. **Zero reference to `Storage`.** |
-| `src/AiMedical.Bot.Host` | `Domain`, `Harness`, `Storage` | `.NET 10` `BackgroundService` Telegram long-polling composition root, allowlist/group-leak gate, clinical & `/trainer` Topic router, `OnElicitationRequest` inline-wizard bridge, and PDF mismatch workflow. |
-| `src/AiMedical.Cli` | `Domain`, `Storage` | Local operator CLI (`AssemblyName=aimed`) for user vault provisioning, invite rotation, revocation, and `doctor` operational & inference-backend validation (including `Azure.Identity` `DefaultAzureCredential` Entra ID token checks). Only `AiMedical.Cli` may reference `System.Console`. |
+| `src/AiMedical.Bot.Host` | `Domain`, `Harness`, `Storage` | `.NET 10` `BackgroundService` Telegram long-polling composition root, `System.CommandLine` (`3.0.0`) `--data-root <path>` startup binding, allowlist/group-leak gate, clinical & `/trainer` Topic router, `OnElicitationRequest` inline-wizard bridge, and PDF mismatch workflow. |
+| `src/AiMedical.Cli` | `Domain`, `Storage` | Local operator CLI (`AssemblyName=aimed`, `System.CommandLine` `3.0.0`) for `--data-root <path>` vault provisioning, invite rotation, revocation, and `doctor` operational & inference-backend validation (including `Azure.Identity` `DefaultAzureCredential` Entra ID token checks). Only `AiMedical.Cli` may reference `System.Console`. |
 | `tests/AiMedical.Architecture.Tests` | All `src/` projects | `NetArchTest` rules enforcing the exact project DAG, banned API boundaries, tool-schema isolation, and keeping `AiMedical.ClinicalEngine` strictly LLM- and IO-free. |
 | `tests/AiMedical.UnitTests` | All `src/` projects | Deterministic `xunit.v3` (`Microsoft.Testing.Platform`) unit and integration validation tests across clinical/training math, SQLCipher storage, harness, and bot/CLI contracts. |
 
@@ -85,7 +86,7 @@ dotnet test --solution AiMedical.slnx
 
 1. Configure service environment variables (or copy `.env.example` to gitignored `.env` for local development):
    - `TELEGRAM__BOTTOKEN` and `TELEGRAM__BOTUSERNAME` (enable **Threaded Mode / Topics** for the bot in `@BotFather`, and disable group joins and inline mode)
-   - `AIMED__DATAROOT` (e.g., `/srv/aimed` on Linux or `C:\ProgramData\AiMedical` on Windows — always outside the git working tree)
+   - `AIMED__DATAROOT` (overridden by `--data-root <path>`; defaults to `/var/lib/aimed` on Linux, `C:\ProgramData\AiMedical` on Windows, or `./data` in dev — always outside the git working tree)
    - `COPILOT_TELEMETRY_DISABLED=true`
    - **LLM Inference Backend (`ADR-008` & `ADR-010`):**
      - **GitHub Copilot (default):** `AIMED__INFERENCE__MODE=copilot` (`AIMED__INFERENCE__ALLOWLOOPBACKHTTP=false`)
@@ -112,17 +113,67 @@ dotnet test --solution AiMedical.slnx
 
 ---
 
+## Production Linux Install, `--data-root` & Atomic Updates
+
+Both `AiMedical.Bot.Host` and `aimed` resolve `{DataRoot}` in order: **`--data-root <path>` > `AIMED__DATAROOT` (`/etc/aimed/aimed.env`) > platform default** (`/var/lib/aimed` on Linux, `%ProgramData%\AiMedical` on Windows, `./data` in dev). Pointing `--data-root` at an external or persistent mount (such as `/mnt/vault/aimed`, paired with your backed-up `systemd-creds` vault root key) keeps `control.db`, Forum Topic routes, and all SQLCipher `medical.db` + `blobs/*.enc` vaults intact across full OS reinstalls.
+
+### 1. Install from a GitHub Release Archive (`linux-x64` / `linux-arm64`)
+
+```bash
+# Download release bundle, installer, and checksums from GitHub Releases and verify SHA-256 integrity
+VERSION="v1.0.0"
+RID="linux-x64"   # or linux-arm64
+REPO="<owner>/ai-medical"
+curl -fsSLO "https://github.com/${REPO}/releases/download/${VERSION}/aimed-${VERSION}-${RID}.tar.gz"
+curl -fsSLO "https://github.com/${REPO}/releases/download/${VERSION}/install-or-update.sh"
+curl -fsSLO "https://github.com/${REPO}/releases/download/${VERSION}/SHA256SUMS.txt"
+sha256sum --check --ignore-missing SHA256SUMS.txt
+
+# Install into /opt/aimed/releases/${VERSION} -> /opt/aimed/current with persistent --data-root /mnt/vault/aimed
+# Provisions system user `aimed-svc` (UMask=0077, 0700/0600 ACLs), /etc/aimed/aimed.env,
+# /usr/local/bin/aimed wrapper, and hardened systemd `aimed-bot.service` (+ ReadWritePaths drop-in)
+chmod +x install-or-update.sh
+sudo ./install-or-update.sh --archive "./aimed-${VERSION}-${RID}.tar.gz" --checksums ./SHA256SUMS.txt --data-root /mnt/vault/aimed
+
+# Populate TELEGRAM__BOTTOKEN, TELEGRAM__BOTUSERNAME, and AIMED__INFERENCE__* in /etc/aimed/aimed.env (0600), then start:
+sudo systemctl start aimed-bot.service
+```
+
+### 2. Provision & Manage Users Directly with `aimed`
+
+`/usr/local/bin/aimed` (`deploy/linux/aimed-launcher.sh`) re-executes via `sudo -H -u aimed-svc`, loads `/etc/aimed/aimed.env`, and invokes `/opt/aimed/current/bin/aimed "$@"`, preserving strict `0700`/`0600` owner-only vault ACLs while SQLite WAL mode safely coordinates concurrent daemon + CLI access:
+
+```bash
+aimed doctor
+aimed user create --display-name "Alex"
+aimed user list
+```
+
+### 3. Zero-Data-Loss Updates & Instant Symlink Rollback
+
+Upgrades verify `SHA256SUMS.txt`, unpack into `/opt/aimed/releases/<version>/`, atomically flip `/opt/aimed/current`, restart `aimed-bot.service` (applying forward-only idempotent SQLCipher schema migrations without touching `/mnt/vault/aimed`), and retain the previous 2 releases:
+
+```bash
+# Atomic zero-data-loss upgrade to a new GitHub Release (preserves /etc/aimed/aimed.env & /mnt/vault/aimed)
+sudo /opt/aimed/current/deploy/linux/install-or-update.sh --version v1.1.0
+
+# Instant symlink rollback to a retained prior release
+sudo /opt/aimed/current/deploy/linux/install-or-update.sh --rollback v1.0.0
+```
+
+---
+
 ## Specifications (`specs/`)
 
-Detailed architecture and subsystem contracts live in [`specs/`](./specs/) (reconciled under **ADR-007**, **ADR-008**, **ADR-009**, and **ADR-010**):
+Detailed architecture and subsystem contracts live in [`specs/`](./specs/) (reconciled under **ADR-007**, **ADR-008**, **ADR-009**, **ADR-010**, and **ADR-011**):
 
-- [`specs/00-overview-and-architecture.md`](./specs/00-overview-and-architecture.md) — System goals/non-goals, zero-inbound home-server topology, `.NET 10` assembly DAG, and shared `AiMedical.Domain` boundary contracts.
-- [`specs/01-onboarding-auth-and-isolation.md`](./specs/01-onboarding-auth-and-isolation.md) — STRIDE threat model, CSPRNG `/start <token>` `BLOB(32)` `FixedTimeEquals` verification, non-private leak burn, SQLCipher/AEAD encryption, OS ACLs, and PHI egress sanitization.
+- [`specs/00-overview-and-architecture.md`](./specs/00-overview-and-architecture.md) — System goals/non-goals, zero-inbound home-server topology, `.NET 10` assembly + `System.CommandLine` (`3.0.0`) DAG, `--data-root` precedence, production Linux `/opt/aimed/current` release layout, and shared `AiMedical.Domain` boundary contracts.
+- [`specs/01-onboarding-auth-and-isolation.md`](./specs/01-onboarding-auth-and-isolation.md) — STRIDE threat model, CSPRNG `/start <token>` `BLOB(32)` `FixedTimeEquals` verification, non-private leak burn, SQLCipher/AEAD encryption, `aimed-svc` `0700`/`0600` ACLs + `systemd` sandboxing, and PHI egress sanitization.
 - [`specs/02-data-model-dependants-and-clinical-engine.md`](./specs/02-data-model-dependants-and-clinical-engine.md) — `control.db` (`topic_patient_routes`) and per-user `medical.db` schemas, composite-FK patient isolation, hard PDF DOB mismatch guard, and deterministic `AiMedical.ClinicalEngine` calculators.
 - [`specs/03-multi-specialist-harness-and-grounding.md`](./specs/03-multi-specialist-harness-and-grounding.md) — `Microsoft.Copilot.SDK` v2 in `CopilotClientMode.Empty`, pluggable inference providers, MARC & Personal Trainer specialists, 4-layer biomedical grounding, language mirroring, and `OnAgentStop` entailment/safety verification.
 - [`specs/04-telegram-bot-and-cli-contracts.md`](./specs/04-telegram-bot-and-cli-contracts.md) — Canonical `aimed` CLI grammar, `LlmInferenceOptions` & `aimed doctor` checks, `AiMedical.Bot.Host` long-polling resiliency, `/start` onboarding wizard, Bot API 9.4 Clinical & Personal Trainer (`/trainer`) Forum Topics, `OnElicitationRequest` inline wizards, encrypted blob streaming, and in-memory PNG charting.
 - [`specs/05-testing-and-clinical-evaluation.md`](./specs/05-testing-and-clinical-evaluation.md) — `Microsoft.Testing.Platform` + `xunit.v3` test pyramid, `NetArchTest` fitness gates, security isolation tests, and clinical safety evaluation suite.
-- [`specs/06-roadmap-and-work-breakdown.md`](./specs/06-roadmap-and-work-breakdown.md) — Phased implementation sequence, dependency graph, Squad ownership, and acceptance criteria.
+- [`specs/06-roadmap-and-work-breakdown.md`](./specs/06-roadmap-and-work-breakdown.md) — Phased implementation sequence, dependency graph, Squad ownership, and acceptance criteria (including `--data-root` binding and `release.yml` + `install-or-update.sh` packaging gates).
 
 ---
 

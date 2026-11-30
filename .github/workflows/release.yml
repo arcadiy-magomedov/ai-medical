@@ -1,0 +1,248 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Optional version tag for dry-run artifacts (e.g., v0.1.0-rc.1)"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+env:
+  DOTNET_NOLOGO: "true"
+  DOTNET_SKIP_FIRST_TIME_EXPERIENCE: "true"
+  DOTNET_CLI_TELEMETRY_OPTOUT: "true"
+  COPILOT_TELEMETRY_DISABLED: "true"
+
+jobs:
+  verify:
+    name: Verify Guards, Analyze, Build & Test (.NET 10)
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.resolve_version.outputs.version }}
+      semver: ${{ steps.resolve_version.outputs.semver }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve and validate release version
+        id: resolve_version
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          RUN_NUMBER: ${{ github.run_number }}
+        run: |
+          set -euo pipefail
+          if [[ "${EVENT_NAME}" == "push" ]]; then
+            RAW_VERSION="${REF_NAME}"
+          elif [[ -n "${INPUT_VERSION}" ]]; then
+            if [[ "${INPUT_VERSION}" == v* ]]; then
+              RAW_VERSION="${INPUT_VERSION}"
+            else
+              RAW_VERSION="v${INPUT_VERSION}"
+            fi
+          else
+            RAW_VERSION="v0.0.0-dryrun.${RUN_NUMBER}"
+          fi
+
+          if [[ ! "${RAW_VERSION}" =~ ^v([0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?)$ ]]; then
+            echo "error: invalid release version '${RAW_VERSION}' (expected vMAJOR.MINOR.PATCH[-PRERELEASE])." >&2
+            exit 1
+          fi
+
+          SEMVER="${RAW_VERSION#v}"
+          echo "version=${RAW_VERSION}" >> "${GITHUB_OUTPUT}"
+          echo "semver=${SEMVER}" >> "${GITHUB_OUTPUT}"
+          echo "Resolved release version: ${RAW_VERSION} (SemVer: ${SEMVER})"
+
+      - name: Setup .NET 10 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: Setup Node.js (for Squad health validation)
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Validate Squad health
+        run: npx --yes @bradygaster/squad-cli@2.0.0 health
+
+      - name: Verify PHI, secret, and artifact repository guards
+        shell: pwsh
+        run: ./eng/scripts/verify-repo-guards.ps1
+
+      - name: Validate Linux deployment shell script syntax
+        run: bash -n deploy/linux/install-or-update.sh deploy/linux/aimed-launcher.sh
+
+      - name: Restore dependencies (with NuGet vulnerability audit)
+        run: dotnet restore AiMedical.slnx
+
+      - name: Verify code formatting & style (.editorconfig)
+        run: dotnet format AiMedical.slnx --verify-no-changes --no-restore
+
+      - name: Build with all analyzers (-warnaserror)
+        run: dotnet build AiMedical.slnx --configuration Release --no-restore -warnaserror -p:ContinuousIntegrationBuild=true
+
+      - name: Run architecture & unit tests
+        run: dotnet test --solution AiMedical.slnx --configuration Release --no-build
+
+  package:
+    name: Package Self-Contained Bundle (${{ matrix.rid }})
+    needs: verify
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        rid:
+          - linux-x64
+          - linux-arm64
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup .NET 10 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: Publish self-contained Bot Host & Admin CLI and stage bundle
+        env:
+          RID: ${{ matrix.rid }}
+          VERSION: ${{ needs.verify.outputs.version }}
+          SEMVER: ${{ needs.verify.outputs.semver }}
+        run: |
+          set -euo pipefail
+
+          STAGE_ROOT="${GITHUB_WORKSPACE}/artifacts/release-stage-${RID}"
+          BUNDLE_DIR="${STAGE_ROOT}/bundle"
+          DIST_DIR="${GITHUB_WORKSPACE}/artifacts/release-dist-${RID}"
+          rm -rf "${STAGE_ROOT}" "${DIST_DIR}"
+          mkdir -p "${STAGE_ROOT}/publish-host" "${STAGE_ROOT}/publish-cli" "${BUNDLE_DIR}/bin" "${BUNDLE_DIR}/deploy/linux" "${DIST_DIR}"
+
+          dotnet publish src/AiMedical.Bot.Host/AiMedical.Bot.Host.csproj \
+            --configuration Release \
+            --runtime "${RID}" \
+            --self-contained true \
+            -p:PublishSingleFile=false \
+            -p:DebugType=embedded \
+            -p:ContinuousIntegrationBuild=true \
+            -p:Version="${SEMVER}" \
+            -warnaserror \
+            -o "${STAGE_ROOT}/publish-host"
+
+          dotnet publish src/AiMedical.Cli/AiMedical.Cli.csproj \
+            --configuration Release \
+            --runtime "${RID}" \
+            --self-contained true \
+            -p:PublishSingleFile=false \
+            -p:DebugType=embedded \
+            -p:ContinuousIntegrationBuild=true \
+            -p:Version="${SEMVER}" \
+            -warnaserror \
+            -o "${STAGE_ROOT}/publish-cli"
+
+          # Merge both self-contained publish trees into bin/ while keeping all native sidecars
+          # (copilot-runtime, runtime.node, libe_sqlcipher.so, runtimes/*) intact alongside executables.
+          cp -a "${STAGE_ROOT}/publish-cli/." "${BUNDLE_DIR}/bin/"
+          cp -a "${STAGE_ROOT}/publish-host/." "${BUNDLE_DIR}/bin/"
+
+          chmod 0755 "${BUNDLE_DIR}/bin/AiMedical.Bot.Host" "${BUNDLE_DIR}/bin/aimed"
+          find "${BUNDLE_DIR}/bin" -type f -name "copilot*" -exec chmod 0755 {} +
+
+          cp -a deploy/linux/. "${BUNDLE_DIR}/deploy/linux/"
+          chmod 0755 "${BUNDLE_DIR}/deploy/linux/install-or-update.sh" "${BUNDLE_DIR}/deploy/linux/aimed-launcher.sh"
+          chmod 0644 "${BUNDLE_DIR}/deploy/linux/aimed-bot.service"
+
+          install -m 0644 .env.example "${BUNDLE_DIR}/.env.example"
+          install -m 0644 .env.example "${BUNDLE_DIR}/deploy/linux/aimed.env.example"
+          printf '%s\n' "${VERSION}" > "${BUNDLE_DIR}/VERSION"
+
+          test -x "${BUNDLE_DIR}/bin/AiMedical.Bot.Host"
+          test -x "${BUNDLE_DIR}/bin/aimed"
+
+          if [[ "${RID}" == "linux-x64" ]]; then
+            echo "Running native linux-x64 CLI smoke check..."
+            (cd "${BUNDLE_DIR}" && ./bin/aimed --version)
+          fi
+
+          ARCHIVE_NAME="aimed-${VERSION}-${RID}.tar.gz"
+          tar --owner=0 --group=0 -C "${BUNDLE_DIR}" -czf "${DIST_DIR}/${ARCHIVE_NAME}" .
+          (cd "${DIST_DIR}" && sha256sum "${ARCHIVE_NAME}" > "SHA256SUMS-${RID}.txt")
+          cat "${DIST_DIR}/SHA256SUMS-${RID}.txt"
+
+      - name: Upload packaged bundle artifact (${{ matrix.rid }})
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-bundle-${{ matrix.rid }}
+          path: artifacts/release-dist-${{ matrix.rid }}/*
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    name: Attest Provenance & Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs:
+      - verify
+      - package
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout installer asset
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            deploy/linux/install-or-update.sh
+          sparse-checkout-cone-mode: false
+
+      - name: Download packaged Linux bundles
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-bundle-linux-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Assemble SHA256SUMS.txt and verify release assets
+        run: |
+          set -euo pipefail
+          install -m 0755 deploy/linux/install-or-update.sh release-assets/install-or-update.sh
+          (
+            cd release-assets
+            cat SHA256SUMS-linux-*.txt > SHA256SUMS.merged
+            sha256sum install-or-update.sh >> SHA256SUMS.merged
+            LC_ALL=C sort -k2,2 SHA256SUMS.merged > SHA256SUMS.txt
+            rm -f SHA256SUMS-linux-*.txt SHA256SUMS.merged
+            sha256sum --check SHA256SUMS.txt
+          )
+          cat release-assets/SHA256SUMS.txt
+
+      - name: Attest build provenance for release artifacts
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            release-assets/*.tar.gz
+            release-assets/SHA256SUMS.txt
+            release-assets/install-or-update.sh
+
+      - name: Publish release assets to GitHub Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            release-assets/*.tar.gz
+            release-assets/SHA256SUMS.txt
+            release-assets/install-or-update.sh

@@ -1,18 +1,20 @@
 # Spec 04 — Telegram Bot Host & Admin Provisioning CLI Contracts
 
-- **Status:** Approved Specification (ADR-007, ADR-008, ADR-009 & ADR-010 Aligned)
+- **Status:** Approved Specification (ADR-007, ADR-008, ADR-009, ADR-010 & ADR-011 Aligned)
 - **Date:** 2026-11-30
 - **Owner:** `backend` (`AiMedical.Cli`, `AiMedical.Bot.Host`); ADR-007 & ADR-010 revisions by `devrel`
-- **Aligned Decisions:** ADR-001 (Zero-Inbound-Port Topology), ADR-002 (Single-Use Deep-Link Onboarding & Vault Isolation), ADR-003 (Household Dependants & Private-Chat Topics), ADR-004 (`Microsoft.Copilot.SDK` Harness), ADR-005 (Language Mirroring), ADR-006 (`.NET 10` Analyzer & PHI Guardrails), ADR-007 (Canonical Cross-Spec & Scaffold Contract Alignment), ADR-008 (Pluggable LLM Inference Backends), ADR-009 (Personal Trainer Dedicated Forum Topic, Training Diary & Read-Only Medical Safety Context), ADR-010 (Post-Review Canonical Alignment for Inference Backends & Personal Trainer)
+- **Aligned Decisions:** ADR-001 (Zero-Inbound-Port Topology), ADR-002 (Single-Use Deep-Link Onboarding & Vault Isolation), ADR-003 (Household Dependants & Private-Chat Topics), ADR-004 (`Microsoft.Copilot.SDK` Harness), ADR-005 (Language Mirroring), ADR-006 (`.NET 10` Analyzer & PHI Guardrails), ADR-007 (Canonical Cross-Spec & Scaffold Contract Alignment), ADR-008 (Pluggable LLM Inference Backends), ADR-009 (Personal Trainer Dedicated Forum Topic, Training Diary & Read-Only Medical Safety Context), ADR-010 (Post-Review Canonical Alignment for Inference Backends & Personal Trainer), ADR-011 (Production Linux Release Pipeline, `--data-root` Precedence & `System.CommandLine`)
 
 ---
 
 ## 1. Runtime Topology, Assembly Boundaries & Configuration Contract
 
-`ai-medical` runs entirely on a private home server behind NAT with **zero inbound ports, webhooks, reverse proxies, tunnels, or hosted Mini Apps** (ADR-001). Two executable `.NET 10` composition roots share `{DataRoot}` under the strict ADR-007 & ADR-010 Clean Architecture DAG:
+`ai-medical` runs entirely on a private home server behind NAT with **zero inbound ports, webhooks, reverse proxies, tunnels, or hosted Mini Apps** (ADR-001). Two executable `.NET 10` composition roots share `{DataRoot}` under the strict ADR-007, ADR-010 & ADR-011 Clean Architecture DAG:
 
-1. **`AiMedical.Cli` (`AssemblyName=aimed`)** — Offline operator CLI executed locally by the host administrator to provision per-user vaults, manage single-use onboarding invites in SQLCipher-encrypted `{DataRoot}/control.db`, revoke access, and run operational validation checks (`aimed doctor`). References **only** `AiMedical.Domain` and `AiMedical.Storage` as project dependencies (**never** `AiMedical.Harness` or `Microsoft.Copilot.SDK`). Per **ADR-010**, `Azure.Core` and `Azure.Identity` (centrally pinned in `Directory.Packages.props`) are permitted in `AiMedical.Harness`, `AiMedical.Bot.Host`, and `AiMedical.Cli` (enabling `aimed doctor` to verify Microsoft Entra ID token acquisition via `DefaultAzureCredential`), and are strictly forbidden in `AiMedical.Domain`, `AiMedical.ClinicalEngine`, `AiMedical.Grounding`, and `AiMedical.Storage`.
-2. **`AiMedical.Bot.Host`** — Long-running `Microsoft.Extensions.Hosting` worker service maintaining outbound HTTPS (`TLS 1.2+` on TCP `443`) long-polling to `api.telegram.org` via `Telegram.Bot` (`22.10.5`). References **only** `AiMedical.Domain`, `AiMedical.Harness`, and `AiMedical.Storage`.
+1. **`AiMedical.Cli` (`AssemblyName=aimed`)** — Offline operator CLI executed locally by the host administrator to provision per-user vaults, manage single-use onboarding invites in SQLCipher-encrypted `{DataRoot}/control.db`, revoke access, and run operational validation checks (`aimed doctor`). References **only** `AiMedical.Domain` and `AiMedical.Storage` as project dependencies (**never** `AiMedical.Harness` or `Microsoft.Copilot.SDK`).
+   - **Canonical CLI Parser (`System.CommandLine` `3.0.0`, ADR-011):** Microsoft's official `System.CommandLine` (`3.0.0`, centrally pinned in `Directory.Packages.props`) is the canonical command-line parser for **both** `AiMedical.Cli` (`aimed`) and `AiMedical.Bot.Host` (`--data-root <path>`, `-h|--help`, `--version`), and is **strictly forbidden** (enforced by `AiMedical.Architecture.Tests`) in `AiMedical.Domain`, `AiMedical.ClinicalEngine`, `AiMedical.Grounding`, `AiMedical.Storage`, and `AiMedical.Harness`.
+   - **Entra ID Verification (`Azure.Identity`, ADR-010):** `Azure.Core` and `Azure.Identity` (centrally pinned in `Directory.Packages.props`) are permitted in `AiMedical.Harness`, `AiMedical.Bot.Host`, and `AiMedical.Cli` (enabling `aimed doctor` to verify Microsoft Entra ID token acquisition via `DefaultAzureCredential`), and are strictly forbidden in `AiMedical.Domain`, `AiMedical.ClinicalEngine`, `AiMedical.Grounding`, and `AiMedical.Storage`.
+2. **`AiMedical.Bot.Host`** — Long-running `Microsoft.Extensions.Hosting` worker service maintaining outbound HTTPS (`TLS 1.2+` on TCP `443`) long-polling to `api.telegram.org` via `Telegram.Bot` (`22.10.5`). References **only** `AiMedical.Domain`, `AiMedical.Harness`, and `AiMedical.Storage`, and parses startup CLI arguments (`--data-root <path>`, `-h|--help`, `--version`) via `System.CommandLine` (`3.0.0`) prior to building the host container.
    - `AiMedical.Harness` references **only** `AiMedical.Domain`, `AiMedical.ClinicalEngine`, and `AiMedical.Grounding` (**never** `AiMedical.Storage`). `AiMedical.Bot.Host` bridges persistence and rendering into the harness per turn via `AiMedical.Domain` port contracts (`IPatientClinicalScope` / `PatientExecutionScope`, `ITrainerPatientScope`, `GroundedClinicalAdviceDto`, `TrainingRoutineProposalDto`, `EvidenceChunk`, `EntailmentVerdictDto`).
    - `AiMedical.Storage` references **only** `AiMedical.Domain` and implements SQLCipher persistence via `Microsoft.Data.Sqlite.Core` + `SQLitePCLRaw.bundle_e_sqlcipher`.
 
@@ -24,7 +26,7 @@ Configuration loads from environment variables (and local gitignored `.env` in d
 |---|---|---|---|---|
 | `TELEGRAM__BOTTOKEN` | `TelegramOptions.BotToken` | — | Host (CLI optional except `doctor`) | Matches `^\d{6,12}:[A-Za-z0-9_-]{30,64}$`; redacted from all logs/exceptions. |
 | `TELEGRAM__BOTUSERNAME` | `TelegramOptions.BotUsername` | — | Yes | Matches `^[A-Za-z][A-Za-z0-9_]{3,30}[Bb][Oo][Tt]$` (without leading `@`). |
-| `AIMED__DATAROOT` | `AiMedOptions.DataRoot` | `/srv/aimed` (Linux) / `C:\ProgramData\AiMedical` (Windows) | Yes | Canonicalized absolute path outside repository git index. |
+| `AIMED__DATAROOT` | `AiMedOptions.DataRoot` | `/var/lib/aimed` (Linux) / `%ProgramData%\AiMedical` (Windows) / `./data` (`Development`) | Optional (3-tier precedence, ADR-011) | Overridden by `--data-root <path>`; canonicalized absolute path outside repository git index. |
 | `AIMED__INVITETTLMINUTES` | `AiMedOptions.InviteTtlMinutes` | `30` | No | Integer in `[5, 1440]`. |
 | `COPILOT_TELEMETRY_DISABLED` | Process env | `true` | Yes | Must evaluate to `true` or `1`; `AiMedical.Bot.Host` refuses startup otherwise. |
 | `AIMED__INFERENCE__MODE` | `LlmInferenceOptions.Mode` | `copilot` | Yes | `snake_case` enum (`LlmInferenceMode`): `'copilot' \| 'openai_compatible' \| 'azure_foundry'` (ADR-008 & ADR-010). |
@@ -52,14 +54,31 @@ Configuration loads from environment variables (and local gitignored `.env` in d
    - Operators targeting any external `openai_compatible` or `azure_foundry` endpoint **must** enable **Zero-Data-Retention (ZDR)** on the provider (disabling prompt/completion storage, abuse-monitoring human review/logging, and model-training reuse).
    - Across all inference modes, `AiMedical.Harness` scrubs direct PII identifiers (patient legal names, exact dates of birth, national IDs, street addresses, and phone/email contact details) prior to LLM prompt dispatch, while Zone C biomedical grounding queries remain 100% PHI-free.
 
+#### `System.CommandLine` (`3.0.0`), 3-Tier `--data-root` Precedence & OS-Reinstall Survival (ADR-011)
+
+Both `AiMedical.Bot.Host` and `AiMedical.Cli` (`aimed`) parse command-line arguments using `System.CommandLine` (`3.0.0`) and resolve `{DataRoot}` (`AiMedOptions.DataRoot`) through the exact same deterministic **3-tier precedence order**:
+
+1. **Tier 1 — Explicit CLI Option (`--data-root <path>`):** Highest precedence. Supported globally on every `aimed` subcommand and on `AiMedical.Bot.Host` (`AiMedical.Bot.Host --data-root <path>`, alongside `-h|--help` and `--version`, which exit `0` cleanly without starting background polling or touching SQLCipher).
+2. **Tier 2 — Environment Variable (`AIMED__DATAROOT`):** Applied when `--data-root` is omitted. On Linux production hosts, `/etc/aimed/aimed.env` is automatically loaded by both `aimed-bot.service` (`EnvironmentFile=/etc/aimed/aimed.env`) and `/usr/local/bin/aimed` (`deploy/linux/aimed-launcher.sh`).
+3. **Tier 3 — Platform Default:** Applied when neither `--data-root` nor `AIMED__DATAROOT` is set:
+   - **Linux:** `/var/lib/aimed`
+   - **Windows:** `%ProgramData%\AiMedical` (`Environment.SpecialFolder.CommonApplicationData`)
+   - **Local Development (`DOTNET_ENVIRONMENT=Development`):** `./data` (gitignored; startup fails closed if `{DataRoot}` resolves inside a git-tracked path).
+
+**OS-Reinstall Survival Workflow:**
+- Keeping `{DataRoot}` on a dedicated persistent mount outside `/` and `/opt/aimed` (for example, `--data-root /mnt/data/aimed` or `/srv/aimed`) decouples `control.db`, `keys/`, and `users/{user_id}/medical.db` + `blobs/*.enc` from both the OS root partition and `/opt/aimed/releases/*`.
+- After a clean Linux OS reinstall with `/mnt/data/aimed` re-mounted, running `sudo ./install-or-update.sh --data-root /mnt/data/aimed` recreates the `aimed-svc` system user, re-applies `aimed-svc:aimed-svc` ownership (`0700` directories / `0600` database & blob files, `0500` `runtime/empty-jail`) to reconcile any fresh-OS numeric UID/GID change, persists `AIMED__DATAROOT=/mnt/data/aimed` into `/etc/aimed/aimed.env` (`0600`) and `/etc/systemd/system/aimed-bot.service.d/data-root.conf` (`ReadWritePaths=/mnt/data/aimed`), and brings the bot back online with **all Telegram allowlist bindings, Private-Chat Forum Topic routes, and encrypted patient vaults intact** (zero user re-onboarding required).
+
 ### 1.2 Filesystem Layout, Identifiers & SQLCipher Vault Isolation
 
 ```text
-{DataRoot}/                          # e.g., /srv/aimed or C:\ProgramData\AiMedical
+{DataRoot}/                          # e.g., /var/lib/aimed or /mnt/data/aimed (Linux) / %ProgramData%\AiMedical (Windows)
 ├── control.db                       # SQLCipher control plane: accounts, BLOB(32) invite hashes,
 │                                    # telegram_bindings, topic_patient_routes (clinical + personal_trainer),
 │                                    # processed_updates, and append-only security_audit_events (zero clinical PHI)
 ├── keys/                            # Host AEAD root keyring (owner-only ACLs: 0700 / Windows service SID)
+├── runtime/
+│   └── empty-jail/                  # Read-only empty working directory (0500) for CopilotClientMode.Empty
 └── users/
     └── {user_id}/                   # Physical tenant boundary: 36-char lowercase UUIDv7
                                      # (e.g., 01937b6c-8e4f-7a12-90b3-c4d5e6f70819)
@@ -103,7 +122,7 @@ Global Options:
   --version                 Print CLI version and build commit metadata
 ```
 
-Shared provisioning services live in `AiMedical.Storage` behind `AiMedical.Domain` interfaces without `System.Console` or `System.Diagnostics.Process` references; **only** `AiMedical.Cli` writes to `stdout`/`stderr`. Errors are written to `stderr` (or structured `{"ok":false,"error":{...}}` to `stdout` when `--json` is passed).
+Shared provisioning services live in `AiMedical.Storage` behind `AiMedical.Domain` interfaces without `System.Console`, `System.CommandLine`, or `System.Diagnostics.Process` references; **only** `AiMedical.Cli` (`aimed`) and `AiMedical.Bot.Host` reference `System.CommandLine` (`3.0.0`), and **only** `AiMedical.Cli` writes to `stdout`/`stderr`. `System.CommandLine` parse errors map deterministically to exit code `2` (`InvalidUsage`). Errors are written to `stderr` (or structured `{"ok":false,"error":{...}}` to `stdout` when `--json` is passed).
 
 ### 2.2 Exit Codes
 
@@ -618,3 +637,62 @@ Any non-command free-text workout report sent inside `🏋️ Personal Trainer �
 - **Permitted Structured Log Fields:** `TimestampUtc`, `LogLevel`, `EventId`, `UserId` (36-char lowercase UUIDv7), `PatientId` (36-char lowercase UUIDv7), `TopicPurpose` (`clinical` | `personal_trainer`), `InferenceMode` (`copilot` | `openai_compatible` | `azure_foundry`), `UpdateId`, `MessageThreadId`, `CommandOrFlow`, `LoincCodesCount`, `DurationMs`, `RetryAttempt`, `ExceptionType`.
 - **Strictly Redacted / Forbidden in Logs:** `TELEGRAM__BOTTOKEN`, `AIMED__INFERENCE__APIKEY`, Entra ID bearer tokens, raw `/start <token>`, `TelegramUserId`/`Username` in info logs, message bodies, workout diary notes/loads/pain descriptions, callback labels, patient names, DOBs, national IDs, PDF filenames, OCR text, lab numeric values, and file paths containing user display names.
 - **Immutable Security Audit Trail (`control.db.security_audit_events`):** Security-sensitive lifecycle events (`account_provisioned`, `account_status_changed`, `onboarding_completed`, `invite_issued`, `invite_redeemed`, `invite_revoked`, `invite_revoked_leaked_in_group`, `invite_rejected`, `unauthorized_update_dropped`, `unmapped_topic_blocked`, `topic_route_bound`, `topic_route_archived`, `pdf_identity_verified`, `pdf_identity_quarantined`, `pdf_identity_rerouted`, `pdf_identity_confirmed_alias`, `pdf_identity_discarded`, `vault_integrity_error`) are recorded append-only with `TimeProvider` UTC timestamps and zero PHI.
+
+---
+
+## 10. Production Linux Layout, Service Isolation & Atomic Release Lifecycle (ADR-011)
+
+### 10.1 Canonical Linux Production Filesystem & Ownership Layout
+
+```text
+/opt/aimed/                                    # root:root (0755) — immutable code/release plane (zero PHI/state)
+├── current -> /opt/aimed/releases/v0.2.0      # Atomic symlink flipped via `ln -sfn` during install/update/rollback
+└── releases/
+    ├── v0.2.0/                                # Active release (retains latest 3 releases: active + 2 previous)
+    │   ├── VERSION                            # Release tag metadata
+    │   ├── .env.example                       # Non-secret template copied to /etc/aimed/aimed.env on first install
+    │   ├── bin/                               # Self-contained PublishSingleFile=false bundle:
+    │   │   ├── AiMedical.Bot.Host             # Worker host executable (0755)
+    │   │   ├── aimed                          # Admin provisioning CLI executable (0755)
+    │   │   └── ...                            # Intact copilot-runtime, runtime.node, and libe_sqlcipher.so sidecars
+    │   └── deploy/linux/
+    │       ├── install-or-update.sh           # Turnkey installer, updater & rollback utility (0755)
+    │       ├── aimed-launcher.sh              # Installed to /usr/local/bin/aimed (0755)
+    │       └── aimed-bot.service              # Hardened systemd unit installed to /etc/systemd/system/ (0644)
+    ├── v0.1.9/                                # Retained prior release #1 (instant symlink rollback)
+    └── v0.1.8/                                # Retained prior release #2 (instant symlink rollback)
+
+/usr/local/bin/aimed                           # root:root (0755) — wrapper delegating to aimed-svc + /etc/aimed/aimed.env
+/etc/aimed/                                    # aimed-svc:aimed-svc (0700)
+└── aimed.env                                  # aimed-svc:aimed-svc (0600) — TELEGRAM__*, AIMED__DATAROOT, AIMED__INFERENCE__*
+/etc/systemd/system/
+├── aimed-bot.service                          # root:root (0644) — hardened systemd service unit
+└── aimed-bot.service.d/
+    └── data-root.conf                         # root:root (0644) — ReadWritePaths=<DataRoot> & HOME=<DataRoot>
+
+/var/lib/aimed/ (or custom mount, e.g., /mnt/data/aimed)
+                                               # aimed-svc:aimed-svc (0700 dirs / 0600 DB & .enc files / 0500 empty-jail)
+```
+
+### 10.2 Dedicated `aimed-svc` System User, `/usr/local/bin/aimed` Launcher & Live SQLite WAL Sharing
+
+- **Single-Account Vault Ownership (`aimed-svc`):** `deploy/linux/install-or-update.sh` creates a dedicated non-login Linux system account (`aimed-svc:aimed-svc`, shell `/usr/sbin/nologin`, `UMask=0077`) that exclusively owns `/etc/aimed` (`0700`), `/etc/aimed/aimed.env` (`0600`), and `{DataRoot}` (`0700` directories / `0600` SQLCipher & `.enc` files). Neither `AiMedical.Bot.Host` nor `aimed` ever runs as `root`.
+- **Single-Word Terminal Ergonomics (`deploy/linux/aimed-launcher.sh` -> `/usr/local/bin/aimed`):**
+  - When a `sudo`-capable administrator runs `aimed user create --display-name "Alex"` or `aimed doctor` from an interactive shell (`$(id -un) != "aimed-svc"`), `/usr/local/bin/aimed` re-enters itself as `aimed-svc` (`exec sudo -H -u aimed-svc -- "$SELF_SCRIPT" "$@"`), sources `/etc/aimed/aimed.env` (populating `AIMED__DATAROOT`, `TELEGRAM__BOTUSERNAME`, `COPILOT_TELEMETRY_DISABLED=true`, and `AIMED__INFERENCE__*`), and `exec`s `/opt/aimed/current/bin/aimed "$@"`.
+  - Operators never need to pass `--data-root`, `--bot-username`, or manual `sudo -u aimed-svc env ...` prefixes during routine operations, and owner-only `0700`/`0600` vault ACLs are never weakened by root-owned files.
+- **Concurrent Daemon + CLI SQLite WAL Coordination:** Because both `aimed-bot.service` (`AiMedical.Bot.Host`) and `/usr/local/bin/aimed` run under the identical UID/GID (`aimed-svc:aimed-svc`) with `UMask=0077`, SQLCipher WAL sidecar files (`control.db-wal`, `control.db-shm`) maintain matching `0600` `aimed-svc` ownership at all times. `PRAGMA journal_mode = WAL;`, `PRAGMA busy_timeout = 5000;`, and `BEGIN IMMEDIATE` transactions safely serialize live `aimed user create` / `invite regenerate` / `user revoke` writes alongside active `AiMedical.Bot.Host` long-polling without stopping the daemon, while `allowlist_revision` increments invalidate in-memory caches before the next update is processed.
+
+### 10.3 Hardened `systemd` Unit (`deploy/linux/aimed-bot.service`)
+
+`aimed-bot.service` runs `/opt/aimed/current/bin/AiMedical.Bot.Host --data-root ${AIMED__DATAROOT}` under `User=aimed-svc`, `Group=aimed-svc`, `UMask=0077`, `EnvironmentFile=/etc/aimed/aimed.env`, `Restart=always`, and `RestartSec=5` with strict kernel/filesystem sandboxing (`NoNewPrivileges=true`, `PrivateTmp=true`, `PrivateDevices=true`, `ProtectSystem=strict`, `ProtectHome=true`, `ProtectKernelTunables=true`, `ProtectKernelModules=true`, `ProtectKernelLogs=true`, `ProtectControlGroups=true`, `RestrictSUIDSGID=true`, `LockPersonality=true`, empty `CapabilityBoundingSet=`, and `ReadWritePaths` scoped strictly to `{DataRoot}` via `aimed-bot.service.d/data-root.conf` while keeping JIT execution compatible with `.NET 10` CoreCLR and `Microsoft.Copilot.SDK` `runtime.node`).
+
+### 10.4 GitHub Actions Release Pipeline (`.github/workflows/release.yml`), Atomic Upgrades & Symlink Rollback
+
+- **Release Pipeline (`release.yml`):** Triggered on `v*.*.*` tag pushes and `workflow_dispatch` (with optional `version` dry-run input):
+  1. **`verify`:** Executes `squad health`, `./eng/scripts/verify-repo-guards.ps1`, `bash -n` on `deploy/linux/*.sh`, `dotnet restore AiMedical.slnx`, `dotnet format AiMedical.slnx --verify-no-changes --no-restore`, `dotnet build AiMedical.slnx -c Release -warnaserror`, and `dotnet test --solution AiMedical.slnx -c Release --no-build`.
+  2. **`package` (`linux-x64`, `linux-arm64`):** Publishes self-contained `AiMedical.Bot.Host` and `AiMedical.Cli` (`--self-contained true -p:PublishSingleFile=false -p:DebugType=embedded`) into a unified `bin/` bundle keeping `copilot-runtime`, `runtime.node`, and `libe_sqlcipher.so` native sidecars intact alongside `deploy/linux/*` and `.env.example`, runs `./bin/aimed --version` smoke validation on `linux-x64`, and emits `aimed-${VERSION}-${RID}.tar.gz` + `SHA256SUMS-${RID}.txt`.
+  3. **`release` (`refs/tags/v*`):** Merges and verifies `SHA256SUMS.txt`, generates SLSA build provenance attestations (`actions/attest-build-provenance@v2`), and publishes `*.tar.gz`, `SHA256SUMS.txt`, and `install-or-update.sh` to GitHub Releases (`softprops/action-gh-release@v2`).
+- **Zero-Data-Loss Atomic Upgrade & Instant Rollback (`deploy/linux/install-or-update.sh`):**
+  - Verifies `SHA256SUMS.txt` before extraction, unpacks into `/opt/aimed/releases/<version>/`, refreshes `/usr/local/bin/aimed` and `aimed-bot.service`, atomically repoints `ln -sfn /opt/aimed/releases/<version> /opt/aimed/current`, restarts `aimed-bot.service` when `/etc/aimed/aimed.env` is configured (applying forward-only idempotent SQLCipher schema migrations without modifying `{DataRoot}` files outside normal migration transactions), and prunes superseded release directories while **retaining the latest 3 releases** (`1` active + `2` previous).
+  - Operators can roll back in seconds via `sudo /opt/aimed/current/deploy/linux/install-or-update.sh --rollback <vX.Y.Z>` (or `sudo ln -sfn /opt/aimed/releases/<vX.Y.Z> /opt/aimed/current && sudo systemctl restart aimed-bot.service`) across schema-compatible releases.
+

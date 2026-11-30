@@ -33,6 +33,7 @@ public sealed class LayerDependencyTests
                 "Azure.Identity",
                 "Microsoft.Data.Sqlite",
                 "SQLitePCL",
+                "System.CommandLine",
                 "Telegram.Bot")
             .GetResult();
 
@@ -60,6 +61,7 @@ public sealed class LayerDependencyTests
                 "Azure.Identity",
                 "Microsoft.Data.Sqlite",
                 "SQLitePCL",
+                "System.CommandLine",
                 "Telegram.Bot",
                 "System.Net.Http")
             .GetResult();
@@ -85,6 +87,7 @@ public sealed class LayerDependencyTests
                 "Azure.Identity",
                 "Microsoft.Data.Sqlite",
                 "SQLitePCL",
+                "System.CommandLine",
                 "Telegram.Bot")
             .GetResult();
 
@@ -107,6 +110,7 @@ public sealed class LayerDependencyTests
                 "Microsoft.Copilot",
                 "Azure.Core",
                 "Azure.Identity",
+                "System.CommandLine",
                 "Telegram.Bot")
             .GetResult();
 
@@ -126,6 +130,7 @@ public sealed class LayerDependencyTests
                 "AiMedical.Cli",
                 "Microsoft.Data.Sqlite",
                 "SQLitePCL",
+                "System.CommandLine",
                 "Telegram.Bot")
             .GetResult();
 
@@ -168,11 +173,11 @@ public sealed class LayerDependencyTests
 
     public static TheoryData<string, string[]> ForbiddenProjectReferences => new()
     {
-        { "AiMedical.Domain", ["AiMedical.ClinicalEngine", "AiMedical.Grounding", "AiMedical.Storage", "AiMedical.Harness", "AiMedical.Bot.Host", "AiMedical.Cli", "Microsoft.Copilot", "Azure.Core", "Azure.Identity", "Microsoft.Data.Sqlite", "Telegram.Bot"] },
-        { "AiMedical.ClinicalEngine", ["AiMedical.Grounding", "AiMedical.Storage", "AiMedical.Harness", "AiMedical.Bot.Host", "AiMedical.Cli", "Microsoft.Copilot", "Microsoft.Extensions.AI", "OpenAI", "Azure.AI", "Azure.Core", "Azure.Identity", "Microsoft.Data.Sqlite", "Telegram.Bot"] },
-        { "AiMedical.Grounding", ["AiMedical.ClinicalEngine", "AiMedical.Storage", "AiMedical.Harness", "AiMedical.Bot.Host", "AiMedical.Cli", "Microsoft.Copilot", "Azure.Core", "Azure.Identity", "Microsoft.Data.Sqlite", "Telegram.Bot"] },
-        { "AiMedical.Storage", ["AiMedical.ClinicalEngine", "AiMedical.Grounding", "AiMedical.Harness", "AiMedical.Bot.Host", "AiMedical.Cli", "Microsoft.Copilot", "Azure.Core", "Azure.Identity", "Telegram.Bot"] },
-        { "AiMedical.Harness", ["AiMedical.Storage", "AiMedical.Bot.Host", "AiMedical.Cli", "Microsoft.Data.Sqlite", "Telegram.Bot"] },
+        { "AiMedical.Domain", ["AiMedical.ClinicalEngine", "AiMedical.Grounding", "AiMedical.Storage", "AiMedical.Harness", "AiMedical.Bot.Host", "AiMedical.Cli", "Microsoft.Copilot", "Azure.Core", "Azure.Identity", "Microsoft.Data.Sqlite", "System.CommandLine", "Telegram.Bot"] },
+        { "AiMedical.ClinicalEngine", ["AiMedical.Grounding", "AiMedical.Storage", "AiMedical.Harness", "AiMedical.Bot.Host", "AiMedical.Cli", "Microsoft.Copilot", "Microsoft.Extensions.AI", "OpenAI", "Azure.AI", "Azure.Core", "Azure.Identity", "Microsoft.Data.Sqlite", "System.CommandLine", "Telegram.Bot"] },
+        { "AiMedical.Grounding", ["AiMedical.ClinicalEngine", "AiMedical.Storage", "AiMedical.Harness", "AiMedical.Bot.Host", "AiMedical.Cli", "Microsoft.Copilot", "Azure.Core", "Azure.Identity", "Microsoft.Data.Sqlite", "System.CommandLine", "Telegram.Bot"] },
+        { "AiMedical.Storage", ["AiMedical.ClinicalEngine", "AiMedical.Grounding", "AiMedical.Harness", "AiMedical.Bot.Host", "AiMedical.Cli", "Microsoft.Copilot", "Azure.Core", "Azure.Identity", "System.CommandLine", "Telegram.Bot"] },
+        { "AiMedical.Harness", ["AiMedical.Storage", "AiMedical.Bot.Host", "AiMedical.Cli", "Microsoft.Data.Sqlite", "System.CommandLine", "Telegram.Bot"] },
         { "AiMedical.Bot.Host", ["AiMedical.Cli"] },
         { "AiMedical.Cli", ["AiMedical.Bot.Host", "AiMedical.Harness", "AiMedical.Grounding", "AiMedical.ClinicalEngine", "Microsoft.Copilot", "Telegram.Bot"] },
     };
@@ -207,10 +212,12 @@ public sealed class LayerDependencyTests
         Assert.Contains(".env", gitIgnore, StringComparison.Ordinal);
         Assert.True(File.Exists(Path.Combine(repoRoot, ".gitleaks.toml")));
         Assert.True(File.Exists(Path.Combine(repoRoot, ".githooks", "pre-commit")));
+        Assert.True(File.Exists(Path.Combine(repoRoot, ".github", "workflows", "release.yml")));
         Assert.Contains("Azure.Core", pinnedPackages);
         Assert.Contains("Azure.Identity", pinnedPackages);
         Assert.Contains("Microsoft.Data.Sqlite.Core", pinnedPackages);
         Assert.Contains("SQLitePCLRaw.bundle_e_sqlcipher", pinnedPackages);
+        Assert.Contains("System.CommandLine", pinnedPackages);
         Assert.DoesNotContain("Microsoft.Data.Sqlite", pinnedPackages);
     }
 
