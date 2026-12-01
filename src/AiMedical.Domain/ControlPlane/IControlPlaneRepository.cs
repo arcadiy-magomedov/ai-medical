@@ -1,0 +1,222 @@
+using AiMedical.Domain.Primitives;
+
+namespace AiMedical.Domain.ControlPlane;
+
+/// <summary>
+/// Persistence port for the SQLCipher-encrypted <c>control.db</c> database managing accounts, single-use 32-byte SHA-256 invites,
+/// private Telegram bindings, purpose-isolated topic routes, update deduplication, and append-only security audit events.
+/// </summary>
+public interface IControlPlaneRepository
+{
+    /// <summary>
+    /// Reads the monotonic allowlist/revocation revision counter used for fast cache invalidation.
+    /// </summary>
+    /// <param name="ct">Cancellation token.</param>
+    /// <returns>The current monotonic allowlist revision number (<c>&gt;= 1</c>).</returns>
+    Task<long> GetAllowlistRevisionAsync(CancellationToken ct);
+
+    /// <summary>
+    /// Atomically provisions an account in <see cref="AccountStatus.PendingOnboarding"/> alongside its initial 32-byte SHA-256 invite.
+    /// </summary>
+    /// <param name="request">Account and invite provisioning parameters.</param>
+    /// <param name="ct">Cancellation token.</param>
+    /// <returns>The persisted <see cref="AccountRecord"/> and <see cref="OnboardingInviteRecord"/> pair.</returns>
+    Task<(AccountRecord Account, OnboardingInviteRecord Invite)> CreateAccountWithInviteAsync(
+        CreateAccountRequest request,
+        CancellationToken ct);
+
+    /// <summary>
+    /// Retrieves a provisioned account by its canonical UUIDv7 identifier.
+    /// </summary>
+    /// <param name="userId">The tenant UUIDv7 identifier.</param>
+    /// <param name="ct">Cancellation token.</param>
+    /// <returns>The matching <see cref="AccountRecord"/>, or <see langword="null"/> if not found.</returns>
+    Task<AccountRecord?> GetAccountByIdAsync(Guid userId, CancellationToken ct);
+
+    /// <summary>
+    /// Lists provisioned accounts optionally filtered by <see cref="AccountStatus"/>.
+    /// </summary>
+    /// <param name="statusFilter">Optional status filter (<c>aimed user list --status</c>).</param>
+    /// <param name="ct">Cancellation token.</param>
+    /// <returns>Ordered list of matching <see cref="AccountRecord"/> items.</returns>
+    Task<IReadOnlyList<AccountRecord>> ListAccountsAsync(AccountStatus? statusFilter, CancellationToken ct);
+
+    /// <summary>
+    /// Atomically activates an onboarded account after the primary <c>Self</c> patient row is committed in <c>medical.db</c>,
+    /// binding <c>(TelegramChatId, MessageThreadId = 0, TopicPurpose.Clinical)</c> in <c>topic_patient_routes</c>.
+    /// </summary>
+    /// <param name="request">Activation and General clinical route parameters.</param>
+    /// <param name="ct">Cancellation token.</param>
+    /// <returns>The activated <see cref="AccountRecord"/> and bound General <see cref="TopicPatientRouteRecord"/>.</returns>
+    Task<(AccountRecord Account, TopicPatientRouteRecord GeneralRoute)> ActivateAccountOnboardingAsync(
+        ActivateAccountOnboardingRequest request,
+        CancellationToken ct);
+
+    /// <summary>
+    /// Updates an account's lifecycle status (for example, <c>aimed user revoke</c> or suspension), revoking active bindings/invites when transitioning to <see cref="AccountStatus.Revoked"/> and incrementing <c>allowlist_revision</c>.
+    /// </summary>
+    /// <param name="userId">Target account UUIDv7 identifier.</param>
+    /// <param name="newStatus">Target <see cref="AccountStatus"/>.</param>
+    /// <param name="reason">Optional non-PHI administrative reason.</param>
+    /// <param name="updatedAtUtc">UTC timestamp supplied by <see cref="TimeProvider"/>.</param>
+    /// <param name="ct">Cancellation token.</param>
+    /// <returns>The updated <see cref="AccountRecord"/>.</returns>
+    Task<AccountRecord> UpdateAccountStatusAsync(
+        Guid userId,
+        AccountStatus newStatus,
+        string? reason,
+        DateTimeOffset updatedAtUtc,
+        CancellationToken ct);
+
+    /// <summary>
+    /// Invalidates any pending invites for <paramref name="userId"/> and issues a fresh single-use 32-byte SHA-256 invite within <c>[5, 1440]</c> minutes.
+    /// </summary>
+    /// <param name="userId">Target account UUIDv7 identifier.</param>
+    /// <param name="inviteId">Canonical UUIDv7 identifier for the new invite.</param>
+    /// <param name="tokenSha256">32-byte SHA-256 digest of the newly generated CSPRNG token.</param>
+    /// <param name="ttlMinutes">Invite time-to-live in minutes (<c>5..1440</c>).</param>
+    /// <param name="issuedAtUtc">UTC issuance timestamp.</param>
+    /// <param name="ct">Cancellation token.</param>
+    /// <returns>The newly persisted <see cref="OnboardingInviteRecord"/>.</returns>
+    Task<OnboardingInviteRecord> RegenerateInviteAsync(
+        Guid userId,
+        Guid inviteId,
+        ReadOnlyMemory<byte> tokenSha256,
+        int ttlMinutes,
+        DateTimeOffset issuedAtUtc,
+        CancellationToken ct);
+
+    /// <summary>
+    /// Atomically verifies a 32-byte SHA-256 invite digest using constant-time comparison and redeems it once for a private Telegram sender and chat.
+    /// </summary>
+    /// <param name="tokenSha256">32-byte SHA-256 digest computed from the candidate <c>/start &lt;token&gt;</c> payload.</param>
+    /// <param name="bindingId">Canonical UUIDv7 identifier to assign if redemption succeeds.</param>
+    /// <param name="telegramUserId">Positive Telegram sender ID.</param>
+    /// <param name="telegramChatId">Positive private Telegram chat ID.</param>
+    /// <param name="redeemedAtUtc">UTC redemption timestamp.</param>
+    /// <param name="ct">Cancellation token.</param>
+    /// <returns>The atomic <see cref="InviteRedemptionResult"/>.</returns>
+    Task<InviteRedemptionResult> RedeemInviteAtomicallyAsync(
+        ReadOnlyMemory<byte> tokenSha256,
+        Guid bindingId,
+        long telegramUserId,
+        long telegramChatId,
+        DateTimeOffset redeemedAtUtc,
+        CancellationToken ct);
+
+    /// <summary>
+    /// Silently burns an unconsumed onboarding invite token leaked in a non-private chat (<c>revoked_leaked_in_group</c>) and appends a <c>security_audit_events</c> row in one atomic transaction.
+    /// </summary>
+    /// <param name="tokenSha256">32-byte SHA-256 digest of the leaked token.</param>
+    /// <param name="leakedByTelegramUserId">Optional Telegram user ID that posted the message.</param>
+    /// <param name="leakedInTelegramChatId">Non-private Telegram chat ID where the token was observed.</param>
+    /// <param name="revokedAtUtc">UTC revocation timestamp.</param>
+    /// <param name="ct">Cancellation token.</param>
+    /// <returns><see langword="true"/> if a matching pending invite was found and burned; otherwise, <see langword="false"/>.</returns>
+    Task<bool> RevokeGroupLeakedTokenAsync(
+        ReadOnlyMemory<byte> tokenSha256,
+        long? leakedByTelegramUserId,
+        long leakedInTelegramChatId,
+        DateTimeOffset revokedAtUtc,
+        CancellationToken ct);
+
+    /// <summary>
+    /// Resolves an active <c>(TelegramUserId, TelegramChatId) -&gt; UserId</c> binding alongside its owning <see cref="AccountRecord"/>.
+    /// </summary>
+    /// <param name="telegramUserId">Positive Telegram sender user ID.</param>
+    /// <param name="telegramChatId">Positive private Telegram chat ID.</param>
+    /// <param name="ct">Cancellation token.</param>
+    /// <returns>The active binding and account pair, or <see langword="null"/> if unbound.</returns>
+    Task<(TelegramBindingRecord Binding, AccountRecord Account)?> GetActiveBindingAsync(
+        long telegramUserId,
+        long telegramChatId,
+        CancellationToken ct);
+
+    /// <summary>
+    /// Resolves the active <c>(TelegramChatId, MessageThreadId) -&gt; (UserId, PatientId, TopicPurpose)</c> route.
+    /// </summary>
+    /// <param name="telegramChatId">Positive private Telegram chat ID.</param>
+    /// <param name="messageThreadId">Normalized thread ID (<c>0</c> for General; <c>&gt; 0</c> for Forum Topics).</param>
+    /// <param name="ct">Cancellation token.</param>
+    /// <returns>The active <see cref="TopicPatientRouteRecord"/>, or <see langword="null"/> when unmapped.</returns>
+    Task<TopicPatientRouteRecord?> ResolveActiveTopicRouteAsync(
+        long telegramChatId,
+        int messageThreadId,
+        CancellationToken ct);
+
+    /// <summary>
+    /// Retrieves an existing topic route for a <c>(UserId, PatientId, TopicPurpose)</c> tuple.
+    /// </summary>
+    /// <param name="userId">Owning account UUIDv7 identifier.</param>
+    /// <param name="patientId">Target patient UUIDv7 identifier.</param>
+    /// <param name="topicPurpose">Target topic purpose (<c>Clinical</c> or <c>PersonalTrainer</c>).</param>
+    /// <param name="ct">Cancellation token.</param>
+    /// <returns>The matching <see cref="TopicPatientRouteRecord"/>, or <see langword="null"/> if none exists.</returns>
+    Task<TopicPatientRouteRecord?> GetTopicRouteByPatientAndPurposeAsync(
+        Guid userId,
+        Guid patientId,
+        TopicPurpose topicPurpose,
+        CancellationToken ct);
+
+    /// <summary>
+    /// Lists all topic routes registered under <paramref name="userId"/>.
+    /// </summary>
+    /// <param name="userId">Owning account UUIDv7 identifier.</param>
+    /// <param name="ct">Cancellation token.</param>
+    /// <returns>All topic routes owned by <paramref name="userId"/>.</returns>
+    Task<IReadOnlyList<TopicPatientRouteRecord>> ListTopicRoutesByUserAsync(
+        Guid userId,
+        CancellationToken ct);
+
+    /// <summary>
+    /// Inserts or updates a purpose-isolated topic route after enforcing <c>MessageThreadId == 0</c> vs <c>&gt; 0</c> rules.
+    /// </summary>
+    /// <param name="request">Route upsert parameters.</param>
+    /// <param name="ct">Cancellation token.</param>
+    /// <returns>The persisted <see cref="TopicPatientRouteRecord"/>.</returns>
+    Task<TopicPatientRouteRecord> UpsertTopicRouteAsync(
+        UpsertTopicRouteRequest request,
+        CancellationToken ct);
+
+    /// <summary>
+    /// Marks a topic route as <see cref="TopicRouteStatus.Archived"/>.
+    /// </summary>
+    /// <param name="routeId">Target route UUIDv7 identifier.</param>
+    /// <param name="archivedAtUtc">UTC archival timestamp.</param>
+    /// <param name="ct">Cancellation token.</param>
+    /// <returns>A task representing the asynchronous archival operation.</returns>
+    Task ArchiveTopicRouteAsync(
+        Guid routeId,
+        DateTimeOffset archivedAtUtc,
+        CancellationToken ct);
+
+    /// <summary>
+    /// Atomically records a Telegram <c>update_id</c> for idempotent deduplication.
+    /// </summary>
+    /// <param name="updateId">Telegram <c>update_id</c>.</param>
+    /// <param name="telegramChatId">Associated private Telegram chat ID.</param>
+    /// <param name="receivedAtUtc">UTC receipt timestamp.</param>
+    /// <param name="ct">Cancellation token.</param>
+    /// <returns><see langword="true"/> if the update was recorded for the first time; <see langword="false"/> if already processed.</returns>
+    Task<bool> TryRecordProcessedUpdateAsync(
+        long updateId,
+        long telegramChatId,
+        DateTimeOffset receivedAtUtc,
+        CancellationToken ct);
+
+    /// <summary>
+    /// Prunes <c>processed_updates</c> rows older than <paramref name="cutoffUtc"/>.
+    /// </summary>
+    /// <param name="cutoffUtc">Retention cutoff timestamp.</param>
+    /// <param name="ct">Cancellation token.</param>
+    /// <returns>Number of pruned rows.</returns>
+    Task<int> PruneProcessedUpdatesBeforeAsync(DateTimeOffset cutoffUtc, CancellationToken ct);
+
+    /// <summary>
+    /// Appends an immutable PHI-free event row to <c>control.db.security_audit_events</c>.
+    /// </summary>
+    /// <param name="auditEvent">The audit event payload to record.</param>
+    /// <param name="ct">Cancellation token.</param>
+    /// <returns>The assigned <c>event_id</c>.</returns>
+    Task<long> AppendSecurityAuditEventAsync(NewSecurityAuditEvent auditEvent, CancellationToken ct);
+}

@@ -3,12 +3,19 @@
     <OutputType>Exe</OutputType>
     <AssemblyName>aimed</AssemblyName>
     <Description>Local operator CLI for provisioning isolated user directories, SQLite vaults, and single-use t.me onboarding links.</Description>
+    <CentralPackageTransitivePinningEnabled>false</CentralPackageTransitivePinningEnabled>
   </PropertyGroup>
   <ItemGroup>
     <InternalsVisibleTo Include="AiMedical.Architecture.Tests" />
+    <InternalsVisibleTo Include="AiMedical.UnitTests" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\AiMedical.Domain\AiMedical.Domain.csproj" />
     <ProjectReference Include="..\AiMedical.Storage\AiMedical.Storage.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="Azure.Core" />
+    <PackageReference Include="Azure.Identity" />
+    <PackageReference Include="System.CommandLine" />
   </ItemGroup>
 </Project>
