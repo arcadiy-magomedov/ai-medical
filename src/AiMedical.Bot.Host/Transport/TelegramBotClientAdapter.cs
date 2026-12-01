@@ -1,0 +1,497 @@
+using System.Diagnostics.CodeAnalysis;
+using AiMedical.Bot.Host.Observability;
+using Telegram.Bot;
+using Telegram.Bot.Exceptions;
+using Telegram.Bot.Types;
+using Telegram.Bot.Types.Enums;
+using Telegram.Bot.Types.ReplyMarkups;
+
+namespace AiMedical.Bot.Host.Transport;
+
+/// <summary>
+/// Production <see cref="ITelegramBotTransport"/> adapter wrapping <see cref="ITelegramBotClient"/> (<c>Telegram.Bot</c> <c>22.10.5</c>)
+/// with strict secret redaction on all transport errors and zero-temp-file in-memory stream handling.
+/// </summary>
+internal sealed class TelegramBotClientAdapter : ITelegramBotTransport
+{
+    private static readonly UpdateType[] _allowedUpdateTypes =
+    [
+        UpdateType.Message,
+        UpdateType.CallbackQuery,
+    ];
+
+    private readonly ITelegramBotClient _botClient;
+    private readonly BotSecretRedactor _redactor;
+
+    /// <summary>
+    /// Initializes a new instance of the <see cref="TelegramBotClientAdapter"/> class.
+    /// </summary>
+    /// <param name="botClient">Underlying <see cref="ITelegramBotClient"/> instance.</param>
+    /// <param name="redactor">Optional secret redactor.</param>
+    public TelegramBotClientAdapter(ITelegramBotClient botClient, BotSecretRedactor? redactor = null)
+    {
+        ArgumentNullException.ThrowIfNull(botClient);
+        _botClient = botClient;
+        _redactor = redactor ?? new BotSecretRedactor();
+    }
+
+    /// <inheritdoc />
+    public Task<BotIdentityDto> GetMeAsync(CancellationToken ct = default) =>
+        ExecuteRedactedAsync(
+            async token =>
+            {
+                BotFullInfo me = await _botClient.GetMe(token).ConfigureAwait(false);
+                return new BotIdentityDto(
+                    BotId: me.Id,
+                    Username: me.Username ?? string.Empty,
+                    HasTopicsEnabled: me.HasTopicsEnabled);
+            },
+            ct);
+
+    /// <inheritdoc />
+    public Task<BotWebhookStatusDto> GetWebhookStatusAsync(CancellationToken ct = default) =>
+        ExecuteRedactedAsync(
+            async token =>
+            {
+                WebhookInfo info = await _botClient.GetWebhookInfo(token).ConfigureAwait(false);
+                return new BotWebhookStatusDto(info.Url, info.PendingUpdateCount);
+            },
+            ct);
+
+    /// <inheritdoc />
+    public Task DeleteWebhookAsync(bool dropPendingUpdates, CancellationToken ct = default) =>
+        ExecuteRedactedAsync(
+            async token =>
+            {
+                await _botClient.DeleteWebhook(dropPendingUpdates, token).ConfigureAwait(false);
+                return true;
+            },
+            ct);
+
+    /// <inheritdoc />
+    public Task<IReadOnlyList<BotInboundUpdate>> GetUpdatesAsync(
+        int? offset,
+        int limit,
+        int timeoutSeconds,
+        CancellationToken ct = default) =>
+        ExecuteRedactedAsync<IReadOnlyList<BotInboundUpdate>>(
+            async token =>
+            {
+                Update[] rawUpdates = await _botClient.GetUpdates(
+                    offset: offset,
+                    limit: limit,
+                    timeout: timeoutSeconds,
+                    allowedUpdates: _allowedUpdateTypes,
+                    cancellationToken: token).ConfigureAwait(false);
+
+                List<BotInboundUpdate> mapped = new(rawUpdates.Length);
+                foreach (Update raw in rawUpdates)
+                {
+                    BotInboundUpdate? converted = MapUpdate(raw);
+                    if (converted is not null)
+                    {
+                        mapped.Add(converted);
+                    }
+                }
+
+                return mapped;
+            },
+            ct);
+
+    /// <inheritdoc />
+    public Task<int> SendTextMessageAsync(
+        long chatId,
+        int messageThreadId,
+        string text,
+        IReadOnlyList<IReadOnlyList<BotInlineButton>>? inlineKeyboard = null,
+        bool forceReply = false,
+        bool protectContent = true,
+        CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(text);
+        ReplyMarkup? markup = BuildReplyMarkup(inlineKeyboard, forceReply);
+        int? threadArg = NormalizeThreadArgument(messageThreadId);
+
+        return ExecuteRedactedAsync(
+            async token =>
+            {
+                Message sent = await _botClient.SendMessage(
+                    chatId: new ChatId(chatId),
+                    text: text,
+                    replyMarkup: markup,
+                    messageThreadId: threadArg,
+                    protectContent: protectContent,
+                    cancellationToken: token).ConfigureAwait(false);
+                return sent.MessageId;
+            },
+            ct);
+    }
+
+    /// <inheritdoc />
+    public Task EditMessageTextAsync(
+        long chatId,
+        int messageId,
+        string text,
+        IReadOnlyList<IReadOnlyList<BotInlineButton>>? inlineKeyboard = null,
+        CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(text);
+        InlineKeyboardMarkup? markup = BuildInlineKeyboard(inlineKeyboard);
+
+        return ExecuteRedactedAsync(
+            async token =>
+            {
+                _ = await _botClient.EditMessageText(
+                    chatId: new ChatId(chatId),
+                    messageId: messageId,
+                    text: text,
+                    replyMarkup: markup,
+                    cancellationToken: token).ConfigureAwait(false);
+                return true;
+            },
+            ct);
+    }
+
+    /// <inheritdoc />
+    public Task AnswerCallbackQueryAsync(
+        string callbackQueryId,
+        string? text = null,
+        bool showAlert = false,
+        CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(callbackQueryId);
+
+        return ExecuteRedactedAsync(
+            async token =>
+            {
+                await _botClient.AnswerCallbackQuery(
+                    callbackQueryId: callbackQueryId,
+                    text: text,
+                    showAlert: showAlert,
+                    cancellationToken: token).ConfigureAwait(false);
+                return true;
+            },
+            ct);
+    }
+
+    /// <inheritdoc />
+    public Task<int> CreateForumTopicAsync(
+        long chatId,
+        string topicTitle,
+        CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(topicTitle);
+
+        return ExecuteRedactedAsync(
+            async token =>
+            {
+                ForumTopic topic = await _botClient.CreateForumTopic(
+                    chatId: new ChatId(chatId),
+                    name: topicTitle.Trim(),
+                    cancellationToken: token).ConfigureAwait(false);
+                return topic.MessageThreadId;
+            },
+            ct);
+    }
+
+    /// <inheritdoc />
+    public Task<int> SendPhotoPngAsync(
+        ReadOnlyMemory<byte> pngBytes,
+        long chatId,
+        int messageThreadId,
+        string fileName = "chart.png",
+        string? caption = null,
+        IReadOnlyList<IReadOnlyList<BotInlineButton>>? inlineKeyboard = null,
+        bool protectContent = true,
+        CancellationToken ct = default)
+    {
+        if (pngBytes.IsEmpty)
+        {
+            throw new ArgumentException("PNG byte buffer must not be empty.", nameof(pngBytes));
+        }
+
+        string safeFileName = string.IsNullOrWhiteSpace(fileName) ? "chart.png" : fileName.Trim();
+        ReplyMarkup? markup = BuildInlineKeyboard(inlineKeyboard);
+        int? threadArg = NormalizeThreadArgument(messageThreadId);
+
+        return ExecuteRedactedAsync(
+            async token =>
+            {
+                using MemoryStream pngStream = new(pngBytes.ToArray(), writable: false);
+                InputFileStream inputFile = InputFile.FromStream(pngStream, safeFileName);
+                Message sent = await _botClient.SendPhoto(
+                    chatId: new ChatId(chatId),
+                    photo: inputFile,
+                    caption: caption,
+                    replyMarkup: markup,
+                    messageThreadId: threadArg,
+                    protectContent: protectContent,
+                    cancellationToken: token).ConfigureAwait(false);
+                return sent.MessageId;
+            },
+            ct);
+    }
+
+    /// <inheritdoc />
+    public Task<byte[]> DownloadFileToMemoryAsync(
+        string fileId,
+        int maxBytes,
+        CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(fileId);
+        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(maxBytes, 0);
+
+        return ExecuteRedactedAsync(
+            async token =>
+            {
+                TGFile tgFile = await _botClient.GetFile(fileId, token).ConfigureAwait(false);
+                if (tgFile.FileSize is long reportedSize && reportedSize > maxBytes)
+                {
+                    throw new InvalidOperationException($"Telegram file exceeds maximum permitted size of {maxBytes} bytes.");
+                }
+
+                if (string.IsNullOrWhiteSpace(tgFile.FilePath))
+                {
+                    throw new InvalidOperationException("Telegram getFile response did not include a downloadable FilePath.");
+                }
+
+                using MemoryStream memory = new();
+                await _botClient.DownloadFile(tgFile.FilePath, memory, token).ConfigureAwait(false);
+                if (memory.Length > maxBytes)
+                {
+                    throw new InvalidOperationException($"Downloaded Telegram file exceeded maximum permitted size of {maxBytes} bytes.");
+                }
+
+                return memory.ToArray();
+            },
+            ct);
+    }
+
+    /// <inheritdoc />
+    [SuppressMessage("Design", "CA1031:Do not catch general exception types", Justification = "Best-effort cloud retention cleanup must never fail an already persisted vault operation.")]
+    public async Task DeleteMessageIfPossibleAsync(
+        long chatId,
+        int messageId,
+        CancellationToken ct = default)
+    {
+        try
+        {
+            await _botClient.DeleteMessage(new ChatId(chatId), messageId, ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch
+        {
+            // Intentionally ignored when message deletion is unavailable or already deleted.
+        }
+    }
+
+    /// <inheritdoc />
+    [SuppressMessage("Design", "CA1031:Do not catch general exception types", Justification = "Best-effort context header pinning must never abort onboarding or topic provisioning.")]
+    public async Task PinChatMessageIfPossibleAsync(
+        long chatId,
+        int messageId,
+        CancellationToken ct = default)
+    {
+        try
+        {
+            await _botClient.PinChatMessage(new ChatId(chatId), messageId, disableNotification: true, cancellationToken: ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch
+        {
+            // Intentionally ignored when client/chat permissions disallow pinning.
+        }
+    }
+
+    /// <summary>
+    /// Maps a <c>Telegram.Bot</c> <see cref="Update"/> into a transport-agnostic <see cref="BotInboundUpdate"/>,
+    /// returning <see langword="null"/> for unsupported update kinds.
+    /// </summary>
+    /// <param name="update">Raw Telegram SDK update.</param>
+    /// <returns>The mapped <see cref="BotInboundUpdate"/>, or <see langword="null"/>.</returns>
+    public static BotInboundUpdate? MapUpdate(Update update)
+    {
+        ArgumentNullException.ThrowIfNull(update);
+
+        if (update.Message is Message message)
+        {
+            return MapMessageUpdate(update.Id, message);
+        }
+
+        if (update.CallbackQuery is CallbackQuery callback)
+        {
+            return MapCallbackUpdate(update.Id, callback);
+        }
+
+        return null;
+    }
+
+    private static BotInboundUpdate MapMessageUpdate(int updateId, Message message)
+    {
+        int normalizedThreadId = message.MessageThreadId is > 0 ? message.MessageThreadId.Value : 0;
+        BotDocumentAttachment? attachment = ExtractAttachment(message);
+
+        return new BotInboundUpdate(
+            UpdateId: updateId,
+            ChatId: message.Chat.Id,
+            IsPrivateChat: message.Chat.Type == ChatType.Private,
+            SenderUserId: message.From?.Id,
+            MessageThreadId: normalizedThreadId,
+            Text: message.Text ?? message.Caption,
+            DocumentAttachment: attachment,
+            CallbackQueryId: null,
+            CallbackData: null,
+            MessageId: message.MessageId,
+            SenderLanguageCode: message.From?.LanguageCode,
+            IsSenderBot: message.From?.IsBot ?? false,
+            HasSenderChat: message.SenderChat is not null);
+    }
+
+    private static BotInboundUpdate? MapCallbackUpdate(int updateId, CallbackQuery callback)
+    {
+        if (callback.Message is null)
+        {
+            return null;
+        }
+
+        int normalizedThreadId = callback.Message.MessageThreadId is > 0
+            ? callback.Message.MessageThreadId.Value
+            : 0;
+
+        return new BotInboundUpdate(
+            UpdateId: updateId,
+            ChatId: callback.Message.Chat.Id,
+            IsPrivateChat: callback.Message.Chat.Type == ChatType.Private,
+            SenderUserId: callback.From.Id,
+            MessageThreadId: normalizedThreadId,
+            Text: null,
+            DocumentAttachment: null,
+            CallbackQueryId: callback.Id,
+            CallbackData: callback.Data,
+            MessageId: callback.Message.MessageId,
+            SenderLanguageCode: callback.From.LanguageCode,
+            IsSenderBot: callback.From.IsBot,
+            HasSenderChat: false);
+    }
+
+    private static BotDocumentAttachment? ExtractAttachment(Message message)
+    {
+        if (message.Document is Document doc && !string.IsNullOrWhiteSpace(doc.FileId))
+        {
+            string fileName = string.IsNullOrWhiteSpace(doc.FileName) ? "document.pdf" : doc.FileName;
+            string mimeType = string.IsNullOrWhiteSpace(doc.MimeType) ? "application/octet-stream" : doc.MimeType;
+            return new BotDocumentAttachment(
+                FileId: doc.FileId,
+                FileName: fileName,
+                MimeType: mimeType,
+                FileSizeBytes: doc.FileSize,
+                IsPhotoAttachment: false);
+        }
+
+        if (message.Photo is { Length: > 0 } photos)
+        {
+            PhotoSize largest = photos
+                .OrderByDescending(static p => p.FileSize ?? ((long)p.Width * p.Height))
+                .First();
+            return new BotDocumentAttachment(
+                FileId: largest.FileId,
+                FileName: "photo.jpg",
+                MimeType: "image/jpeg",
+                FileSizeBytes: largest.FileSize,
+                IsPhotoAttachment: true);
+        }
+
+        return null;
+    }
+
+    private static int? NormalizeThreadArgument(int messageThreadId)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(messageThreadId);
+        return messageThreadId == 0 ? null : messageThreadId;
+    }
+
+    private static ReplyMarkup? BuildReplyMarkup(
+        IReadOnlyList<IReadOnlyList<BotInlineButton>>? inlineKeyboard,
+        bool forceReply)
+    {
+        InlineKeyboardMarkup? inline = BuildInlineKeyboard(inlineKeyboard);
+        if (inline is not null)
+        {
+            return inline;
+        }
+
+        return forceReply ? new ForceReplyMarkup { Selective = true } : null;
+    }
+
+    private static InlineKeyboardMarkup? BuildInlineKeyboard(
+        IReadOnlyList<IReadOnlyList<BotInlineButton>>? rows)
+    {
+        if (rows is null || rows.Count == 0)
+        {
+            return null;
+        }
+
+        List<List<InlineKeyboardButton>> mappedRows = new(rows.Count);
+        foreach (IReadOnlyList<BotInlineButton> row in rows)
+        {
+            if (row.Count == 0)
+            {
+                continue;
+            }
+
+            List<InlineKeyboardButton> buttonRow = new(row.Count);
+            foreach (BotInlineButton button in row)
+            {
+                buttonRow.Add(InlineKeyboardButton.WithCallbackData(button.Text, button.CallbackData));
+            }
+
+            mappedRows.Add(buttonRow);
+        }
+
+        return mappedRows.Count == 0 ? null : new InlineKeyboardMarkup(mappedRows);
+    }
+
+    private async Task<T> ExecuteRedactedAsync<T>(Func<CancellationToken, Task<T>> action, CancellationToken ct)
+    {
+        try
+        {
+            return await action(ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (ApiRequestException ex)
+        {
+            bool isTransient = ex.ErrorCode is 429 or >= 500;
+            throw new TelegramTransportException(
+                _redactor.Redact(ex.Message),
+                statusCode: ex.ErrorCode,
+                retryAfterSeconds: ex.Parameters?.RetryAfter,
+                isTransient: isTransient);
+        }
+        catch (HttpRequestException ex)
+        {
+            int? code = ex.StatusCode.HasValue ? (int)ex.StatusCode.Value : null;
+            throw new TelegramTransportException(
+                _redactor.RedactException(ex),
+                statusCode: code,
+                retryAfterSeconds: null,
+                isTransient: code is null or 408 or 429 or >= 500);
+        }
+        catch (TaskCanceledException ex)
+        {
+            throw new TelegramTransportException(
+                _redactor.RedactException(ex),
+                statusCode: 408,
+                retryAfterSeconds: null,
+                isTransient: true);
+        }
+    }
+}

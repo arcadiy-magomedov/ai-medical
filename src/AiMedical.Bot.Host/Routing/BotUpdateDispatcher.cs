@@ -1,0 +1,628 @@
+using System.Diagnostics.CodeAnalysis;
+using System.Text.RegularExpressions;
+using AiMedical.Bot.Host.Observability;
+using AiMedical.Bot.Host.Transport;
+using AiMedical.Domain.Clinical;
+using AiMedical.Domain.ControlPlane;
+using AiMedical.Domain.Ports;
+using AiMedical.Domain.Primitives;
+using AiMedical.Harness.Clinical;
+using AiMedical.Harness.Localization;
+using AiMedical.Harness.Training;
+using AiMedical.Storage.Catalog;
+using AiMedical.Storage.Charts;
+using AiMedical.Storage.Migrations;
+using AiMedical.Storage.Pdf;
+using AiMedical.Storage.Repositories;
+using AiMedical.Storage.Security;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
+
+namespace AiMedical.Bot.Host.Routing;
+
+/// <summary>
+/// Core Telegram update dispatcher enforcing non-private silent drops + leaked-token burning,
+/// zero-oracle allowlist gating, idempotent <c>processed_updates</c> deduplication, two-lane elicitation fast-path,
+/// per-chat <see cref="SemaphoreSlim"/> (<c>1, 1</c>) serialization, and strict <c>Clinical</c> vs <c>PersonalTrainer</c> Topic isolation.
+/// </summary>
+internal sealed partial class BotUpdateDispatcher : IBotUpdateDispatcher, IDisposable
+{
+    private readonly ITelegramBotTransport _transport;
+    private readonly IControlPlaneRepository _controlPlane;
+    private readonly SqliteMedicalVaultRepository _medicalVault;
+    private readonly SqlCipherConnectionFactory _connectionFactory;
+    private readonly IEncryptedBlobStore _blobStore;
+    private readonly IClinicalHarnessOrchestrator _clinicalOrchestrator;
+    private readonly IPersonalTrainerHarnessOrchestrator _trainerOrchestrator;
+    private readonly TimeProvider _timeProvider;
+    private readonly ILoincRxNormCatalog _catalog;
+    private readonly IClinicalChartRenderer _clinicalChartRenderer;
+    private readonly ITrainingProgressionChartRenderer _trainerChartRenderer;
+    private readonly LanguageMirroringService _languageMirroring;
+    private readonly BotSecretRedactor _secretRedactor;
+    private readonly ILogger<BotUpdateDispatcher> _logger;
+    private readonly KeyedChatTurnGate _chatIngressGate = new();
+    private readonly KeyedChatTurnGate _chatTurnGate = new();
+    private readonly PendingElicitationCoordinator _elicitationCoordinator;
+    private readonly BotSessionStateStore _stateStore = new();
+    private readonly DeterministicPdfExtractor _pdfExtractor;
+
+    /// <summary>
+    /// Initializes a new instance of the <see cref="BotUpdateDispatcher"/> class.
+    /// </summary>
+    /// <param name="transport">Telegram bot transport port.</param>
+    /// <param name="controlPlane">SQLCipher control-plane repository.</param>
+    /// <param name="medicalVault">Per-user SQLCipher medical vault repository.</param>
+    /// <param name="connectionFactory">SQLCipher connection factory.</param>
+    /// <param name="blobStore">Per-user AES-256-GCM encrypted blob store.</param>
+    /// <param name="clinicalOrchestrator">MARC clinical specialist harness orchestrator.</param>
+    /// <param name="trainerOrchestrator">Personal Trainer specialist harness orchestrator.</param>
+    /// <param name="timeProvider">Optional deterministic clock source (defaults to <see cref="TimeProvider.System"/>).</param>
+    /// <param name="catalog">Optional local LOINC/RxNorm catalog.</param>
+    /// <param name="clinicalChartRenderer">Optional in-memory clinical PNG chart renderer.</param>
+    /// <param name="trainerChartRenderer">Optional in-memory training progression PNG chart renderer.</param>
+    /// <param name="languageMirroring">Optional locale detector and mirroring service.</param>
+    /// <param name="secretRedactor">Optional secret redactor.</param>
+    /// <param name="logger">Optional PHI-safe logger.</param>
+    [SuppressMessage("Major Code Smell", "S107:Methods should not have too many parameters", Justification = "Composition-root dispatcher binding transport, repositories, orchestrators, and optional deterministic chart/ontology ports.")]
+    public BotUpdateDispatcher(
+        ITelegramBotTransport transport,
+        IControlPlaneRepository controlPlane,
+        SqliteMedicalVaultRepository medicalVault,
+        SqlCipherConnectionFactory connectionFactory,
+        IEncryptedBlobStore blobStore,
+        IClinicalHarnessOrchestrator clinicalOrchestrator,
+        IPersonalTrainerHarnessOrchestrator trainerOrchestrator,
+        TimeProvider? timeProvider = null,
+        ILoincRxNormCatalog? catalog = null,
+        IClinicalChartRenderer? clinicalChartRenderer = null,
+        ITrainingProgressionChartRenderer? trainerChartRenderer = null,
+        LanguageMirroringService? languageMirroring = null,
+        BotSecretRedactor? secretRedactor = null,
+        ILogger<BotUpdateDispatcher>? logger = null)
+    {
+        ArgumentNullException.ThrowIfNull(transport);
+        ArgumentNullException.ThrowIfNull(controlPlane);
+        ArgumentNullException.ThrowIfNull(medicalVault);
+        ArgumentNullException.ThrowIfNull(connectionFactory);
+        ArgumentNullException.ThrowIfNull(blobStore);
+        ArgumentNullException.ThrowIfNull(clinicalOrchestrator);
+        ArgumentNullException.ThrowIfNull(trainerOrchestrator);
+
+        _transport = transport;
+        _controlPlane = controlPlane;
+        _medicalVault = medicalVault;
+        _connectionFactory = connectionFactory;
+        _blobStore = blobStore;
+        _clinicalOrchestrator = clinicalOrchestrator;
+        _trainerOrchestrator = trainerOrchestrator;
+        _timeProvider = timeProvider ?? TimeProvider.System;
+        _catalog = catalog ?? new EmbeddedLoincRxNormCatalog();
+        _clinicalChartRenderer = clinicalChartRenderer ?? new InMemoryClinicalChartRenderer();
+        _trainerChartRenderer = trainerChartRenderer ?? new InMemoryTrainingProgressionChartRenderer();
+        _languageMirroring = languageMirroring ?? new LanguageMirroringService();
+        _secretRedactor = secretRedactor ?? new BotSecretRedactor();
+        _logger = logger ?? NullLogger<BotUpdateDispatcher>.Instance;
+        _elicitationCoordinator = new PendingElicitationCoordinator(_timeProvider);
+        _pdfExtractor = new DeterministicPdfExtractor(_catalog, _timeProvider);
+    }
+
+    /// <inheritdoc />
+    [SuppressMessage("Design", "CA1031:Do not catch general exception types", Justification = "Per-update fault boundary logs redacted diagnostics without crashing the long-polling background worker.")]
+    [SuppressMessage("Usage", "VSTHRD003:Avoid awaiting foreign Tasks", Justification = "Turn-gate WaitAsync is synchronously enqueued inside _chatIngressGate before releasing the ingress lock so FIFO turn ordering is preserved without blocking elicitation fast-path answers.")]
+    public async Task DispatchUpdateAsync(BotInboundUpdate update, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(update);
+        DateTimeOffset nowUtc = _timeProvider.GetUtcNow();
+
+        try
+        {
+            QueuedChatTurn? queuedTurn = await EvaluateIngressAndEnqueueTurnAsync(update, nowUtc, ct).ConfigureAwait(false);
+            if (queuedTurn is null)
+            {
+                return;
+            }
+
+            IAsyncDisposable turnLease = await queuedTurn.Value.TurnLeaseTask.ConfigureAwait(false);
+            await using (turnLease.ConfigureAwait(false))
+            {
+                await queuedTurn.Value.TurnAction(ct).ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            LogUpdateHandlingFailure(_logger, update.UpdateId, ex.GetType().Name, _secretRedactor.RedactException(ex));
+            throw;
+        }
+    }
+
+    /// <inheritdoc />
+    public void Dispose()
+    {
+        _elicitationCoordinator.CancelAll();
+        _chatIngressGate.Dispose();
+        _chatTurnGate.Dispose();
+    }
+
+    private async Task<QueuedChatTurn?> EvaluateIngressAndEnqueueTurnAsync(
+        BotInboundUpdate update,
+        DateTimeOffset nowUtc,
+        CancellationToken ct)
+    {
+        IAsyncDisposable ingressLease = await _chatIngressGate.AcquireAsync(update.ChatId, ct).ConfigureAwait(false);
+        await using (ingressLease.ConfigureAwait(false))
+        {
+            if (!await _controlPlane.TryRecordProcessedUpdateAsync(update.UpdateId, update.ChatId, nowUtc, ct).ConfigureAwait(false))
+            {
+                LogDuplicateUpdateSkipped(_logger, update.UpdateId);
+                return null;
+            }
+
+            if (!update.IsPrivateChat)
+            {
+                await HandleNonPrivateUpdateSilentlyAsync(update, nowUtc, ct).ConfigureAwait(false);
+                return null;
+            }
+
+            if (update.IsSenderBot || update.HasSenderChat || update.SenderUserId is not long senderUserId || senderUserId <= 0 || update.ChatId <= 0)
+            {
+                _ = await AppendUnauthorizedDropAuditAsync(update, nowUtc, ct).ConfigureAwait(false);
+                return null;
+            }
+
+            (TelegramBindingRecord Binding, AccountRecord Account)? bound =
+                await _controlPlane.GetActiveBindingAsync(senderUserId, update.ChatId, ct).ConfigureAwait(false);
+
+            if (bound is null)
+            {
+                return await TryEnqueueUnboundInviteTurnAsync(update, senderUserId, nowUtc, ct).ConfigureAwait(false);
+            }
+
+            AccountRecord account = bound.Value.Account;
+            if (account.Status is AccountStatus.Suspended or AccountStatus.Revoked)
+            {
+                _ = await AppendUnauthorizedDropAuditAsync(update, nowUtc, ct, account.UserId).ConfigureAwait(false);
+                return null;
+            }
+
+            if (await _elicitationCoordinator.TryResolveFastPathAsync(update, _transport, ct).ConfigureAwait(false))
+            {
+                return null;
+            }
+
+            Task<IAsyncDisposable> turnLeaseTask = _chatTurnGate.AcquireAsync(update.ChatId, ct).AsTask();
+            return new QueuedChatTurn(
+                turnLeaseTask,
+                token => DispatchAuthorizedTurnLockedAsync(update, senderUserId, account, nowUtc, token));
+        }
+    }
+
+    private async Task<QueuedChatTurn?> TryEnqueueUnboundInviteTurnAsync(
+        BotInboundUpdate update,
+        long senderUserId,
+        DateTimeOffset nowUtc,
+        CancellationToken ct)
+    {
+        string? validStartToken = await ValidateUnboundStartInviteIngressAsync(update, senderUserId, nowUtc, ct)
+            .ConfigureAwait(false);
+        if (validStartToken is null)
+        {
+            return null;
+        }
+
+        Task<IAsyncDisposable> turnLeaseTask = _chatTurnGate.AcquireAsync(update.ChatId, ct).AsTask();
+        return new QueuedChatTurn(
+            turnLeaseTask,
+            token => RedeemStartTokenAndBeginOnboardingAsync(update, senderUserId, validStartToken, nowUtc, token));
+    }
+
+    private readonly record struct QueuedChatTurn(
+        Task<IAsyncDisposable> TurnLeaseTask,
+        Func<CancellationToken, Task> TurnAction);
+
+    private async Task HandleNonPrivateUpdateSilentlyAsync(
+        BotInboundUpdate update,
+        DateTimeOffset nowUtc,
+        CancellationToken ct)
+    {
+        if (TryExtractLeakedGroupToken(update.Text, out string? candidateToken) && !string.IsNullOrWhiteSpace(candidateToken))
+        {
+            ReadOnlyMemory<byte> tokenSha256 = InviteTokenGenerator.ComputeSha256Digest(candidateToken);
+            bool burned = await _controlPlane.RevokeGroupLeakedTokenAsync(
+                tokenSha256,
+                update.SenderUserId,
+                update.ChatId,
+                nowUtc,
+                ct).ConfigureAwait(false);
+
+            if (burned)
+            {
+                LogGroupLeakedTokenBurned(_logger, update.UpdateId);
+                return;
+            }
+        }
+
+        _ = await AppendUnauthorizedDropAuditAsync(update, nowUtc, ct).ConfigureAwait(false);
+    }
+
+    private async Task<string?> ValidateUnboundStartInviteIngressAsync(
+        BotInboundUpdate update,
+        long senderUserId,
+        DateTimeOffset nowUtc,
+        CancellationToken ct)
+    {
+        if (!TryExtractStartToken(update.Text, out string? candidateToken) || string.IsNullOrWhiteSpace(candidateToken))
+        {
+            _ = await AppendUnauthorizedDropAuditAsync(update, nowUtc, ct).ConfigureAwait(false);
+            return null;
+        }
+
+        if (!_stateStore.IsInviteAttemptAllowed(senderUserId, nowUtc) || !InviteTokenGenerator.IsWellFormedToken(candidateToken))
+        {
+            _stateStore.RecordFailedInviteAttempt(senderUserId, nowUtc);
+            _ = await _controlPlane.AppendSecurityAuditEventAsync(
+                new NewSecurityAuditEvent(
+                    OccurredAtUtc: nowUtc,
+                    EventType: SecurityAuditEventType.InviteRejected,
+                    Outcome: SecurityAuditOutcome.Denied,
+                    ActorKind: SecurityAuditActorKind.TelegramUser,
+                    TelegramUserId: senderUserId,
+                    TelegramChatId: update.ChatId,
+                    MessageThreadId: update.MessageThreadId),
+                ct).ConfigureAwait(false);
+            return null;
+        }
+
+        return candidateToken;
+    }
+
+    private async Task DispatchAuthorizedTurnLockedAsync(
+        BotInboundUpdate update,
+        long senderUserId,
+        AccountRecord latestAccountSnapshot,
+        DateTimeOffset nowUtc,
+        CancellationToken ct)
+    {
+        AccountRecord account = await _controlPlane.GetAccountByIdAsync(latestAccountSnapshot.UserId, ct).ConfigureAwait(false)
+            ?? latestAccountSnapshot;
+
+        if (account.Status is AccountStatus.Suspended or AccountStatus.Revoked)
+        {
+            await AppendUnauthorizedDropAuditAsync(update, nowUtc, ct, account.UserId).ConfigureAwait(false);
+            return;
+        }
+
+        string detectedLocale = ResolveTurnLocale(update, account.PreferredLanguageTag);
+
+        if (account.Status == AccountStatus.PendingOnboarding)
+        {
+            await HandlePendingOnboardingTurnAsync(update, account, detectedLocale, nowUtc, ct).ConfigureAwait(false);
+            return;
+        }
+
+        if (!string.IsNullOrWhiteSpace(update.CallbackData))
+        {
+            await DispatchCallbackQueryAsync(update, senderUserId, account, detectedLocale, nowUtc, ct).ConfigureAwait(false);
+            return;
+        }
+
+        string trimmedText = update.Text?.Trim() ?? string.Empty;
+        if (IsCommandMatch(trimmedText, "/cancel"))
+        {
+            await HandleCancelCommandAsync(update, detectedLocale, ct).ConfigureAwait(false);
+            return;
+        }
+
+        if (await TryHandleActiveThreadWizardReplyAsync(update, account, detectedLocale, trimmedText, nowUtc, ct).ConfigureAwait(false))
+        {
+            return;
+        }
+
+        if (IsCommandMatch(trimmedText, "/patients"))
+        {
+            await HandlePatientsListCommandAsync(update, account, detectedLocale, nowUtc, ct).ConfigureAwait(false);
+            return;
+        }
+
+        if (StartsWithCommand(trimmedText, "/dependant"))
+        {
+            await HandleDependantCommandAsync(update, account, detectedLocale, trimmedText, nowUtc, ct).ConfigureAwait(false);
+            return;
+        }
+
+        TopicPatientRouteRecord? activeRoute = await _controlPlane
+            .ResolveActiveTopicRouteAsync(update.ChatId, update.MessageThreadId, ct)
+            .ConfigureAwait(false);
+
+        if (activeRoute is null || activeRoute.UserId != account.UserId)
+        {
+            await HandleUnmappedTopicAsync(update, account, detectedLocale, nowUtc, ct).ConfigureAwait(false);
+            return;
+        }
+
+        await DispatchRoutedTopicTurnAsync(update, senderUserId, account, activeRoute, detectedLocale, trimmedText, nowUtc, ct)
+            .ConfigureAwait(false);
+    }
+
+    private async Task DispatchRoutedTopicTurnAsync(
+        BotInboundUpdate update,
+        long senderUserId,
+        AccountRecord account,
+        TopicPatientRouteRecord activeRoute,
+        string detectedLocale,
+        string trimmedText,
+        DateTimeOffset nowUtc,
+        CancellationToken ct)
+    {
+        if (activeRoute.TopicPurpose == TopicPurpose.PersonalTrainer && update.DocumentAttachment is not null)
+        {
+            await RefuseTrainerTopicUploadAsync(update, account, activeRoute, detectedLocale, ct).ConfigureAwait(false);
+            return;
+        }
+
+        await MedicalVaultSchemaMigrator
+            .ProvisionAndMigrateUserVaultAsync(account.UserId, _connectionFactory, _timeProvider, ct)
+            .ConfigureAwait(false);
+
+        PatientProfile? activePatient = await _medicalVault
+            .GetPatientByIdAsync(account.UserId, activeRoute.PatientId, ct)
+            .ConfigureAwait(false);
+        if (activePatient is null)
+        {
+            await HandleUnmappedTopicAsync(update, account, detectedLocale, nowUtc, ct).ConfigureAwait(false);
+            return;
+        }
+
+        if (IsCommandMatch(trimmedText, "/whoami") || IsCommandMatch(trimmedText, "/start"))
+        {
+            await SendWhoAmICardAsync(update.ChatId, update.MessageThreadId, account, activePatient, activeRoute.TopicPurpose, detectedLocale, ct)
+                .ConfigureAwait(false);
+            return;
+        }
+
+        if (IsTrainerStartCommand(trimmedText))
+        {
+            await HandleTrainerStartCommandAsync(update, account, activePatient, detectedLocale, nowUtc, ct).ConfigureAwait(false);
+            return;
+        }
+
+        if (activeRoute.TopicPurpose == TopicPurpose.PersonalTrainer)
+        {
+            await HandlePersonalTrainerTopicTurnAsync(update, senderUserId, account, activePatient, activeRoute, detectedLocale, trimmedText, nowUtc, ct)
+                .ConfigureAwait(false);
+            return;
+        }
+
+        await HandleClinicalTopicTurnAsync(update, senderUserId, account, activePatient, activeRoute, detectedLocale, trimmedText, nowUtc, ct)
+            .ConfigureAwait(false);
+    }
+
+    private async Task DispatchCallbackQueryAsync(
+        BotInboundUpdate update,
+        long senderUserId,
+        AccountRecord account,
+        string detectedLocale,
+        DateTimeOffset nowUtc,
+        CancellationToken ct)
+    {
+        string data = update.CallbackData!;
+
+        if (data.StartsWith("dep:", StringComparison.Ordinal))
+        {
+            await HandleDependantWizardCallbackAsync(update, account, detectedLocale, data, nowUtc, ct).ConfigureAwait(false);
+            return;
+        }
+
+        if (data.StartsWith("utop:", StringComparison.Ordinal))
+        {
+            await HandleUnmappedTopicBindCallbackAsync(update, account, detectedLocale, data, nowUtc, ct).ConfigureAwait(false);
+            return;
+        }
+
+        if (data.StartsWith("qdoc:", StringComparison.Ordinal))
+        {
+            await HandleQuarantinedDocumentCallbackAsync(update, senderUserId, account, detectedLocale, data, nowUtc, ct).ConfigureAwait(false);
+            return;
+        }
+
+        if (data.StartsWith("chart:", StringComparison.Ordinal))
+        {
+            await HandleClinicalChartCallbackAsync(update, account, detectedLocale, data, nowUtc, ct).ConfigureAwait(false);
+            return;
+        }
+
+        if (data.StartsWith("tgoal:", StringComparison.Ordinal)
+            || data.StartsWith("wset:", StringComparison.Ordinal)
+            || data.StartsWith("tprg:", StringComparison.Ordinal))
+        {
+            await HandleTrainerCallbackAsync(update, account, detectedLocale, data, nowUtc, ct).ConfigureAwait(false);
+            return;
+        }
+
+        if (!string.IsNullOrWhiteSpace(update.CallbackQueryId))
+        {
+            await _transport.AnswerCallbackQueryAsync(update.CallbackQueryId, ct: ct).ConfigureAwait(false);
+        }
+    }
+
+    private async Task HandleCancelCommandAsync(BotInboundUpdate update, string locale, CancellationToken ct)
+    {
+        _stateStore.ClearAllWizardsForThread(update.ChatId, update.MessageThreadId);
+        _ = _elicitationCoordinator.CancelForThread(update.ChatId, update.MessageThreadId);
+
+        string message = LanguageMirroringService.NormalizeLocale(locale) switch
+        {
+            LanguageMirroringService.RussianLocale => "✓ Активный пошаговый диалог отменён.",
+            LanguageMirroringService.CzechLocale => "✓ Aktivní průvodce byl zrušen.",
+            _ => "✓ Active interactive prompt cancelled.",
+        };
+
+        _ = await _transport.SendTextMessageAsync(update.ChatId, update.MessageThreadId, message, ct: ct).ConfigureAwait(false);
+    }
+
+    private string ResolveTurnLocale(BotInboundUpdate update, string accountPreferredLocale)
+    {
+        string fallback = !string.IsNullOrWhiteSpace(accountPreferredLocale)
+            ? accountPreferredLocale
+            : (update.SenderLanguageCode ?? LanguageMirroringService.EnglishLocale);
+
+        if (string.IsNullOrWhiteSpace(update.Text) || update.Text.TrimStart().StartsWith('/'))
+        {
+            string? argsOnly = StripLeadingSlashCommand(update.Text);
+            return string.IsNullOrWhiteSpace(argsOnly)
+                ? LanguageMirroringService.NormalizeLocale(fallback)
+                : _languageMirroring.DetectUserTurnLocale(argsOnly, fallback);
+        }
+
+        return _languageMirroring.DetectUserTurnLocale(update.Text, fallback);
+    }
+
+    private static string? StripLeadingSlashCommand(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            return null;
+        }
+
+        string trimmed = text.Trim();
+        int spaceIdx = trimmed.IndexOf(' ', StringComparison.Ordinal);
+        return spaceIdx < 0 ? null : trimmed[(spaceIdx + 1)..].Trim();
+    }
+
+    private Task<long> AppendUnauthorizedDropAuditAsync(
+        BotInboundUpdate update,
+        DateTimeOffset nowUtc,
+        CancellationToken ct,
+        Guid? userId = null) =>
+        _controlPlane.AppendSecurityAuditEventAsync(
+            new NewSecurityAuditEvent(
+                OccurredAtUtc: nowUtc,
+                EventType: SecurityAuditEventType.UnauthorizedUpdateDropped,
+                Outcome: SecurityAuditOutcome.Denied,
+                ActorKind: SecurityAuditActorKind.TelegramUser,
+                UserId: userId,
+                TelegramUserId: update.SenderUserId,
+                TelegramChatId: update.ChatId,
+                MessageThreadId: update.MessageThreadId),
+            ct);
+
+    internal static bool TryExtractStartToken(string? text, out string? token)
+    {
+        token = null;
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            return false;
+        }
+
+        Match match = StartTokenCommandRegex().Match(text.Trim());
+        if (!match.Success)
+        {
+            return false;
+        }
+
+        token = match.Groups["token"].Value.Trim();
+        return token.Length > 0;
+    }
+
+    private static bool IsCommandMatch(string trimmedText, string command)
+    {
+        if (!trimmedText.StartsWith(command, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        if (trimmedText.Length == command.Length)
+        {
+            return true;
+        }
+
+        char next = trimmedText[command.Length];
+        if (next == '@')
+        {
+            int space = trimmedText.IndexOf(' ', command.Length);
+            return space < 0;
+        }
+
+        return false;
+    }
+
+    private static bool StartsWithCommand(string trimmedText, string command)
+    {
+        if (!trimmedText.StartsWith(command, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        if (trimmedText.Length == command.Length)
+        {
+            return true;
+        }
+
+        char next = trimmedText[command.Length];
+        return char.IsWhiteSpace(next) || next == '@';
+    }
+
+    private static string ExtractCommandArguments(string trimmedText, string command)
+    {
+        if (!StartsWithCommand(trimmedText, command))
+        {
+            return string.Empty;
+        }
+
+        int spaceIdx = trimmedText.IndexOf(' ', StringComparison.Ordinal);
+        return spaceIdx < 0 ? string.Empty : trimmedText[(spaceIdx + 1)..].Trim();
+    }
+
+    private static bool IsTrainerStartCommand(string trimmedText)
+    {
+        if (!StartsWithCommand(trimmedText, "/trainer"))
+        {
+            return false;
+        }
+
+        string rest = ExtractCommandArguments(trimmedText, "/trainer");
+        return string.Equals(rest, "start", StringComparison.OrdinalIgnoreCase);
+    }
+
+    internal static bool TryExtractLeakedGroupToken(string? text, out string? token)
+    {
+        if (TryExtractStartToken(text, out token))
+        {
+            return true;
+        }
+
+        token = null;
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            return false;
+        }
+
+        Match embedded = EmbeddedGroupStartTokenRegex().Match(text);
+        if (!embedded.Success)
+        {
+            return false;
+        }
+
+        token = embedded.Groups["token"].Value.Trim();
+        return token.Length > 0;
+    }
+
+    [GeneratedRegex(@"^/start(?:@[A-Za-z0-9_]+)?\s+(?<token>\S+)$", RegexOptions.CultureInvariant | RegexOptions.IgnoreCase | RegexOptions.ExplicitCapture, matchTimeoutMilliseconds: 1000)]
+    private static partial Regex StartTokenCommandRegex();
+
+    [GeneratedRegex(@"(?:/start(?:@[A-Za-z0-9_]+)?\s+|[?&]start=)(?<token>[A-Za-z0-9_-]{10,64})", RegexOptions.CultureInvariant | RegexOptions.IgnoreCase | RegexOptions.ExplicitCapture, matchTimeoutMilliseconds: 1000)]
+    private static partial Regex EmbeddedGroupStartTokenRegex();
+
+    [LoggerMessage(EventId = 2101, Level = LogLevel.Debug, Message = "Skipped duplicate Telegram update {UpdateId}.")]
+    private static partial void LogDuplicateUpdateSkipped(ILogger logger, long updateId);
+
+    [LoggerMessage(EventId = 2102, Level = LogLevel.Warning, Message = "Silently burned group-leaked onboarding invite from non-private update {UpdateId}.")]
+    private static partial void LogGroupLeakedTokenBurned(ILogger logger, long updateId);
+
+    [LoggerMessage(EventId = 2103, Level = LogLevel.Error, Message = "Failed processing Telegram update {UpdateId} ({ExceptionType}): {RedactedSummary}")]
+    private static partial void LogUpdateHandlingFailure(ILogger logger, long updateId, string exceptionType, string redactedSummary);
+}

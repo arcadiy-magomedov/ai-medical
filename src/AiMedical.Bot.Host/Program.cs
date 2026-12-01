@@ -1,6 +1,8 @@
+using AiMedical.Bot.Host.Hosting;
+
 namespace AiMedical.Bot.Host;
 
 internal static class Program
 {
-    private static void Main(string[] args) => ArgumentNullException.ThrowIfNull(args);
+    private static Task<int> Main(string[] args) => BotHostCommandLine.RunAsync(args);
 }
