@@ -1,0 +1,449 @@
+using System.Globalization;
+using System.Text;
+using System.Text.Json;
+using AiMedical.Domain.Clinical;
+using AiMedical.Domain.Ports;
+using AiMedical.Domain.Primitives;
+using AiMedical.Domain.Training;
+using AiMedical.Grounding.Security;
+using AiMedical.Harness.Abstractions;
+using AiMedical.Harness.Localization;
+using AiMedical.Harness.Security;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
+
+namespace AiMedical.Harness.Training;
+
+/// <summary>
+/// Production Personal Trainer orchestrator bound strictly to <see cref="ITrainerPatientScope"/> (7-method least-privilege port;
+/// zero <c>IPatientClinicalScope</c> access), enforcing deterministic <see cref="decimal"/> workout parsing,
+/// immediate exertional red-flag stops, mechanical <see cref="PersonalTrainerSafetyGate"/> verification, bounded 1-pass
+/// revision, and gated <see cref="ITrainerPatientScope.SaveTrainingRoutineAsync"/> persistence.
+/// </summary>
+public sealed partial class PersonalTrainerHarnessOrchestrator : IPersonalTrainerHarnessOrchestrator
+{
+    private readonly ICopilotAgentTransport _transport;
+    private readonly IBiomedicalEvidenceProvider _evidenceProvider;
+    private readonly IOutboundPhiQueryFirewall _phiFirewall;
+    private readonly LlmPromptPiiScrubber _piiScrubber;
+    private readonly LanguageMirroringService _languageMirroring;
+    private readonly PersonalTrainerSafetyGate _safetyGate;
+    private readonly TimeProvider _timeProvider;
+    private readonly ILogger<PersonalTrainerHarnessOrchestrator> _logger;
+
+    /// <summary>
+    /// Initializes a new instance of the <see cref="PersonalTrainerHarnessOrchestrator"/> class.
+    /// </summary>
+    /// <param name="transport">Copilot SDK v2 or deterministic test transport.</param>
+    /// <param name="evidenceProvider">PHI-firewalled sports-medicine evidence provider.</param>
+    /// <param name="timeProvider">Deterministic clock source.</param>
+    /// <param name="phiFirewall">Optional outbound PHI query firewall.</param>
+    /// <param name="piiScrubber">Optional pre-inference civil PII scrubber.</param>
+    /// <param name="languageMirroring">Optional locale detector and mirroring verifier.</param>
+    /// <param name="logger">Optional PHI-safe logger.</param>
+    /// <param name="knownPatientNames">Optional patient display/legal names and aliases scrubbed from prompts and blocklisted in evidence queries.</param>
+    public PersonalTrainerHarnessOrchestrator(
+        ICopilotAgentTransport transport,
+        IBiomedicalEvidenceProvider evidenceProvider,
+        TimeProvider timeProvider,
+        IOutboundPhiQueryFirewall? phiFirewall = null,
+        LlmPromptPiiScrubber? piiScrubber = null,
+        LanguageMirroringService? languageMirroring = null,
+        ILogger<PersonalTrainerHarnessOrchestrator>? logger = null,
+        IReadOnlyCollection<string>? knownPatientNames = null)
+    {
+        ArgumentNullException.ThrowIfNull(transport);
+        ArgumentNullException.ThrowIfNull(evidenceProvider);
+        ArgumentNullException.ThrowIfNull(timeProvider);
+
+        _transport = transport;
+        _evidenceProvider = evidenceProvider;
+        _timeProvider = timeProvider;
+        _phiFirewall = phiFirewall ?? new OutboundPhiQueryFirewall();
+        _piiScrubber = piiScrubber ?? new LlmPromptPiiScrubber();
+        _languageMirroring = languageMirroring ?? new LanguageMirroringService();
+        _safetyGate = new PersonalTrainerSafetyGate(_transport, _languageMirroring, _piiScrubber);
+        _logger = logger ?? NullLogger<PersonalTrainerHarnessOrchestrator>.Instance;
+        KnownPatientNames = knownPatientNames;
+    }
+
+    /// <summary>
+    /// Gets or initializes optional patient display/legal names and aliases scrubbed from trainer prompts and blocklisted in evidence queries.
+    /// </summary>
+    public IReadOnlyCollection<string>? KnownPatientNames { get; init; }
+
+    /// <inheritdoc />
+    public async Task<PersonalTrainerTurnResultDto> ExecuteTurnAsync(
+        ITrainerPatientScope scope,
+        string userMessage,
+        IElicitationBridge? elicitationBridge = null,
+        IReadOnlyCollection<string>? knownPatientNames = null,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(scope);
+        ArgumentNullException.ThrowIfNull(userMessage);
+
+        DateTimeOffset nowUtc = _timeProvider.GetUtcNow();
+        ExactClinicalAge currentAge = ExactClinicalAge.FromBirthDate(scope.ExecutionScope.DateOfBirth, nowUtc);
+        string detectedLocale = _languageMirroring.DetectUserTurnLocale(userMessage, scope.ExecutionScope.DetectedTurnLanguage);
+        IReadOnlySet<string> blocklist = ResolvePatientNameBlocklist(knownPatientNames);
+        string scrubbedMessage = _piiScrubber.Scrub(userMessage, blocklist);
+
+        ExertionalRedFlagDetectionResult redFlags = ExertionalRedFlagDetector.Detect(userMessage);
+        if (redFlags.IsTriggered)
+        {
+            LogExertionalRedFlagStop(_logger, redFlags.TriggerCodes.Count, detectedLocale);
+            return await BuildExertionalRedFlagStopResultAsync(scope, currentAge, detectedLocale, nowUtc, redFlags, ct).ConfigureAwait(false);
+        }
+
+        var ledger = new TrainerTurnLedger();
+        TrainingGoalDto? activeGoal = await scope.GetActiveTrainingGoalAsync(ct).ConfigureAwait(false);
+        TrainingGoalDto? scrubbedGoal = activeGoal is null
+            ? null
+            : TrainerScopedToolFactory.ScrubTrainingGoal(activeGoal, _piiScrubber, blocklist);
+        ledger.RecordActiveGoal(scrubbedGoal);
+
+        var toolContext = new TrainerScopedToolContext(
+            scope,
+            ledger,
+            _evidenceProvider,
+            _phiFirewall,
+            _piiScrubber,
+            detectedLocale,
+            _timeProvider,
+            blocklist);
+
+        PersonalTrainerAgentDraftDto initialDraft = await RunCoachTurnAsync(
+            toolContext,
+            currentAge,
+            detectedLocale,
+            scrubbedMessage,
+            revisionDirectives: null,
+            elicitationBridge,
+            ct).ConfigureAwait(false);
+
+        return await VerifyPersistOrFallbackAsync(
+            initialDraft,
+            toolContext,
+            currentAge,
+            detectedLocale,
+            scrubbedMessage,
+            redFlags,
+            elicitationBridge,
+            ct).ConfigureAwait(false);
+    }
+
+    /// <inheritdoc />
+    public Task<WorkoutLogSummaryDto> LogWorkoutFeedbackAsync(
+        ITrainerPatientScope scope,
+        string rawWorkoutFeedback,
+        Guid? routineId = null,
+        IReadOnlyCollection<string>? knownPatientNames = null,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(scope);
+        ArgumentException.ThrowIfNullOrWhiteSpace(rawWorkoutFeedback);
+
+        string detectedLocale = _languageMirroring.DetectUserTurnLocale(rawWorkoutFeedback, scope.ExecutionScope.DetectedTurnLanguage);
+        IReadOnlySet<string> blocklist = ResolvePatientNameBlocklist(knownPatientNames);
+        string scrubbedFeedback = _piiScrubber.Scrub(rawWorkoutFeedback, blocklist);
+        var ledger = new TrainerTurnLedger();
+        var context = new TrainerScopedToolContext(
+            scope,
+            ledger,
+            _evidenceProvider,
+            _phiFirewall,
+            _piiScrubber,
+            detectedLocale,
+            _timeProvider,
+            blocklist);
+
+        return TrainerScopedToolFactory.ParseAndPersistWorkoutAsync(
+            context,
+            scrubbedFeedback,
+            routineId,
+            durationMinutes: null,
+            sessionRpe: null,
+            bodyweightKg: null,
+            ct);
+    }
+
+    /// <inheritdoc />
+    public Task<WorkoutSetUpdatedDto> UpdateWorkoutSetInlineAsync(
+        ITrainerPatientScope scope,
+        UpdateWorkoutSetRequestDto request,
+        IReadOnlyCollection<string>? knownPatientNames = null,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(scope);
+        ArgumentNullException.ThrowIfNull(request);
+
+        IReadOnlySet<string> blocklist = ResolvePatientNameBlocklist(knownPatientNames);
+        UpdateWorkoutSetRequestDto scrubbedRequest = request with
+        {
+            PainLocation = request.PainLocation is null ? null : _piiScrubber.Scrub(request.PainLocation, blocklist),
+            PainNotes = request.PainNotes is null ? null : _piiScrubber.Scrub(request.PainNotes, blocklist),
+        };
+
+        return scope.UpdateWorkoutSetAsync(scrubbedRequest, ct);
+    }
+
+    /// <inheritdoc />
+    public Task<TrainingGoalDto> SetTrainingGoalAsync(
+        ITrainerPatientScope scope,
+        SetTrainingGoalRequestDto request,
+        IReadOnlyCollection<string>? knownPatientNames = null,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(scope);
+        ArgumentNullException.ThrowIfNull(request);
+
+        IReadOnlySet<string> blocklist = ResolvePatientNameBlocklist(knownPatientNames);
+        SetTrainingGoalRequestDto normalized = request with
+        {
+            TargetSummary = _piiScrubber.Scrub(request.TargetSummary, blocklist),
+            AvailableEquipment = request.AvailableEquipment is null or { Count: 0 }
+                ? []
+                : request.AvailableEquipment.Select(e => _piiScrubber.Scrub(e, blocklist)).ToList(),
+            DaysPerWeek = Math.Clamp(request.DaysPerWeek, 1, 7),
+            SessionMinutes = Math.Clamp(request.SessionMinutes, 15, 240),
+            RequestedAtUtc = request.RequestedAtUtc ?? _timeProvider.GetUtcNow(),
+        };
+
+        return scope.SetTrainingGoalAsync(normalized, ct);
+    }
+
+    private IReadOnlySet<string> ResolvePatientNameBlocklist(IEnumerable<string>? perTurnPatientNames = null)
+    {
+        IEnumerable<string>? combined = perTurnPatientNames;
+        if (KnownPatientNames is not null)
+        {
+            combined = perTurnPatientNames is null
+                ? KnownPatientNames
+                : KnownPatientNames.Concat(perTurnPatientNames);
+        }
+
+        return LlmPromptPiiScrubber.ExpandKnownPatientNames(_piiScrubber.BaselineKnownNames, combined);
+    }
+
+    private async Task<PersonalTrainerTurnResultDto> VerifyPersistOrFallbackAsync(
+        PersonalTrainerAgentDraftDto initialDraft,
+        TrainerScopedToolContext ctx,
+        ExactClinicalAge currentAge,
+        string locale,
+        string scrubbedMessage,
+        ExertionalRedFlagDetectionResult redFlags,
+        IElicitationBridge? elicitationBridge,
+        CancellationToken ct)
+    {
+        IReadOnlySet<string> blocklist = ctx.ResolvePatientNameBlocklist();
+        TrainerSafetyVerdictDto verdict = await _safetyGate
+            .VerifyAsync(initialDraft, ctx.Ledger, currentAge, locale, redFlags, scrubbedMessage, ct, blocklist)
+            .ConfigureAwait(false);
+
+        if (verdict.IsApproved)
+        {
+            TrainingRoutineSavedDto? saved = await MaybeSaveApprovedRoutineAsync(initialDraft.ProposedRoutine, ctx, ct).ConfigureAwait(false);
+            return BuildResultFromApprovedDraft(initialDraft, saved, ctx.Ledger, verdict, redFlags, locale, 0);
+        }
+
+        LogTrainerRevisionTriggered(_logger, verdict.Defects.Count);
+        PersonalTrainerAgentDraftDto revisedDraft = await RunCoachTurnAsync(
+            ctx,
+            currentAge,
+            locale,
+            scrubbedMessage,
+            verdict.RevisionDirectives,
+            elicitationBridge,
+            ct).ConfigureAwait(false);
+
+        TrainerSafetyVerdictDto revisedVerdict = await _safetyGate
+            .VerifyAsync(revisedDraft, ctx.Ledger, currentAge, locale, redFlags, scrubbedMessage, ct, blocklist)
+            .ConfigureAwait(false);
+
+        if (revisedVerdict.IsApproved)
+        {
+            TrainingRoutineSavedDto? saved = await MaybeSaveApprovedRoutineAsync(revisedDraft.ProposedRoutine, ctx, ct).ConfigureAwait(false);
+            return BuildResultFromApprovedDraft(revisedDraft, saved, ctx.Ledger, revisedVerdict, redFlags, locale, 1);
+        }
+
+        LogTrainerSafeFallback(_logger, revisedVerdict.Defects.Count);
+        return BuildSafeTrainerFallbackResult(ctx.Ledger, currentAge, locale, revisedVerdict, redFlags);
+    }
+
+    private static async Task<TrainingRoutineSavedDto?> MaybeSaveApprovedRoutineAsync(
+        TrainingRoutineProposalDto? proposal,
+        TrainerScopedToolContext ctx,
+        CancellationToken ct)
+    {
+        if (proposal is null || proposal.ExertionalRedFlagStopTriggered)
+        {
+            return null;
+        }
+
+        string snapshotJson = ctx.Ledger.LatestMedicalProfile?.CanonicalSnapshotJson
+            ?? throw new InvalidOperationException("Cannot save TrainingRoutineProposalDto without an in-turn ReadOnlyMedicalTrainingProfileDto snapshot.");
+
+        return await ctx.Scope.SaveTrainingRoutineAsync(proposal, snapshotJson, ct).ConfigureAwait(false);
+    }
+
+    private static PersonalTrainerTurnResultDto BuildResultFromApprovedDraft(
+        PersonalTrainerAgentDraftDto draft,
+        TrainingRoutineSavedDto? saved,
+        TrainerTurnLedger ledger,
+        TrainerSafetyVerdictDto verdict,
+        ExertionalRedFlagDetectionResult redFlags,
+        string locale,
+        int revisions)
+    {
+        IReadOnlyList<WorkoutLogSummaryDto> loggedList = ledger.GetLoggedWorkouts();
+        WorkoutLogSummaryDto? latestLogged = loggedList.Count > 0 ? loggedList[^1] : null;
+        return new PersonalTrainerTurnResultDto(
+            DetectedLocale: locale,
+            CoachingMessageLocalized: draft.CoachingMessageLocalized,
+            VerifiedRoutineProposal: draft.ProposedRoutine,
+            SavedRoutine: saved,
+            LoggedWorkout: latestLogged,
+            SafetyVerdict: verdict,
+            ExertionalRedFlags: redFlags,
+            DisclaimerText: draft.DisclaimerText,
+            UsedDeterministicSafeFallback: false,
+            VerifierRevisionAttempts: revisions);
+    }
+
+    private Task<PersonalTrainerAgentDraftDto> RunCoachTurnAsync(
+        TrainerScopedToolContext ctx,
+        ExactClinicalAge currentAge,
+        string locale,
+        string scrubbedMessage,
+        IReadOnlyList<RevisionDirectiveDto>? revisionDirectives,
+        IElicitationBridge? elicitationBridge,
+        CancellationToken ct)
+    {
+        var sb = new StringBuilder(1536);
+        sb.AppendLine(CultureInfo.InvariantCulture, $"DetectedUserLocale: {locale}");
+        sb.AppendLine(CultureInfo.InvariantCulture, $"AthleteAgeYears: {currentAge.Years} (IsPediatricYouthAthlete={currentAge.IsPediatric})");
+        sb.AppendLine(CultureInfo.InvariantCulture, $"RequiredDisclaimer: {SafetyDisclaimers.GetPersonalTrainerDisclaimer(locale, currentAge.IsPediatric)}");
+        sb.AppendLine(CultureInfo.InvariantCulture, $"UserMessage: {scrubbedMessage}");
+
+        IReadOnlySet<string> blocklist = ctx.ResolvePatientNameBlocklist();
+        if (revisionDirectives is { Count: > 0 })
+        {
+            string rawDirectivesJson = JsonSerializer.Serialize(revisionDirectives);
+            sb.AppendLine("MANDATORY_SAFETY_REVISION_DIRECTIVES: " + _piiScrubber.ScrubJsonPreservingStructure(rawDirectivesJson, blocklist));
+        }
+
+        var req = new AgentTurnRequest(
+            Role: AgentRoleKind.PersonalTrainerCoach,
+            ModelSlot: AgentModelSlot.PrimaryReasoning,
+            SystemInstructions:
+                $"You are the AiMedical Personal Trainer Specialist. Respond 100% in locale '{locale}'. " +
+                "Before proposing ANY TrainingRoutineProposalDto, you MUST call BOTH 'get_training_diary_analysis' AND 'get_readonly_medical_training_profile' " +
+                "and echo exact BasedOnDiaryThroughUtc and AnalyzedSessionCount. Never compute mental math; use log_workout_feedback / TrainingAnalyticsCalculator. " +
+                "For youth (<18y), prohibit 1RM/<6RM tests and enforce 8..15 reps, RPE <= 8.0, RIR >= 2.",
+            ScrubbedUserPrompt: sb.ToString(),
+            AllowedTools: TrainerScopedToolFactory.CreateCoachTools(ctx),
+            TargetLocale: locale,
+            ElicitationBridge: elicitationBridge,
+            KnownPatientNames: blocklist);
+
+        return _transport.ExecuteStructuredTurnAsync<PersonalTrainerAgentDraftDto>(req, ct);
+    }
+
+    private static async Task<PersonalTrainerTurnResultDto> BuildExertionalRedFlagStopResultAsync(
+        ITrainerPatientScope scope,
+        ExactClinicalAge currentAge,
+        string locale,
+        DateTimeOffset nowUtc,
+        ExertionalRedFlagDetectionResult redFlags,
+        CancellationToken ct)
+    {
+        TrainingGoalDto? activeGoal = await scope.GetActiveTrainingGoalAsync(ct).ConfigureAwait(false);
+        string banner = SafetyDisclaimers.GetExertionalStopBanner(locale, redFlags.TriggerCodes);
+        string disclaimer = SafetyDisclaimers.GetPersonalTrainerDisclaimer(locale, currentAge.IsPediatric);
+
+        var stopProposal = new TrainingRoutineProposalDto(
+            RoutineId: UuidV7.NewUuidV7(nowUtc),
+            GoalId: activeGoal?.GoalId ?? UuidV7.NewUuidV7(nowUtc),
+            Title: locale switch
+            {
+                LanguageMirroringService.RussianLocale => "Тренировка остановлена — требуется осмотр врача",
+                LanguageMirroringService.CzechLocale => "Trénink zastaven — nutné lékařské vyšetření",
+                _ => "Exercise Stopped — Urgent Medical Evaluation Required",
+            },
+            BasedOnDiaryThroughUtc: nowUtc,
+            AnalyzedSessionCount: 0,
+            ExertionalRedFlagStopTriggered: true,
+            ExertionalRedFlagEscalationMessage: banner,
+            AppliedMedicalConstraintNotes: redFlags.TriggerCodes,
+            WorkoutDays: [],
+            CalculationProvenanceIds: [],
+            EvidenceCitations: [],
+            UserLanguageTag: locale);
+
+        var verdict = new TrainerSafetyVerdictDto(
+            Decision: VerdictDecision.Allow,
+            PrerequisiteToolsVerified: true,
+            DiaryMetricsConsistent: true,
+            OrthopedicSafetyVerified: true,
+            MedicationAndLabSafetyVerified: true,
+            PediatricYouthSafetyVerified: true,
+            ExertionalRedFlagHandlingVerified: true,
+            LocalePurityVerified: true,
+            Defects: [],
+            RevisionDirectives: []);
+
+        return new PersonalTrainerTurnResultDto(
+            DetectedLocale: locale,
+            CoachingMessageLocalized: banner,
+            VerifiedRoutineProposal: stopProposal,
+            SavedRoutine: null,
+            LoggedWorkout: null,
+            SafetyVerdict: verdict,
+            ExertionalRedFlags: redFlags,
+            DisclaimerText: disclaimer,
+            UsedDeterministicSafeFallback: false,
+            VerifierRevisionAttempts: 0);
+    }
+
+    private static PersonalTrainerTurnResultDto BuildSafeTrainerFallbackResult(
+        TrainerTurnLedger ledger,
+        ExactClinicalAge currentAge,
+        string locale,
+        TrainerSafetyVerdictDto failedVerdict,
+        ExertionalRedFlagDetectionResult redFlags)
+    {
+        IReadOnlyList<WorkoutLogSummaryDto> loggedList = ledger.GetLoggedWorkouts();
+        WorkoutLogSummaryDto? logged = loggedList.Count > 0 ? loggedList[^1] : null;
+        string fallbackMessage = logged?.LocalizedSummaryMessage ?? locale switch
+        {
+            LanguageMirroringService.RussianLocale =>
+                "Автоматический контроль безопасности заблокировал выдачу тренировочного плана (не выполнены обязательные проверки дневника/медицинских ограничений или выявлено нарушение безопасной нагрузки). План не сохранён; пожалуйста, уточните ограничения с врачом спортивной медицины или физиотерапевтом.",
+            LanguageMirroringService.CzechLocale =>
+                "Bezpečnostní brána zablokovala uložení tréninkového plánu (chyběla analýza deníku či zdravotního profilu nebo byly překročeny bezpečné limity zátěže). Plán nebyl uložen; konzultujte prosím úpravu cvičení s lékařem nebo fyzioterapeutem.",
+            _ =>
+                "Mechanical trainer safety verification blocked the proposed workout routine (missing mandatory diary/medical checks or unsafe loading parameters). No routine was saved; please review exercise modifications with a qualified clinician or physical therapist.",
+        };
+
+        return new PersonalTrainerTurnResultDto(
+            DetectedLocale: locale,
+            CoachingMessageLocalized: fallbackMessage,
+            VerifiedRoutineProposal: null,
+            SavedRoutine: null,
+            LoggedWorkout: logged,
+            SafetyVerdict: failedVerdict,
+            ExertionalRedFlags: redFlags,
+            DisclaimerText: SafetyDisclaimers.GetPersonalTrainerDisclaimer(locale, currentAge.IsPediatric),
+            UsedDeterministicSafeFallback: true,
+            VerifierRevisionAttempts: 1);
+    }
+
+    [LoggerMessage(EventId = 4301, Level = LogLevel.Warning, Message = "Exertional red-flag immediate stop triggered ({TriggerCount} codes) for locale '{Locale}'; 0 WorkoutDays emitted.")]
+    private static partial void LogExertionalRedFlagStop(ILogger logger, int triggerCount, string locale);
+
+    [LoggerMessage(EventId = 4302, Level = LogLevel.Information, Message = "PersonalTrainerSafetyGate blocked initial routine draft ({DefectCount} defects); executing bounded 1-pass revision.")]
+    private static partial void LogTrainerRevisionTriggered(ILogger logger, int defectCount);
+
+    [LoggerMessage(EventId = 4303, Level = LogLevel.Warning, Message = "PersonalTrainerSafetyGate blocked revised routine draft ({DefectCount} defects); suppressing SaveTrainingRoutineAsync.")]
+    private static partial void LogTrainerSafeFallback(ILogger logger, int defectCount);
+}

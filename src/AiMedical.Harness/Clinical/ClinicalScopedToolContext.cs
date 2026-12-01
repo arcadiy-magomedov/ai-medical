@@ -1,0 +1,32 @@
+using AiMedical.Domain.Clinical;
+using AiMedical.Domain.Ports;
+using AiMedical.Grounding.Security;
+using AiMedical.Harness.Security;
+
+namespace AiMedical.Harness.Clinical;
+
+/// <summary>
+/// Patient-pinned execution context captured in C# closures by <see cref="ClinicalScopedToolFactory"/> so zero
+/// <c>userId</c> or <c>patientId</c> parameters are ever exposed on any <c>AIFunction</c> tool schema.
+/// </summary>
+/// <param name="Scope">Verified patient-pinned clinical repository scope.</param>
+/// <param name="Ledger">In-turn provenance and record ledger.</param>
+/// <param name="EvidenceProvider">PHI-firewalled biomedical evidence provider.</param>
+/// <param name="PhiFirewall">Outbound PHI query firewall.</param>
+/// <param name="PiiScrubber">Pre-inference civil PII scrubber.</param>
+/// <param name="KnownPatientNames">Blocklisted patient display/legal names and aliases.</param>
+/// <param name="TimeProvider">Deterministic clock source.</param>
+public sealed record ClinicalScopedToolContext(
+    IPatientClinicalScope Scope,
+    ClinicalTurnLedger Ledger,
+    IBiomedicalEvidenceProvider EvidenceProvider,
+    IOutboundPhiQueryFirewall PhiFirewall,
+    LlmPromptPiiScrubber PiiScrubber,
+    IReadOnlySet<string> KnownPatientNames,
+    TimeProvider TimeProvider)
+{
+    /// <summary>
+    /// Gets or initializes the optional multilingual LOINC and RxNorm ontology lookup catalog.
+    /// </summary>
+    public ILoincRxNormCatalog? OntologyCatalog { get; init; }
+}
