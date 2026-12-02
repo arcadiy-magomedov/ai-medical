@@ -22,15 +22,40 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Run Gitleaks with .gitleaks.toml
-        uses: gitleaks/gitleaks-action@v2
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GITLEAKS_CONFIG: .gitleaks.toml
-
       - name: Run PowerShell PHI & Secret Guard
         shell: pwsh
         run: ./eng/scripts/verify-repo-guards.ps1
+
+      - name: Run Gitleaks with .gitleaks.toml
+        run: |
+          set -euo pipefail
+          GITLEAKS_DIR="${GITHUB_WORKSPACE}/artifacts/gitleaks"
+          rm -rf "${GITLEAKS_DIR}"
+          mkdir -p "${GITLEAKS_DIR}"
+          curl -fsSL --retry 3 --retry-delay 2 \
+            -o "${GITLEAKS_DIR}/gitleaks_8.24.3_linux_x64.tar.gz" \
+            "https://github.com/gitleaks/gitleaks/releases/download/v8.24.3/gitleaks_8.24.3_linux_x64.tar.gz"
+          curl -fsSL --retry 3 --retry-delay 2 \
+            -o "${GITLEAKS_DIR}/gitleaks_8.24.3_checksums.txt" \
+            "https://github.com/gitleaks/gitleaks/releases/download/v8.24.3/gitleaks_8.24.3_checksums.txt"
+          (
+            cd "${GITLEAKS_DIR}"
+            grep -F "  gitleaks_8.24.3_linux_x64.tar.gz" gitleaks_8.24.3_checksums.txt
+            sha256sum -c --ignore-missing gitleaks_8.24.3_checksums.txt
+            tar -xzf gitleaks_8.24.3_linux_x64.tar.gz
+          )
+          chmod 0755 "${GITLEAKS_DIR}/gitleaks"
+          export PATH="${GITLEAKS_DIR}:${PATH}"
+
+          gitleaks version
+          gitleaks git --redact --config .gitleaks.toml --report-format sarif --report-path gitleaks-results.sarif -v .
+
+      - name: Upload Gitleaks SARIF report
+        if: always() && hashFiles('gitleaks-results.sarif') != ''
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: gitleaks-results.sarif
+          category: gitleaks
 
   codeql:
     name: CodeQL C# SAST

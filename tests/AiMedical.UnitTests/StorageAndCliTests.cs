@@ -548,6 +548,7 @@ public sealed class StorageAndCliTests : IDisposable
 
         using RecordingHttpMessageHandler healthyHandler = CreateHealthyDoctorHttpHandler();
         Assert.Equal(0, await RunCliDoctorAsync(baseEnv, healthyHandler, credential: null).ConfigureAwait(true));
+        await VerifyUnixInitializedVaultAclFailClosedAsync(cliVault, baseEnv, healthyHandler).ConfigureAwait(true);
 
         var openAiEnv = new Dictionary<string, string?>(baseEnv, StringComparer.OrdinalIgnoreCase)
         {
@@ -574,6 +575,36 @@ public sealed class StorageAndCliTests : IDisposable
         Assert.All(okCredential.RequestedContexts, ctx => Assert.Equal(["https://ai.azure.com/.default"], ctx.Scopes));
 
         await VerifyDoctorFailuresAndRedactionAsync(foundryEnv, openAiEnv, healthyHandler).ConfigureAwait(true);
+    }
+
+    private async Task VerifyUnixInitializedVaultAclFailClosedAsync(
+        string cliVault,
+        IReadOnlyDictionary<string, string?> baseEnv,
+        RecordingHttpMessageHandler healthyHandler)
+    {
+        if (OperatingSystem.IsLinux() || OperatingSystem.IsMacOS())
+        {
+            const UnixFileMode ownerOnlyMode = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
+            const UnixFileMode permissionBitsMask =
+                ownerOnlyMode |
+                UnixFileMode.GroupRead | UnixFileMode.GroupWrite | UnixFileMode.GroupExecute |
+                UnixFileMode.OtherRead | UnixFileMode.OtherWrite | UnixFileMode.OtherExecute;
+
+            Assert.Equal(ownerOnlyMode, File.GetUnixFileMode(cliVault) & permissionBitsMask);
+
+            File.SetUnixFileMode(
+                cliVault,
+                UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute | UnixFileMode.GroupRead | UnixFileMode.GroupExecute);
+            using var insecureOut = new StringWriter();
+            using var insecureErr = new StringWriter();
+            int widenedExit = await CliApplication.RunAsync(["doctor"], insecureOut, insecureErr, baseEnv, _workspace.Clock, healthyHandler).ConfigureAwait(false);
+            Assert.Equal(7, widenedExit);
+            Assert.Contains("FAIL", insecureOut.ToString(), StringComparison.Ordinal);
+            Assert.NotEqual(ownerOnlyMode, File.GetUnixFileMode(cliVault) & permissionBitsMask);
+
+            File.SetUnixFileMode(cliVault, ownerOnlyMode);
+            Assert.Equal(0, await RunCliDoctorAsync(baseEnv, healthyHandler, credential: null).ConfigureAwait(false));
+        }
     }
 
     [SuppressMessage("Minor Code Smell", "S1075:URIs should not be hardcoded", Justification = "Synthetic loopback test endpoint.")]
@@ -820,7 +851,13 @@ public sealed class StorageAndCliTests : IDisposable
         const string hexKeySecret = "deadbeefcafebabe0123456789abcdef0123456789abcdef0123456789abcdef";
         const string apimSecret = "TEST_REDACTED_APIM_SUBSCRIPTION_SECRET_VALUE";
         const string envMasterKeySecret = "TEST_REDACTED_ENV_MASTERKEY_BASE64_VALUE==";
-        const string configuredMasterKeySecret = "VGVzdENvbmZpZ3VyZWRNYXN0ZXJLZXlTZWNyZXRValhZPQ==";
+        Span<byte> syntheticKeyBytes = stackalloc byte[VaultKeyManager.KeySizeBytes];
+        for (int i = 0; i < syntheticKeyBytes.Length; i++)
+        {
+            syntheticKeyBytes[i] = (byte)(0xA0 + i);
+        }
+
+        string dynamicTestMasterKeyBase64 = Convert.ToBase64String(syntheticKeyBytes);
 
         var tgOptions = new TelegramOptions
         {
@@ -832,22 +869,22 @@ public sealed class StorageAndCliTests : IDisposable
             ApiKey = TestConstants.RedactedApiKeyPlaceholder,
             VerifierApiKey = TestConstants.RedactedVerifierKeyPlaceholder,
         };
-        var redactor = new BotSecretRedactor(tgOptions, infOptions, [configuredMasterKeySecret]);
+        var redactor = new BotSecretRedactor(tgOptions, infOptions, [dynamicTestMasterKeyBase64]);
 
         string rawDiagnostic =
             $"Conn='Data Source=medical.db;Password=x'{hexKeySecret}';' " +
             $"Header ocp-apim-subscription-key: {apimSecret} " +
             $"Query ocp-apim-subscription-key={apimSecret} " +
             $"Env AIMED__MASTERKEYBASE64={envMasterKeySecret} " +
-            $"Literal={Uri.EscapeDataString(configuredMasterKeySecret)}";
+            $"Literal={Uri.EscapeDataString(dynamicTestMasterKeyBase64)}";
 
         string scrubbed = redactor.Redact(rawDiagnostic);
-        AssertContainsNoRawSecrets(scrubbed, hexKeySecret, apimSecret, envMasterKeySecret, configuredMasterKeySecret);
+        AssertContainsNoRawSecrets(scrubbed, hexKeySecret, apimSecret, envMasterKeySecret, dynamicTestMasterKeyBase64);
         Assert.Contains("Password=[REDACTED]", scrubbed, StringComparison.Ordinal);
         Assert.Contains("ocp-apim-subscription-key=[REDACTED]", scrubbed, StringComparison.Ordinal);
         Assert.Contains("AIMED__MASTERKEYBASE64=[REDACTED]", scrubbed, StringComparison.Ordinal);
 
-        VerifyRedactingLoggerProviderPipeline(redactor, rawDiagnostic, hexKeySecret, apimSecret, envMasterKeySecret, configuredMasterKeySecret);
+        VerifyRedactingLoggerProviderPipeline(redactor, rawDiagnostic, hexKeySecret, apimSecret, envMasterKeySecret, dynamicTestMasterKeyBase64);
     }
 
     [Fact]
@@ -959,7 +996,7 @@ public sealed class StorageAndCliTests : IDisposable
         string hexKeySecret,
         string apimSecret,
         string envMasterKeySecret,
-        string configuredMasterKeySecret)
+        string dynamicTestMasterKeyBase64)
     {
         using var innerSink = new RecordingLoggerProvider();
         var services = new ServiceCollection();
@@ -973,7 +1010,7 @@ public sealed class StorageAndCliTests : IDisposable
         var secretEx = new InvalidOperationException(
             $"Inner Password=x'{hexKeySecret}' ocp-apim-subscription-key={apimSecret} AIMED__MASTERKEYBASE64={envMasterKeySecret}");
 
-        using (logger.BeginScope($"Scope Password=x'{hexKeySecret}' AIMED__MASTERKEYBASE64={configuredMasterKeySecret}"))
+        using (logger.BeginScope($"Scope Password=x'{hexKeySecret}' AIMED__MASTERKEYBASE64={dynamicTestMasterKeyBase64}"))
         {
             logger.Log(
                 LogLevel.Error,
@@ -984,11 +1021,11 @@ public sealed class StorageAndCliTests : IDisposable
         }
 
         CapturedLogEntry entry = Assert.Single(innerSink.Entries);
-        AssertContainsNoRawSecrets(entry.Message, hexKeySecret, apimSecret, envMasterKeySecret, configuredMasterKeySecret);
+        AssertContainsNoRawSecrets(entry.Message, hexKeySecret, apimSecret, envMasterKeySecret, dynamicTestMasterKeyBase64);
         Assert.NotNull(entry.Exception);
-        AssertContainsNoRawSecrets(entry.Exception.Message, hexKeySecret, apimSecret, envMasterKeySecret, configuredMasterKeySecret);
+        AssertContainsNoRawSecrets(entry.Exception.Message, hexKeySecret, apimSecret, envMasterKeySecret, dynamicTestMasterKeyBase64);
         string joinedScopes = string.Join(" | ", entry.Scopes);
-        AssertContainsNoRawSecrets(joinedScopes, hexKeySecret, apimSecret, envMasterKeySecret, configuredMasterKeySecret);
+        AssertContainsNoRawSecrets(joinedScopes, hexKeySecret, apimSecret, envMasterKeySecret, dynamicTestMasterKeyBase64);
     }
 
     private static void AssertContainsNoRawSecrets(string actual, params string[] forbiddenSecrets)

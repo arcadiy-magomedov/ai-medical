@@ -146,15 +146,21 @@ internal static partial class CliDoctorRunner
 
             if (Directory.Exists(canonicalDataRoot))
             {
-                string? aclViolation = InspectExistingDirectoryAclViolation(canonicalDataRoot);
-                if (aclViolation is not null)
+                bool isInitializedVault = IsInitializedVaultDirectory(canonicalDataRoot);
+                if (!isInitializedVault && !Directory.EnumerateFileSystemEntries(canonicalDataRoot).Any())
                 {
-                    return new DoctorCheckItemDto("storage.dataroot", FailStatus, redactor.Redact(aclViolation));
+                    VaultKeyManager.EnsureSecureDirectoryExists(canonicalDataRoot);
                 }
             }
             else
             {
                 VaultKeyManager.EnsureSecureDirectoryExists(canonicalDataRoot);
+            }
+
+            string? aclViolation = InspectExistingDirectoryAclViolation(canonicalDataRoot);
+            if (aclViolation is not null)
+            {
+                return new DoctorCheckItemDto("storage.dataroot", FailStatus, redactor.Redact(aclViolation));
             }
 
             VaultKeyManager.EnsureSecureDirectoryExists(Path.Combine(canonicalDataRoot, "keys"));
@@ -235,8 +241,7 @@ internal static partial class CliDoctorRunner
             }
         }
 
-        bool isInitializedVault = File.Exists(Path.Combine(canonicalDataRoot, VaultKeyManager.MasterKeyFileName))
-            || File.Exists(Path.Combine(canonicalDataRoot, "control.db"));
+        bool isInitializedVault = IsInitializedVaultDirectory(canonicalDataRoot);
         if (isInitializedVault && !security.AreAccessRulesProtected)
         {
             return $"Initialized DataRoot '{canonicalDataRoot}' does not have ACL inheritance protection enabled.";
@@ -244,6 +249,12 @@ internal static partial class CliDoctorRunner
 
         return null;
     }
+
+    private static bool IsInitializedVaultDirectory(string canonicalDataRoot) =>
+        File.Exists(Path.Combine(canonicalDataRoot, VaultKeyManager.MasterKeyFileName))
+        || File.Exists(Path.Combine(canonicalDataRoot, "control.db"))
+        || Directory.Exists(Path.Combine(canonicalDataRoot, "keys"))
+        || Directory.Exists(Path.Combine(canonicalDataRoot, "users"));
 
     private static void ProbeDirectoryWritability(string canonicalDataRoot)
     {

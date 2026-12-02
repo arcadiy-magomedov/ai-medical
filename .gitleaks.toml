@@ -61,12 +61,16 @@ regex = '''(?i)(?:rodn[eé]\s*[cč][ií]slo|\br[cč]\s*[:=]|[cč][ií]slo\s*poji
 tags = ["phi", "identifier"]
 
 [allowlist]
-description = "Allow synthetic test fixtures and placeholder documentation examples (serial /0000 is never issued in Czech civil registry)"
+description = "Allow synthetic test fixtures, Squad secret-handling documentation templates, MSBuild artifacts, and placeholder examples (serial /0000 is never issued in Czech civil registry)"
 paths = [
   '''^tests/fixtures/synthetic/''',
-  '''^\.gitleaks\.toml$'''
+  '''^\.gitleaks\.toml$''',
+  '''^\.github/skills/secret-handling/SKILL\.md$''',
+  '''^\.squad/templates/skills/secret-handling/SKILL\.md$''',
+  '''^artifacts/(?:bin|obj|test|publish|gitleaks)/'''
 ]
 regexes = [
   '''000000000:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA''',
-  '''\b[0-9]{6}\s*/\s*0000\b'''
+  '''\b[0-9]{6}\s*/\s*0000\b''',
+  '''^VGVzdENvbmZpZ3VyZWRNYXN0ZXJLZXlTZWNyZXRValhZPQ==$'''
 ]
