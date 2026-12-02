@@ -17,7 +17,7 @@
     <PackageVersion Include="Microsoft.Extensions.Logging.Abstractions" Version="10.0.15" />
     <PackageVersion Include="SQLitePCLRaw.bundle_e_sqlcipher" Version="2.1.11" />
     <PackageVersion Include="System.CommandLine" Version="3.0.0" />
-    <PackageVersion Include="Telegram.Bot" Version="22.10.5" />
+    <PackageVersion Include="Telegram.Bot" Version="22.10.5.1" />
   </ItemGroup>
 
   <ItemGroup Label="Testing &amp; Architecture Verification">
