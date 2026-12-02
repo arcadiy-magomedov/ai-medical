@@ -13,7 +13,7 @@ public sealed record TopicPatientRouteRecord
     /// <param name="routeId">Canonical UUIDv7 route identifier.</param>
     /// <param name="userId">Owning account UUIDv7 identifier.</param>
     /// <param name="telegramChatId">Positive private Telegram chat ID.</param>
-    /// <param name="messageThreadId">Normalized thread ID (<c>0</c> exclusively for <c>Self</c> <see cref="TopicPurpose.Clinical"/>; <c>&gt; 0</c> for all <see cref="TopicPurpose.PersonalTrainer"/> and dependant <see cref="TopicPurpose.Clinical"/> Forum Topics).</param>
+    /// <param name="messageThreadId">Normalized thread ID (<c>&gt; 0</c> for dedicated Forum Topics including Generalist, dependants, and Personal Trainer; <c>0</c> permitted only for legacy <c>Self</c> <see cref="TopicPurpose.Clinical"/> routes).</param>
     /// <param name="patientId">Target patient UUIDv7 identifier.</param>
     /// <param name="topicPurpose">Bound capability purpose (<see cref="TopicPurpose.Clinical"/> or <see cref="TopicPurpose.PersonalTrainer"/>).</param>
     /// <param name="routeStatus">Current route lifecycle status.</param>
@@ -75,7 +75,7 @@ public sealed record TopicPatientRouteRecord
     public long TelegramChatId { get; }
 
     /// <summary>
-    /// Gets the normalized Telegram message thread ID (<c>0</c> for General clinical <c>Self</c>; <c>&gt; 0</c> for Forum Topics).
+    /// Gets the normalized Telegram message thread ID (<c>&gt; 0</c> for dedicated Forum Topics; <c>0</c> for legacy General clinical <c>Self</c> routes).
     /// </summary>
     public int MessageThreadId { get; }
 
@@ -105,7 +105,7 @@ public sealed record TopicPatientRouteRecord
     public DateTimeOffset UpdatedAtUtc { get; }
 
     /// <summary>
-    /// Validates <paramref name="messageThreadId"/> against <paramref name="topicPurpose"/> (enforcing <c>messageThreadId &gt; 0</c> for all <see cref="TopicPurpose.PersonalTrainer"/> routes).
+    /// Validates <paramref name="messageThreadId"/> against <paramref name="topicPurpose"/> (enforcing <c>messageThreadId &gt; 0</c> for all non-clinical specialist routes such as <see cref="TopicPurpose.PersonalTrainer"/>).
     /// </summary>
     /// <param name="messageThreadId">The candidate normalized Telegram message thread ID.</param>
     /// <param name="topicPurpose">The target topic capability purpose.</param>
@@ -113,18 +113,18 @@ public sealed record TopicPatientRouteRecord
     {
         ArgumentOutOfRangeException.ThrowIfNegative(messageThreadId);
 
-        if (topicPurpose == TopicPurpose.PersonalTrainer && messageThreadId == 0)
+        if (topicPurpose != TopicPurpose.Clinical && messageThreadId == 0)
         {
             throw new ArgumentException(
-                "PersonalTrainer routes must bind to a dedicated Forum Topic with MessageThreadId > 0 (General thread 0 is reserved exclusively for Self Clinical).",
+                $"Specialist '{topicPurpose}' routes must bind to a dedicated Forum Topic with MessageThreadId > 0.",
                 nameof(messageThreadId));
         }
     }
 
     /// <summary>
     /// Validates <paramref name="messageThreadId"/> against both <paramref name="topicPurpose"/> and <paramref name="relationship"/>:
-    /// <c>MessageThreadId == 0</c> is valid exclusively for <see cref="TopicPurpose.Clinical"/> + <see cref="PatientRelationship.Self"/>,
-    /// while <c>MessageThreadId &gt; 0</c> is required for all <see cref="TopicPurpose.PersonalTrainer"/> and dependant <see cref="TopicPurpose.Clinical"/> routes.
+    /// <see cref="TopicPurpose.Clinical"/> + <see cref="PatientRelationship.Self"/> binds to a dedicated Generalist Forum Topic (<c>MessageThreadId &gt; 0</c>) or legacy root thread (<c>MessageThreadId == 0</c>),
+    /// while <c>MessageThreadId &gt; 0</c> is strictly required for all non-clinical specialist routes (such as <see cref="TopicPurpose.PersonalTrainer"/>) and all dependant <see cref="TopicPurpose.Clinical"/> routes.
     /// </summary>
     /// <param name="messageThreadId">The candidate normalized Telegram message thread ID.</param>
     /// <param name="topicPurpose">The target topic capability purpose.</param>
@@ -138,20 +138,13 @@ public sealed record TopicPatientRouteRecord
 
         if (relationship == PatientRelationship.Self && topicPurpose == TopicPurpose.Clinical)
         {
-            if (messageThreadId != 0)
-            {
-                throw new ArgumentException(
-                    "Primary Self Clinical route must bind exclusively to General thread MessageThreadId == 0.",
-                    nameof(messageThreadId));
-            }
-
             return;
         }
 
         if (messageThreadId <= 0)
         {
             throw new ArgumentException(
-                "Dependant Clinical routes and all PersonalTrainer routes require a dedicated Forum Topic with MessageThreadId > 0.",
+                "Dependant Clinical routes and all specialist persona routes require a dedicated Forum Topic with MessageThreadId > 0.",
                 nameof(messageThreadId));
         }
     }

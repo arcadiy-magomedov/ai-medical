@@ -233,7 +233,12 @@ internal sealed partial class TelegramPollingBackgroundService : BackgroundServi
     {
         if (ex is TelegramTransportException { StatusCode: 401 } unauthorized)
         {
-            LogUnauthorizedCircuitBreaker(_logger, _redactor.RedactException(unauthorized));
+            if (_logger.IsEnabled(LogLevel.Critical))
+            {
+                string redactedError = _redactor.RedactException(unauthorized);
+                LogUnauthorizedCircuitBreaker(_logger, redactedError);
+            }
+
             return DelaySafelyAsync(_unauthorizedCircuitSleep, stoppingToken);
         }
 
@@ -282,7 +287,12 @@ internal sealed partial class TelegramPollingBackgroundService : BackgroundServi
             }
             catch (TelegramTransportException ex) when (ex.StatusCode == 401)
             {
-                LogUnauthorizedCircuitBreaker(_logger, _redactor.RedactException(ex));
+                if (_logger.IsEnabled(LogLevel.Critical))
+                {
+                    string redactedError = _redactor.RedactException(ex);
+                    LogUnauthorizedCircuitBreaker(_logger, redactedError);
+                }
+
                 return false;
             }
             catch (TelegramTransportException ex)

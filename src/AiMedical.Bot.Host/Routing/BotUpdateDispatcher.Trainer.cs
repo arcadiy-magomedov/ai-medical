@@ -88,10 +88,35 @@ internal sealed partial class BotUpdateDispatcher
             nowUtc,
             ct).ConfigureAwait(false);
 
-        SqliteTrainerPatientScope trainerScope = CreateTrainerScope(
+        await SendAndPinTrainerWelcomeCardAsync(
+            update.ChatId,
             account.UserId,
             activePatient,
-            update.ChatId,
+            trainerThreadId,
+            pinMessage: createdNewTopic,
+            detectedLocale,
+            ct).ConfigureAwait(false);
+
+        if (update.MessageThreadId != trainerThreadId)
+        {
+            await SendTrainerTopicPointerReplyAsync(update.ChatId, update.MessageThreadId, topicTitle, trainerThreadId, detectedLocale, ct)
+                .ConfigureAwait(false);
+        }
+    }
+
+    private async Task SendAndPinTrainerWelcomeCardAsync(
+        long chatId,
+        Guid userId,
+        PatientProfile activePatient,
+        int trainerThreadId,
+        bool pinMessage,
+        string detectedLocale,
+        CancellationToken ct)
+    {
+        SqliteTrainerPatientScope trainerScope = CreateTrainerScope(
+            userId,
+            activePatient,
+            chatId,
             trainerThreadId,
             detectedLocale);
 
@@ -100,22 +125,16 @@ internal sealed partial class BotUpdateDispatcher
         string statusCard = FormatTrainerWelcomeOrStatusCard(activePatient, age, activeGoal, detectedLocale);
 
         int sentId = await _transport.SendTextMessageAsync(
-            chatId: update.ChatId,
+            chatId: chatId,
             messageThreadId: trainerThreadId,
             text: statusCard,
             inlineKeyboard: [[new BotInlineButton(SetGoalButtonLabel(detectedLocale), "tgoal:start")]],
             protectContent: true,
             ct: ct).ConfigureAwait(false);
 
-        if (createdNewTopic)
+        if (pinMessage)
         {
-            await _transport.PinChatMessageIfPossibleAsync(update.ChatId, sentId, ct).ConfigureAwait(false);
-        }
-
-        if (update.MessageThreadId != trainerThreadId)
-        {
-            await SendTrainerTopicPointerReplyAsync(update.ChatId, update.MessageThreadId, topicTitle, trainerThreadId, detectedLocale, ct)
-                .ConfigureAwait(false);
+            await _transport.PinChatMessageIfPossibleAsync(chatId, sentId, ct).ConfigureAwait(false);
         }
     }
 

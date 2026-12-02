@@ -311,26 +311,8 @@ internal sealed partial class BotUpdateDispatcher : IBotUpdateDispatcher, IDispo
         }
 
         string trimmedText = update.Text?.Trim() ?? string.Empty;
-        if (IsCommandMatch(trimmedText, "/cancel"))
+        if (await TryDispatchGlobalCommandOrWizardAsync(update, account, detectedLocale, trimmedText, nowUtc, ct).ConfigureAwait(false))
         {
-            await HandleCancelCommandAsync(update, detectedLocale, ct).ConfigureAwait(false);
-            return;
-        }
-
-        if (await TryHandleActiveThreadWizardReplyAsync(update, account, detectedLocale, trimmedText, nowUtc, ct).ConfigureAwait(false))
-        {
-            return;
-        }
-
-        if (IsCommandMatch(trimmedText, "/patients"))
-        {
-            await HandlePatientsListCommandAsync(update, account, detectedLocale, nowUtc, ct).ConfigureAwait(false);
-            return;
-        }
-
-        if (StartsWithCommand(trimmedText, "/dependant"))
-        {
-            await HandleDependantCommandAsync(update, account, detectedLocale, trimmedText, nowUtc, ct).ConfigureAwait(false);
             return;
         }
 
@@ -340,12 +322,53 @@ internal sealed partial class BotUpdateDispatcher : IBotUpdateDispatcher, IDispo
 
         if (activeRoute is null || activeRoute.UserId != account.UserId)
         {
-            await HandleUnmappedTopicAsync(update, account, detectedLocale, nowUtc, ct).ConfigureAwait(false);
+            await HandleUnmappedThreadFallbackAsync(update, account, detectedLocale, trimmedText, nowUtc, ct).ConfigureAwait(false);
             return;
         }
 
         await DispatchRoutedTopicTurnAsync(update, senderUserId, account, activeRoute, detectedLocale, trimmedText, nowUtc, ct)
             .ConfigureAwait(false);
+    }
+
+    private async Task<bool> TryDispatchGlobalCommandOrWizardAsync(
+        BotInboundUpdate update,
+        AccountRecord account,
+        string detectedLocale,
+        string trimmedText,
+        DateTimeOffset nowUtc,
+        CancellationToken ct)
+    {
+        if (IsCommandMatch(trimmedText, "/cancel"))
+        {
+            await HandleCancelCommandAsync(update, detectedLocale, ct).ConfigureAwait(false);
+            return true;
+        }
+
+        if (await TryHandleActiveThreadWizardReplyAsync(update, account, detectedLocale, trimmedText, nowUtc, ct).ConfigureAwait(false))
+        {
+            return true;
+        }
+
+        if (IsCommandMatch(trimmedText, "/patients"))
+        {
+            await HandlePatientsListCommandAsync(update, account, detectedLocale, nowUtc, ct).ConfigureAwait(false);
+            return true;
+        }
+
+        if (IsCommandMatch(trimmedText, "/topics")
+            || (update.MessageThreadId == 0 && IsCommandMatch(trimmedText, "/start")))
+        {
+            await HandleEnsureSpecialistTopicsCommandAsync(update, account, detectedLocale, nowUtc, ct).ConfigureAwait(false);
+            return true;
+        }
+
+        if (StartsWithCommand(trimmedText, "/dependant"))
+        {
+            await HandleDependantCommandAsync(update, account, detectedLocale, trimmedText, nowUtc, ct).ConfigureAwait(false);
+            return true;
+        }
+
+        return false;
     }
 
     private async Task DispatchRoutedTopicTurnAsync(

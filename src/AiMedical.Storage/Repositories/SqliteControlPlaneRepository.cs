@@ -326,6 +326,11 @@ public sealed class SqliteControlPlaneRepository : IControlPlaneRepository
             throw new ArgumentException("TelegramChatId must be positive and PreferredLanguageTag must not be blank.", nameof(request));
         }
 
+        TopicPatientRouteRecord.ValidateThreadAssignment(
+            request.ClinicalMessageThreadId,
+            TopicPurpose.Clinical,
+            PatientRelationship.Self);
+
         string activatedAtIso = SqliteValueCodec.FormatUtc(request.ActivatedAtUtc);
         string preferredLang = request.PreferredLanguageTag.Trim();
 
@@ -405,7 +410,7 @@ public sealed class SqliteControlPlaneRepository : IControlPlaneRepository
             canonicalRouteId,
             canonicalUserId,
             request.TelegramChatId,
-            messageThreadId: 0,
+            messageThreadId: request.ClinicalMessageThreadId,
             canonicalPatientId,
             wirePurpose: "clinical",
             activatedAtIso,
@@ -422,7 +427,7 @@ public sealed class SqliteControlPlaneRepository : IControlPlaneRepository
                 ActorKind: SecurityAuditActorKind.TelegramUser,
                 UserId: request.UserId,
                 TelegramChatId: request.TelegramChatId,
-                MessageThreadId: 0,
+                MessageThreadId: request.ClinicalMessageThreadId,
                 PatientId: request.SelfPatientId),
             ct).ConfigureAwait(false);
     }

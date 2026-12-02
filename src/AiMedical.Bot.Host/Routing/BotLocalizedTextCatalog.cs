@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Text;
 using AiMedical.Domain.Clinical;
 using AiMedical.Domain.Primitives;
 using AiMedical.Domain.Training;
@@ -66,26 +67,87 @@ internal static class BotLocalizedTextCatalog
     public static string OnboardingCompletedMessage(
         string locale,
         PatientProfile selfProfile,
-        ExactClinicalAge age)
+        ExactClinicalAge age,
+        int generalistThreadId = 0)
     {
         string normalized = LanguageMirroringService.NormalizeLocale(locale);
         string disclaimer = SafetyDisclaimers.GetClinicalDisclaimer(normalized, age.IsPediatric);
+        string threadText = generalistThreadId.ToString(CultureInfo.InvariantCulture);
 
         return normalized switch
         {
             LanguageMirroringService.RussianLocale =>
-                $"✅ Профиль активирован: 👤 {selfProfile.DisplayName} ({age.Years} г. · основной клинический чат #0).\n\n" +
+                $"✅ Профиль активирован: 🩺 Терапевт (Generalist) — {selfProfile.DisplayName} ({age.Years} г. · тема #{threadText}).\n\n" +
                 $"🔒 Напоминание о приватности Telegram: включите таймер автоудаления сообщений (24 ч – 7 дней), отключите предпросмотр уведомлений на экране блокировки и автосохранение в галерею.\n\n" +
-                $"Команды: /whoami, /patients, /dependant add, /chart, /trainer start.\n\n{disclaimer}",
+                $"Команды: /whoami, /topics, /patients, /dependant add, /chart, /trainer start.\n\n{disclaimer}",
             LanguageMirroringService.CzechLocale =>
-                $"✅ Profil aktivován: 👤 {selfProfile.DisplayName} ({age.Years} let · hlavní klinické vlákno #0).\n\n" +
+                $"✅ Profil aktivován: 🩺 Praktický lékař (Generalist) — {selfProfile.DisplayName} ({age.Years} let · vlákno #{threadText}).\n\n" +
                 $"🔒 Doporučení pro soukromí v Telegramu: zapněte automatické mazání zpráv (24 h – 7 dní), vypněte náhledy oznámení na zamčené obrazovce a ukládání do galerie.\n\n" +
-                $"Příkazy: /whoami, /patients, /dependant add, /chart, /trainer start.\n\n{disclaimer}",
+                $"Příkazy: /whoami, /topics, /patients, /dependant add, /chart, /trainer start.\n\n{disclaimer}",
             _ =>
-                $"✅ Profile activated: 👤 {selfProfile.DisplayName} ({age.Years}y · General Clinical thread #0).\n\n" +
+                $"✅ Profile activated: 🩺 Generalist — {selfProfile.DisplayName} ({age.Years}y · topic #{threadText}).\n\n" +
                 $"🔒 Telegram Privacy & Auto-Delete Reminder: enable a 24h–7d chat auto-delete timer, disable lock-screen message previews, and turn off save-to-gallery.\n\n" +
-                $"Commands: /whoami, /patients, /dependant add, /chart, /trainer start.\n\n{disclaimer}",
+                $"Commands: /whoami, /topics, /patients, /dependant add, /chart, /trainer start.\n\n{disclaimer}",
         };
+    }
+
+    public static string SpecialistTopicsReadyMessage(
+        string locale,
+        IReadOnlyList<(string Title, int ThreadId)> topics)
+    {
+        string normalized = LanguageMirroringService.NormalizeLocale(locale);
+        string header = normalized switch
+        {
+            LanguageMirroringService.RussianLocale => "✅ Выделенные темы специалистов готовы:",
+            LanguageMirroringService.CzechLocale => "✅ Vyhrazená vlákna specialistů jsou připravena:",
+            _ => "✅ Your dedicated specialist threads are ready:",
+        };
+        string footer = normalized switch
+        {
+            LanguageMirroringService.RussianLocale => "Откройте нужную тему выше, чтобы общаться с выбранным специалистом. Команды: /topics, /patients, /dependant add.",
+            LanguageMirroringService.CzechLocale => "Otevřete vybrané vlákno výše pro komunikaci s daným specialistou. Příkazy: /topics, /patients, /dependant add.",
+            _ => "Open any thread above to chat with that specialist. Use /topics, /patients, or /dependant add at any time.",
+        };
+
+        return FormatTopicDirectoryMessage(header, topics, footer);
+    }
+
+    public static string RootThreadSpecialistHubMessage(
+        string locale,
+        IReadOnlyList<(string Title, int ThreadId)> topics)
+    {
+        string normalized = LanguageMirroringService.NormalizeLocale(locale);
+        string header = normalized switch
+        {
+            LanguageMirroringService.RussianLocale => "🧭 Каждый специалист работает в собственной отдельной теме (сообщения в корневом чате не обрабатываются):",
+            LanguageMirroringService.CzechLocale => "🧭 Každý specialista má vlastní vyhrazené vlákno (zprávy v kořenovém chatu se nezpracovávají):",
+            _ => "🧭 Each specialist runs in its own dedicated thread (messages in the root chat are not processed):",
+        };
+        string footer = normalized switch
+        {
+            LanguageMirroringService.RussianLocale => "Перейдите в одну из тем выше, либо отправьте /topics для проверки тем или /dependant add для добавления члена семьи.",
+            LanguageMirroringService.CzechLocale => "Přejděte do některého z vláken výše, nebo pošlete /topics pro jejich kontrolu či /dependant add pro přidání člena domácnosti.",
+            _ => "Open one of the threads above, or send /topics to refresh specialist threads or /dependant add to add a family member.",
+        };
+
+        return FormatTopicDirectoryMessage(header, topics, footer);
+    }
+
+    private static string FormatTopicDirectoryMessage(
+        string header,
+        IReadOnlyList<(string Title, int ThreadId)> topics,
+        string footer)
+    {
+        StringBuilder sb = new();
+        sb.AppendLine(header);
+        foreach ((string title, int threadId) in topics)
+        {
+            sb.AppendLine(CultureInfo.InvariantCulture, $"• {title} (#{threadId})");
+        }
+
+        sb.AppendLine();
+        sb.Append(footer);
+        return sb.ToString();
     }
 
     public static string FormatPatientContextHeader(
@@ -111,6 +173,9 @@ internal static class BotLocalizedTextCatalog
         string pedBadge = age.IsPediatric ? $" · {SafetyDisclaimers.GetPediatricBadge(normalized)}" : string.Empty;
         return $"{icon} {patient.DisplayName} ({patient.Relationship} · {age.Years}y · {patient.SexAtBirth}{pedBadge})";
     }
+
+    public static string FormatGeneralistTopicTitle(string displayName) =>
+        $"🩺 Generalist — {displayName}";
 
     public static string FormatDependantTopicTitle(string displayName, bool isPediatric) =>
         isPediatric
@@ -145,13 +210,13 @@ internal static class BotLocalizedTextCatalog
         {
             LanguageMirroringService.RussianLocale => isSelfGeneral
                 ? $"🚫 Загрузка медицинских PDF и снимков в теме Персонального тренера запрещена (файл не скачан и не сохранён). Пожалуйста, отправьте медицинские документы для {patientDisplayName} в основной Клинический чат (General, тема #0)."
-                : $"🚫 Загрузка медицинских PDF и снимков в теме Персонального тренера запрещена (файл не скачан и не сохранён). Пожалуйста, отправьте медицинские документы в Клиническую тему профиля {patientDisplayName} (тема #{threadText}).",
+                : $"🚫 Загрузка медицинских PDF и снимков в теме Персонального тренера запрещена (файл не скачан и не сохранён). Пожалуйста, отправьте медицинские документы в Клиническую тему Generalist профиля {patientDisplayName} (тема #{threadText}).",
             LanguageMirroringService.CzechLocale => isSelfGeneral
                 ? $"🚫 Nahrávání lékařských PDF a snímků v tématu Osobního trenéra je zablokováno (soubor nebyl stažen ani uložen). Nahrajte prosím klinické dokumenty pro {patientDisplayName} v hlavním Klinickém chatu (General, vlákno #0)."
-                : $"🚫 Nahrávání lékařských PDF a snímků v tématu Osobního trenéra je zablokováno (soubor nebyl stažen ani uložen). Nahrajte prosím klinické dokumenty v Klinickém tématu pacienta {patientDisplayName} (vlákno #{threadText}).",
+                : $"🚫 Nahrávání lékařských PDF a snímků v tématu Osobního trenéra je zablokováno (soubor nebyl stažen ani uložen). Nahrajte prosím klinické dokumenty v Klinickém tématu Generalist pacienta {patientDisplayName} (vlákno #{threadText}).",
             _ => isSelfGeneral
                 ? $"🚫 Clinical PDF and image uploads are blocked inside the Personal Trainer Topic (zero files downloaded or stored). Please upload clinical documents for {patientDisplayName} in their Clinical Topic (General thread #0)."
-                : $"🚫 Clinical PDF and image uploads are blocked inside the Personal Trainer Topic (zero files downloaded or stored). Please upload clinical documents in {patientDisplayName}'s Clinical Topic (thread #{threadText}).",
+                : $"🚫 Clinical PDF and image uploads are blocked inside the Personal Trainer Topic (zero files downloaded or stored). Please upload clinical documents in {patientDisplayName}'s Generalist / Clinical Topic (thread #{threadText}).",
         };
     }
 

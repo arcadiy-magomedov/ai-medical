@@ -5,7 +5,7 @@ namespace AiMedical.Domain.Clinical;
 
 /// <summary>
 /// Immutable server-resolved clinical tenant and patient execution scope bound exclusively inside <c>AiMedical.Bot.Host</c>
-/// for <c>topic_purpose = 'clinical'</c> threads (<c>MessageThreadId == 0</c> for <c>Self</c>; <c>&gt; 0</c> for dependants).
+/// for <c>topic_purpose = 'clinical'</c> threads (dedicated Generalist Forum Topic <c>&gt; 0</c> or legacy <c>0</c> for <c>Self</c>; <c>&gt; 0</c> for dependants).
 /// </summary>
 public sealed record PatientExecutionScope
 {
@@ -14,7 +14,7 @@ public sealed record PatientExecutionScope
     /// </summary>
     /// <param name="userId">Verified tenant UUIDv7 identifier from <c>control.db.telegram_bindings</c>.</param>
     /// <param name="patientId">Verified patient UUIDv7 identifier from <c>control.db.topic_patient_routes</c>.</param>
-    /// <param name="relationship">Patient's household relationship (<c>Self</c> requires <c>MessageThreadId == 0</c>; dependants require <c>&gt; 0</c>).</param>
+    /// <param name="relationship">Patient's household relationship (<c>Self</c> uses a dedicated Generalist topic <c>&gt; 0</c> or legacy <c>0</c>; dependants require <c>&gt; 0</c>).</param>
     /// <param name="telegramChatId">Allowlisted positive private Telegram chat ID.</param>
     /// <param name="messageThreadId">Normalized Telegram message thread ID.</param>
     /// <param name="dateOfBirth">Patient's verified calendar date of birth.</param>
@@ -76,7 +76,7 @@ public sealed record PatientExecutionScope
     public long TelegramChatId { get; }
 
     /// <summary>
-    /// Gets the normalized Telegram message thread ID (<c>0</c> for <c>Self</c>; <c>&gt; 0</c> for dependants).
+    /// Gets the normalized Telegram message thread ID (<c>&gt; 0</c> for dedicated Forum Topics; <c>0</c> for legacy <c>Self</c> routes).
     /// </summary>
     public int MessageThreadId { get; }
 

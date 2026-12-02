@@ -4,7 +4,7 @@ Private Telegram medical and personal-trainer bot that runs on your own machine 
 
 - **Private Telegram medical & personal-trainer bot:** Analyzes lab PDFs/images, tracks clinical history, and coaches strength workouts via `/trainer` in your language.
 - **Per-user encrypted SQLite vaults:** Stores each account's records and documents in an isolated SQLCipher database and encrypted blob vault under `--data-root`.
-- **Household dependants via Forum Topics:** Separates `self`, children/dependants, and Personal Trainer sessions into dedicated Telegram Forum Topics.
+- **Dedicated specialist & dependant Forum Topics:** Automatically provisions separate Telegram Forum Topics on onboarding — **🩺 Generalist** (primary doctor) and **🏋️ Personal Trainer** — plus dedicated threads for household children/dependants (`/dependant add`) and `/topics` to refresh or migrate existing accounts.
 - **Grounded clinical & workout-diary guidance:** Combines deterministic clinical/training math and medical reference citations with logged workout sets, routines, and progress charts.
 
 ## Setup

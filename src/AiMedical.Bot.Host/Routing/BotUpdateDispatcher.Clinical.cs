@@ -815,13 +815,10 @@ internal sealed partial class BotUpdateDispatcher
             return targetRoute.MessageThreadId;
         }
 
-        if (targetPatient.Relationship == PatientRelationship.Self)
-        {
-            return 0;
-        }
-
-        ExactClinicalAge depAge = targetPatient.GetCurrentAge(_timeProvider);
-        string title = BotLocalizedTextCatalog.FormatDependantTopicTitle(targetPatient.DisplayName, depAge.IsPediatric);
+        ExactClinicalAge targetAge = targetPatient.GetCurrentAge(_timeProvider);
+        string title = targetPatient.Relationship == PatientRelationship.Self
+            ? SpecialistPersonaRegistry.FormatSelfTopicTitle(TopicPurpose.Clinical, targetPatient)
+            : BotLocalizedTextCatalog.FormatDependantTopicTitle(targetPatient.DisplayName, targetAge.IsPediatric);
         int createdThreadId = await _transport.CreateForumTopicAsync(chatId, title, ct).ConfigureAwait(false);
         _ = await _controlPlane.UpsertTopicRouteAsync(
             new UpsertTopicRouteRequest(

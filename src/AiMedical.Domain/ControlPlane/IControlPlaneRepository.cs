@@ -43,11 +43,11 @@ public interface IControlPlaneRepository
 
     /// <summary>
     /// Atomically activates an onboarded account after the primary <c>Self</c> patient row is committed in <c>medical.db</c>,
-    /// binding <c>(TelegramChatId, MessageThreadId = 0, TopicPurpose.Clinical)</c> in <c>topic_patient_routes</c>.
+    /// binding <c>(TelegramChatId, ClinicalMessageThreadId, TopicPurpose.Clinical)</c> in <c>topic_patient_routes</c>.
     /// </summary>
-    /// <param name="request">Activation and General clinical route parameters.</param>
+    /// <param name="request">Activation and initial clinical route parameters.</param>
     /// <param name="ct">Cancellation token.</param>
-    /// <returns>The activated <see cref="AccountRecord"/> and bound General <see cref="TopicPatientRouteRecord"/>.</returns>
+    /// <returns>The activated <see cref="AccountRecord"/> and bound primary clinical <see cref="TopicPatientRouteRecord"/>.</returns>
     Task<(AccountRecord Account, TopicPatientRouteRecord GeneralRoute)> ActivateAccountOnboardingAsync(
         ActivateAccountOnboardingRequest request,
         CancellationToken ct);
