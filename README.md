@@ -66,9 +66,9 @@ dotnet run --project src/AiMedical.Bot.Host -c Release -- --data-root ./data
 ### Run on Linux from a GitHub Release
 
 ```bash
-curl -fsSLO https://github.com/arcadiy-magomedov/ai-medical/releases/download/v0.1.3/install-or-update.sh
+curl -fsSLO https://github.com/arcadiy-magomedov/ai-medical/releases/download/v0.1.4/install-or-update.sh
 chmod +x install-or-update.sh
-sudo ./install-or-update.sh --version v0.1.3 --data-root /var/lib/aimed --service-user "$USER"
+sudo ./install-or-update.sh --version v0.1.4 --data-root /var/lib/aimed --service-user "$USER"
 
 sudo nano /etc/aimed/aimed.env          # Set TELEGRAM__BOTTOKEN, TELEGRAM__BOTUSERNAME, and LLM backend
 sudo systemctl enable --now aimed-bot

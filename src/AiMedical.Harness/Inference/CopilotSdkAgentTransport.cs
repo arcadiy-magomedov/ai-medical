@@ -18,21 +18,14 @@ namespace AiMedical.Harness.Inference;
 /// </summary>
 public sealed partial class CopilotSdkAgentTransport : ICopilotAgentTransport
 {
-    private static readonly JsonSerializerOptions _wireSerializerOptions = new()
-    {
-        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
-        PropertyNameCaseInsensitive = true,
-        NumberHandling = JsonNumberHandling.Strict,
-        Converters =
-        {
-            new JsonStringEnumConverter(JsonNamingPolicy.SnakeCaseLower),
-        },
-    };
+    private static readonly JsonSerializerOptions _wireSerializerOptions = StructuredResponseNormalizer.CreateTolerantWireOptions();
+    private static readonly JsonSerializerOptions _schemaGeneratorOptions = StructuredResponseNormalizer.CreateSchemaGenerationOptions();
 
     private readonly CopilotHarnessOptions _options;
     private readonly SessionInferenceOptionsFactory _optionsFactory;
     private readonly ILogger<CopilotSdkAgentTransport> _logger;
     private readonly ConcurrentDictionary<string, byte> _unavailableCopilotModels = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, byte> _modelsRequiringRawJsonSchema = new(StringComparer.OrdinalIgnoreCase);
     private readonly Lock _stateGate = new();
     private readonly SemaphoreSlim _lifecycleLock = new(1, 1);
     private CopilotClient? _client;
@@ -164,6 +157,16 @@ public sealed partial class CopilotSdkAgentTransport : ICopilotAgentTransport
         where TResponse : class
     {
         CreateSessionOptions sessionOptions = CreateAttemptSessionOptions(request, forceNullModel, ct);
+        string schemaCacheKey = sessionOptions.Model ?? "__default__";
+        if (_options.Inference.Mode == LlmInferenceMode.Copilot || _modelsRequiringRawJsonSchema.ContainsKey(schemaCacheKey))
+        {
+            return await ExecuteRawJsonFallbackSessionAsync<TResponse>(
+                client,
+                request with { SessionId = null },
+                forceNullModel,
+                effectiveTimeout,
+                ct).ConfigureAwait(false);
+        }
 
         try
         {
@@ -174,22 +177,23 @@ public sealed partial class CopilotSdkAgentTransport : ICopilotAgentTransport
                 TResponse? response = await session
                     .SendAndWaitAsync<TResponse>(
                         request.ScrubbedUserPrompt,
-                        _wireSerializerOptions,
+                        _schemaGeneratorOptions,
                         effectiveTimeout,
                         ct)
                     .ConfigureAwait(false);
 
-                if (response is null)
+                if (response is null || IsEmptyUnpopulatedStructuredPayload(response))
                 {
                     throw new InvalidOperationException(
-                        $"CopilotSession returned a null structured payload for role '{request.Role}' ({typeof(TResponse).Name}).");
+                        $"CopilotSession returned an empty structured payload for role '{request.Role}' ({typeof(TResponse).Name}).");
                 }
 
-                return response;
+                return StructuredResponseNormalizer.Normalize(response);
             }
         }
         catch (Exception ex) when (ShouldFallbackToRawJsonPrompt(ex, sessionOptions.Model))
         {
+            _ = _modelsRequiringRawJsonSchema.TryAdd(schemaCacheKey, 0);
             LogRawJsonSchemaFallback(_logger, request.Role, typeof(TResponse).Name);
             return await ExecuteRawJsonFallbackSessionAsync<TResponse>(
                 client,
@@ -200,6 +204,40 @@ public sealed partial class CopilotSdkAgentTransport : ICopilotAgentTransport
         }
     }
 
+    private static bool IsEmptyUnpopulatedStructuredPayload<TResponse>(TResponse response)
+        where TResponse : class =>
+        response switch
+        {
+            AiMedical.Domain.Clinical.GroundedClinicalAdviceDto advice =>
+                string.IsNullOrWhiteSpace(advice.DetectedLocale)
+                && (advice.Claims is null || advice.Claims.Count == 0)
+                && string.IsNullOrWhiteSpace(advice.DisclaimerText),
+            AiMedical.Harness.Training.PersonalTrainerAgentDraftDto draft =>
+                string.IsNullOrWhiteSpace(draft.CoachingMessageLocalized)
+                && draft.ProposedRoutine is null
+                && string.IsNullOrWhiteSpace(draft.DisclaimerText),
+            AiMedical.Harness.Clinical.ClinicalTriagePlanDto triage =>
+                !triage.RequiresClarificationBeforeAdvice
+                && triage.SelectedSpecialists is null
+                && triage.CanonicalEvidenceQueries is null
+                && triage.SuggestedQuestionChoices is null,
+            AiMedical.Domain.Clinical.EntailmentVerdictDto verdict =>
+                !verdict.LocalePurityVerified
+                && !verdict.EmergencyHandlingVerified
+                && !verdict.PediatricSafetyVerified
+                && !verdict.AntiSycophancyVerified
+                && (verdict.ClaimVerdicts is null || verdict.ClaimVerdicts.Count == 0)
+                && (verdict.RevisionDirectives is null || verdict.RevisionDirectives.Count == 0),
+            AiMedical.Domain.Training.TrainerSafetyVerdictDto trainerVerdict =>
+                !trainerVerdict.PrerequisiteToolsVerified
+                && !trainerVerdict.DiaryMetricsConsistent
+                && !trainerVerdict.OrthopedicSafetyVerified
+                && !trainerVerdict.LocalePurityVerified
+                && (trainerVerdict.Defects is null || trainerVerdict.Defects.Count == 0)
+                && (trainerVerdict.RevisionDirectives is null || trainerVerdict.RevisionDirectives.Count == 0),
+            _ => false,
+        };
+
     private async Task<TResponse> ExecuteRawJsonFallbackSessionAsync<TResponse>(
         CopilotClient client,
         AgentTurnRequest request,
@@ -209,12 +247,13 @@ public sealed partial class CopilotSdkAgentTransport : ICopilotAgentTransport
         where TResponse : class
     {
         CreateSessionOptions fallbackOptions = CreateAttemptSessionOptions(request, forceNullModel, ct);
-        JsonElement schemaElement = AIJsonUtilities.CreateJsonSchema(typeof(TResponse), serializerOptions: _wireSerializerOptions);
+        JsonElement schemaElement = AIJsonUtilities.CreateJsonSchema(typeof(TResponse), serializerOptions: _schemaGeneratorOptions);
         string fallbackPrompt = BuildRawJsonFallbackPrompt(request.ScrubbedUserPrompt, schemaElement);
 
         CopilotSession fallbackSession = await client.CreateSessionAsync(fallbackOptions, ct).ConfigureAwait(false);
         await using (fallbackSession.ConfigureAwait(false))
         {
+            using IDisposable? progressSub = AttachToolProgressSubscription(fallbackSession, request);
             AssistantMessageEvent? assistantEvent = await fallbackSession
                 .SendAndWaitAsync(new MessageOptions { Prompt = fallbackPrompt }, effectiveTimeout, ct)
                 .ConfigureAwait(false);
@@ -233,7 +272,7 @@ public sealed partial class CopilotSdkAgentTransport : ICopilotAgentTransport
                     $"CopilotSession fallback deserialized null for role '{request.Role}' ({typeof(TResponse).Name}).");
             }
 
-            return parsed;
+            return StructuredResponseNormalizer.Normalize(parsed);
         }
     }
 

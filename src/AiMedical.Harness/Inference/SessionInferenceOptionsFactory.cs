@@ -200,7 +200,7 @@ public sealed class SessionInferenceOptionsFactory
 
         CreateSessionOptions options = CreateLockedDownSessionShell(harnessOptions, request);
         options.GitHub = BuildGitHubSessionOptions(inference.Mode);
-        options.Inference = BuildSessionInferenceOptions(inference, validation, request.AllowedTools.Count > 0, sessionCancellationToken);
+        options.Inference = BuildSessionInferenceOptions(inference, validation, request.Role, request.AllowedTools.Count > 0, sessionCancellationToken);
         options.Permissions = BuildDenyByDefaultPermissions(allowedNames);
         options.Hooks = BuildPreToolUseGuardHooks(allowedNames, harnessOptions.MaxToolCallsPerTurn);
         options.Interaction = BuildInteractionOptions(
@@ -297,14 +297,17 @@ public sealed class SessionInferenceOptionsFactory
     private SessionInferenceOptions BuildSessionInferenceOptions(
         LlmInferenceOptions options,
         InferenceValidationResult validation,
+        AgentRoleKind role,
         bool allowMultipleToolCalls,
         CancellationToken sessionCancellationToken)
     {
+        string reasoningEffort = ResolveReasoningEffortForRole(role);
         if (options.Mode == LlmInferenceMode.Copilot)
         {
             return new SessionInferenceOptions
             {
                 AllowMultipleToolCalls = allowMultipleToolCalls,
+                ReasoningEffort = reasoningEffort,
             };
         }
 
@@ -344,11 +347,19 @@ public sealed class SessionInferenceOptionsFactory
         return new SessionInferenceOptions
         {
             AllowMultipleToolCalls = allowMultipleToolCalls,
+            ReasoningEffort = reasoningEffort,
             DefaultProvider = PrimaryProviderName,
             Providers = [primaryProvider, verifierProvider],
             Models = BuildModelRegistry(options),
         };
     }
+
+    private static string ResolveReasoningEffortForRole(AgentRoleKind role) =>
+        role switch
+        {
+            AgentRoleKind.ClinicalSynthesis or AgentRoleKind.PersonalTrainerCoach => "medium",
+            _ => "low",
+        };
 
     private NamedProviderConfig BuildProviderConnection(
         string name,
@@ -651,7 +662,7 @@ public sealed class SessionInferenceOptionsFactory
             },
             Git = new SessionGitOptions { EnableHostGitOperations = false, CoauthorEnabled = false },
             Skills = new SessionSkillOptions { Enabled = false },
-            Agents = new SessionAgentOptions { LocalDiscoveryOnly = true, ExcludedBuiltInAgents = ["*"] },
+            Agents = new SessionAgentOptions { LocalDiscoveryOnly = true, IncludedBuiltInAgents = [] },
             Mcp = new SessionMcpOptions { Servers = new Dictionary<string, McpServerConfig>(StringComparer.Ordinal) },
             Tools = new SessionToolOptions
             {

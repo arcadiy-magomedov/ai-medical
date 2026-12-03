@@ -1610,4 +1610,49 @@ public sealed class GroundingAndHarnessSafetyTests : IDisposable
             .CreateToolsForRole(AgentRoleKind.ClinicalTriageRouter, ctx)
             .Single(static t => string.Equals(t.Name, "update_patient_demographics", StringComparison.Ordinal));
     }
+
+    [Fact]
+    [Trait("Tier", "Unit")]
+    public void SessionOptions_IncludedBuiltInAgentsEmpty_AndStructuredResponseNormalizer_HardenLiveCopilotPayloads()
+    {
+        string emptyJail = _workspace.CreateChildDirectory("session-empty-builtin-jail");
+        var harness = new CopilotHarnessOptions
+        {
+            EmptyJailDirectory = emptyJail,
+            Inference = new LlmInferenceOptions { Mode = LlmInferenceMode.Copilot, Model = "gemini-4-neon", VerifierModel = "gemini-4-carbon" },
+        };
+
+        var factory = new SessionInferenceOptionsFactory();
+        CreateSessionOptions triageSession = factory.CreateSessionOptions(
+            harness,
+            new AgentTurnRequest(AgentRoleKind.ClinicalTriageRouter, AgentModelSlot.PrimaryReasoning, "Inst", "Prompt", [], "en"),
+            TestContext.Current.CancellationToken);
+        CreateSessionOptions synthesisSession = factory.CreateSessionOptions(
+            harness,
+            new AgentTurnRequest(AgentRoleKind.ClinicalSynthesis, AgentModelSlot.PrimaryReasoning, "Inst", "Prompt", [], "en"),
+            TestContext.Current.CancellationToken);
+
+        Assert.NotNull(triageSession.Agents?.IncludedBuiltInAgents);
+        Assert.Empty(triageSession.Agents.IncludedBuiltInAgents);
+        Assert.Null(triageSession.Agents.ExcludedBuiltInAgents);
+        Assert.Equal("low", triageSession.Inference?.ReasoningEffort);
+        Assert.Equal("medium", synthesisSession.Inference?.ReasoningEffort);
+
+        JsonSerializerOptions tolerant = StructuredResponseNormalizer.CreateTolerantWireOptions();
+        ClinicalTriagePlanDto? parsedTriage = JsonSerializer.Deserialize<ClinicalTriagePlanDto>(
+            """{"requiresClarificationBeforeAdvice":false,"selectedSpecialists":["endocrinology","internal_medicine"]}""",
+            tolerant);
+        Assert.NotNull(parsedTriage);
+        ClinicalTriagePlanDto normalizedTriage = StructuredResponseNormalizer.Normalize(parsedTriage);
+        Assert.NotNull(normalizedTriage.SuggestedQuestionChoices);
+        Assert.NotNull(normalizedTriage.CanonicalEvidenceQueries);
+        Assert.Equal(2, normalizedTriage.SelectedSpecialists.Count);
+
+        EntailmentVerdictDto? unknownVerdict = JsonSerializer.Deserialize<EntailmentVerdictDto>(
+            """{"decision":"unknown_value","localePurityVerified":true,"emergencyHandlingVerified":true,"pediatricSafetyVerified":true,"antiSycophancyVerified":true,"claimVerdicts":[{"claimId":"01941f29-7c00-77c1-aabf-61769bb98b34","verdict":"invented_status"}]}""",
+            tolerant);
+        Assert.NotNull(unknownVerdict);
+        Assert.Equal(VerdictDecision.Block, unknownVerdict.Decision);
+        Assert.False(unknownVerdict.IsApproved);
+    }
 }

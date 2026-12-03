@@ -300,10 +300,30 @@ public sealed partial class PersonalTrainerHarnessOrchestrator : IPersonalTraine
             return null;
         }
 
-        string snapshotJson = ctx.Ledger.LatestMedicalProfile?.CanonicalSnapshotJson
-            ?? throw new InvalidOperationException("Cannot save TrainingRoutineProposalDto without an in-turn ReadOnlyMedicalTrainingProfileDto snapshot.");
+        string? snapshotJson = ctx.Ledger.LatestMedicalProfile?.CanonicalSnapshotJson;
+        if (string.IsNullOrWhiteSpace(snapshotJson))
+        {
+            return null;
+        }
 
-        return await ctx.Scope.SaveTrainingRoutineAsync(proposal, snapshotJson, ct).ConfigureAwait(false);
+        Guid validRoutineId = UuidV7.IsUuidV7(proposal.RoutineId)
+            ? proposal.RoutineId
+            : UuidV7.NewUuidV7(ctx.TimeProvider);
+
+        Guid? resolvedGoalId = ctx.Ledger.ActiveGoal?.GoalId
+            ?? (UuidV7.IsUuidV7(proposal.GoalId) ? proposal.GoalId : null);
+        if (resolvedGoalId is not Guid validGoalId)
+        {
+            return null;
+        }
+
+        TrainingRoutineProposalDto normalizedProposal = proposal with
+        {
+            RoutineId = validRoutineId,
+            GoalId = validGoalId,
+        };
+
+        return await ctx.Scope.SaveTrainingRoutineAsync(normalizedProposal, snapshotJson, ct).ConfigureAwait(false);
     }
 
     private static PersonalTrainerTurnResultDto BuildResultFromApprovedDraft(

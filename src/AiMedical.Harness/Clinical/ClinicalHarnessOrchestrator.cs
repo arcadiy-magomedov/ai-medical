@@ -166,9 +166,16 @@ public sealed partial class ClinicalHarnessOrchestrator : IClinicalHarnessOrches
         PatientProfile activeProfile = ctx.Ledger.LatestPatientProfile ?? initialProfile;
         ExactClinicalAge currentAge = activeProfile.GetCurrentAge(_timeProvider);
 
-        Task<LabAnalystReportDto> labTask = RunLabAnalystStageAsync(ctx, currentAge, detectedLocale, enrichedPrompt, ct);
+        bool hasVaultLabsOrDocs = ctx.Ledger.ObservationsById.Count > 0 || ctx.Ledger.DocumentsById.Count > 0;
+        Task<LabAnalystReportDto> labTask = hasVaultLabsOrDocs
+            ? RunLabAnalystStageAsync(ctx, currentAge, detectedLocale, enrichedPrompt, ct)
+            : Task.FromResult(new LabAnalystReportDto([], [], [], [], []));
         Task triageEvidenceTask = PrefetchSafeEvidenceAsync(triage.CanonicalEvidenceQueries, currentAge, ctx, ct);
-        await ReportClinicalStageAsync(ctx.ProgressSink, detectedLocale, ctx.ActivePersona, "labs", ct).ConfigureAwait(false);
+        if (hasVaultLabsOrDocs)
+        {
+            await ReportClinicalStageAsync(ctx.ProgressSink, detectedLocale, ctx.ActivePersona, "labs", ct).ConfigureAwait(false);
+        }
+
         await Task.WhenAll(labTask, triageEvidenceTask).ConfigureAwait(false);
         LabAnalystReportDto labReport = await labTask.ConfigureAwait(false);
 
@@ -769,11 +776,39 @@ public sealed partial class ClinicalHarnessOrchestrator : IClinicalHarnessOrches
                 FormatSymptomLedgerSummary(s, piiScrubber, knownPatientNames))));
         }
 
-        sb.AppendLine("AvailableCalculationProvenanceIds: " + string.Join(", ", ledger.CalculationsByProvenanceId.Select(kv =>
-            string.Create(CultureInfo.InvariantCulture, $"{kv.Key}:{piiScrubber.Scrub(kv.Value, knownPatientNames)}"))));
-        sb.AppendLine("AvailableEvidenceChunkIds: " + string.Join(", ", ledger.EvidenceChunksById.Values.Select(c =>
-            string.Create(CultureInfo.InvariantCulture, $"{UuidV7.FormatCanonical(c.ChunkId)}[{c.Provider}:{piiScrubber.Scrub(c.Title, knownPatientNames)}]"))));
+        sb.AppendLine("AvailableCalculationProvenanceIds (cite ONLY the UUID/key before ' = '): " + string.Join(", ", ledger.CalculationsByProvenanceId.Select(kv =>
+            string.Create(CultureInfo.InvariantCulture, $"{kv.Key} = {piiScrubber.Scrub(kv.Value, knownPatientNames)}"))));
+        AppendAvailableEvidenceChunksSection(sb, ledger, piiScrubber, knownPatientNames);
         return sb.ToString();
+    }
+
+    private static void AppendAvailableEvidenceChunksSection(
+        StringBuilder sb,
+        ClinicalTurnLedger ledger,
+        LlmPromptPiiScrubber piiScrubber,
+        IReadOnlySet<string> knownPatientNames)
+    {
+        if (ledger.EvidenceChunksById.Count == 0)
+        {
+            sb.AppendLine("AvailableEvidenceChunks: none");
+            return;
+        }
+
+        sb.AppendLine("AvailableEvidenceChunks (cite UUID in EvidenceChunkIds):");
+        foreach (EvidenceChunk chunk in ledger.EvidenceChunksById.Values.Take(8))
+        {
+            string title = piiScrubber.Scrub(chunk.Title, knownPatientNames);
+            string excerpt = string.IsNullOrWhiteSpace(chunk.VerbatimExcerpt) ? string.Empty : chunk.VerbatimExcerpt.Trim();
+            if (excerpt.Length > 700)
+            {
+                excerpt = excerpt[..700];
+            }
+
+            string scrubbedExcerpt = piiScrubber.Scrub(excerpt, knownPatientNames);
+            sb.AppendLine(
+                CultureInfo.InvariantCulture,
+                $"- {UuidV7.FormatCanonical(chunk.ChunkId)} [{chunk.Provider}: {title}]: {scrubbedExcerpt}");
+        }
     }
 
     private static string FormatDocumentLedgerSummary(
