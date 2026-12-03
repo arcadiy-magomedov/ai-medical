@@ -122,7 +122,7 @@ public sealed partial class DeterministicPdfExtractor
             (string scrubbedLine, DateOnly? rcDob, bool scrubbed) = DecodeAndRedactNationalIdentifiers(trimmed, referenceYear);
             anyNationalIdRedacted |= scrubbed;
             nationalIdDerivedDob ??= rcDob;
-            headerName ??= TryMatchHeaderField(scrubbedLine, HeaderNameRegex());
+            headerName ??= TryMatchHeaderField(scrubbedLine, HeaderNameRegex(), truncateInlineFields: true);
             facilityName ??= TryMatchHeaderField(scrubbedLine, HeaderFacilityRegex());
 
             if (!explicitDob.HasValue && TryMatchHeaderField(scrubbedLine, HeaderDobRegex()) is string dobText
@@ -176,13 +176,14 @@ public sealed partial class DeterministicPdfExtractor
 
         int yy = int.Parse(digits.AsSpan(0, 2), CultureInfo.InvariantCulture);
         int rawMonth = int.Parse(digits.AsSpan(2, 2), CultureInfo.InvariantCulture);
-        int day = int.Parse(digits.AsSpan(4, 2), CultureInfo.InvariantCulture);
+        int rawDay = int.Parse(digits.AsSpan(4, 2), CultureInfo.InvariantCulture);
         int month = NormalizeCzechBirthNumberMonth(rawMonth);
         if (month == 0)
         {
             return false;
         }
 
+        int day = rawDay is >= 51 and <= 81 ? rawDay - 50 : rawDay;
         int year = ResolveCzechBirthNumberYear(yy, digits.Length, referenceYear);
         if (day < 1 || day > DateTime.DaysInMonth(year, month))
         {
@@ -277,10 +278,7 @@ public sealed partial class DeterministicPdfExtractor
                 break;
             }
 
-            int dictStart = latinView.LastIndexOf("<<", streamToken, StringComparison.Ordinal);
-            string dictSlice = dictStart >= 0
-                ? latinView[dictStart..streamToken]
-                : string.Empty;
+            string dictSlice = ExtractEnclosingObjectHeaderSlice(latinView, searchPos, streamToken);
 
             int dataStart = streamToken + 6;
             if (dataStart < pdfBytes.Length && pdfBytes[dataStart] == (byte)'\r')
@@ -299,16 +297,11 @@ public sealed partial class DeterministicPdfExtractor
                 break;
             }
 
-            int dataEnd = endStreamPos;
-            while (dataEnd > dataStart && (pdfBytes[dataEnd - 1] == (byte)'\n' || pdfBytes[dataEnd - 1] == (byte)'\r' || pdfBytes[dataEnd - 1] == (byte)' '))
-            {
-                dataEnd--;
-            }
-
-            int rawLen = Math.Max(0, dataEnd - dataStart);
+            int exactDataEnd = TrimSingleTrailingEol(pdfBytes, dataStart, endStreamPos);
+            int rawLen = Math.Max(0, exactDataEnd - dataStart);
             if (rawLen > 0)
             {
-                AppendDecodedPdfStream(pdfBytes.AsSpan(dataStart, rawLen), dictSlice, streams, ref totalDecodedBytes);
+                AppendDecodedPdfStream(pdfBytes, dataStart, exactDataEnd, dictSlice, streams, ref totalDecodedBytes);
             }
 
             searchPos = endStreamPos + 9;
@@ -317,20 +310,118 @@ public sealed partial class DeterministicPdfExtractor
         return streams;
     }
 
+    private static string ExtractEnclosingObjectHeaderSlice(string latinView, int searchFloor, int streamToken)
+    {
+        int boundedFloor = Math.Max(searchFloor, streamToken - 32768);
+        string window = latinView[boundedFloor..streamToken];
+
+        int objOffset = -1;
+        MatchCollection objMatches = EnclosingPdfObjHeaderRegex().Matches(window);
+        if (objMatches.Count > 0)
+        {
+            objOffset = objMatches[^1].Index;
+        }
+
+        int balancedDictOffset = FindOutermostDictionaryStart(window);
+        int chosenOffset = ChooseEarliestValidOffset(objOffset, balancedDictOffset);
+        return chosenOffset >= 0 ? window[chosenOffset..] : window;
+    }
+
+    private static int ChooseEarliestValidOffset(int first, int second)
+    {
+        if (first >= 0 && second >= 0)
+        {
+            return Math.Min(first, second);
+        }
+
+        return first >= 0 ? first : second;
+    }
+
+    private static int FindOutermostDictionaryStart(string window)
+    {
+        int i = window.Length - 1;
+        while (i >= 0 && char.IsWhiteSpace(window[i]))
+        {
+            i--;
+        }
+
+        if (i < 1 || window[i] != '>' || window[i - 1] != '>')
+        {
+            return window.IndexOf("<<", StringComparison.Ordinal);
+        }
+
+        int depth = 0;
+        while (i >= 1)
+        {
+            if (window[i] == '>' && window[i - 1] == '>')
+            {
+                depth++;
+                i -= 2;
+                continue;
+            }
+
+            if (window[i] == '<' && window[i - 1] == '<')
+            {
+                depth--;
+                if (depth == 0)
+                {
+                    return i - 1;
+                }
+
+                i -= 2;
+                continue;
+            }
+
+            i--;
+        }
+
+        return window.IndexOf("<<", StringComparison.Ordinal);
+    }
+
+    private static int TrimSingleTrailingEol(byte[] pdfBytes, int dataStart, int endStreamPos)
+    {
+        int dataEnd = endStreamPos;
+        if (dataEnd > dataStart && pdfBytes[dataEnd - 1] == (byte)'\n')
+        {
+            dataEnd--;
+            if (dataEnd > dataStart && pdfBytes[dataEnd - 1] == (byte)'\r')
+            {
+                dataEnd--;
+            }
+        }
+        else if (dataEnd > dataStart && pdfBytes[dataEnd - 1] == (byte)'\r')
+        {
+            dataEnd--;
+        }
+
+        return dataEnd;
+    }
+
     private static void AppendDecodedPdfStream(
-        ReadOnlySpan<byte> rawSlice,
+        byte[] pdfBytes,
+        int dataStart,
+        int exactDataEnd,
         string dictSlice,
         List<byte[]> streams,
         ref long totalDecodedBytes)
     {
-        bool isFlate = dictSlice.Contains("/FlateDecode", StringComparison.Ordinal);
-        if (!isFlate && rawSlice.Length > MaxDecompressedStreamBytes)
+        if (IsBinaryNonTextStream(dictSlice))
+        {
+            return;
+        }
+
+        ReadOnlySpan<byte> exactSlice = pdfBytes.AsSpan(dataStart, exactDataEnd - dataStart);
+        bool isFlate = HasFlateDecodeFilter(dictSlice);
+        if (!isFlate && exactSlice.Length > MaxDecompressedStreamBytes)
         {
             throw new InvalidDataException(
                 $"Uncompressed PDF stream exceeded maximum permitted size of {MaxDecompressedStreamBytes} bytes.");
         }
 
-        byte[]? decoded = isFlate ? TryDecompressFlate(rawSlice) : rawSlice.ToArray();
+        byte[]? decoded = isFlate
+            ? DecodeFlateWithFallbackAndPredictor(pdfBytes, dataStart, exactDataEnd, dictSlice)
+            : exactSlice.ToArray();
+
         if (decoded is null || decoded.Length == 0)
         {
             return;
@@ -344,6 +435,180 @@ public sealed partial class DeterministicPdfExtractor
         }
 
         streams.Add(decoded);
+    }
+
+    private static bool IsBinaryNonTextStream(string dictSlice) =>
+        NonTextBinaryStreamRegex().IsMatch(dictSlice);
+
+    private static bool HasFlateDecodeFilter(string dictSlice) =>
+        dictSlice.Contains("/FlateDecode", StringComparison.Ordinal)
+        || AbbreviatedFlateFilterRegex().IsMatch(dictSlice);
+
+    private static byte[]? DecodeFlateWithFallbackAndPredictor(
+        byte[] pdfBytes,
+        int dataStart,
+        int exactDataEnd,
+        string dictSlice)
+    {
+        ReadOnlySpan<byte> exactSlice = pdfBytes.AsSpan(dataStart, exactDataEnd - dataStart);
+        byte[]? decoded = TryDecompressFlate(exactSlice);
+        if (decoded is null)
+        {
+            int trimmedEnd = exactDataEnd;
+            while (trimmedEnd > dataStart && pdfBytes[trimmedEnd - 1] is (byte)'\n' or (byte)'\r' or (byte)' ')
+            {
+                trimmedEnd--;
+            }
+
+            if (trimmedEnd < exactDataEnd && trimmedEnd > dataStart)
+            {
+                decoded = TryDecompressFlate(pdfBytes.AsSpan(dataStart, trimmedEnd - dataStart));
+            }
+        }
+
+        if (decoded is null || decoded.Length == 0)
+        {
+            return null;
+        }
+
+        return ApplyFlatePredictorIfSpecified(decoded, dictSlice);
+    }
+
+    private static byte[] ApplyFlatePredictorIfSpecified(byte[] decoded, string dictSlice)
+    {
+        Match predMatch = PredictorParamRegex().Match(dictSlice);
+        if (!predMatch.Success
+            || !int.TryParse(predMatch.Groups["val"].ValueSpan, NumberStyles.Integer, CultureInfo.InvariantCulture, out int predictor)
+            || predictor <= 1)
+        {
+            return decoded;
+        }
+
+        int columns = ParseOptionalPositiveIntParam(ColumnsParamRegex(), dictSlice, defaultValue: 1);
+        int colors = ParseOptionalPositiveIntParam(ColorsParamRegex(), dictSlice, defaultValue: 1);
+        int bpc = ParseOptionalPositiveIntParam(BitsPerComponentParamRegex(), dictSlice, defaultValue: 8);
+
+        if (predictor >= 10 && columns >= 1)
+        {
+            return UnfilterPngPredictorRows(decoded, columns, colors, bpc);
+        }
+
+        return predictor == 2 && columns >= 1 && bpc == 8
+            ? UnfilterTiffPredictorRows(decoded, columns, colors)
+            : decoded;
+    }
+
+    private static int ParseOptionalPositiveIntParam(Regex pattern, string dictSlice, int defaultValue)
+    {
+        Match match = pattern.Match(dictSlice);
+        return match.Success
+            && int.TryParse(match.Groups["val"].ValueSpan, NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsed)
+            && parsed > 0
+            ? parsed
+            : defaultValue;
+    }
+
+    private static byte[] UnfilterPngPredictorRows(byte[] encoded, int columns, int colors, int bitsPerComponent)
+    {
+        long totalRowBits = (long)columns * colors * bitsPerComponent;
+        if (totalRowBits <= 0 || totalRowBits > MaxDecompressedStreamBytes * 8L)
+        {
+            return encoded;
+        }
+
+        int bytesPerPixel = Math.Max(1, ((colors * bitsPerComponent) + 7) / 8);
+        int rowBytes = (int)((totalRowBits + 7) / 8);
+        int stride = rowBytes + 1;
+        if (encoded.Length < stride)
+        {
+            return encoded;
+        }
+
+        int fullRows = encoded.Length / stride;
+        byte[] output = new byte[fullRows * rowBytes];
+        byte[] prevRow = new byte[rowBytes];
+
+        for (int r = 0; r < fullRows; r++)
+        {
+            int srcOffset = r * stride;
+            byte filterType = encoded[srcOffset];
+            if (filterType > 4)
+            {
+                return encoded;
+            }
+
+            int dstOffset = r * rowBytes;
+            ReconstructPngRow(
+                filterType,
+                encoded.AsSpan(srcOffset + 1, rowBytes),
+                prevRow,
+                output.AsSpan(dstOffset, rowBytes),
+                bytesPerPixel);
+            output.AsSpan(dstOffset, rowBytes).CopyTo(prevRow);
+        }
+
+        return output;
+    }
+
+    private static void ReconstructPngRow(
+        byte filterType,
+        ReadOnlySpan<byte> rawRow,
+        ReadOnlySpan<byte> prevRow,
+        Span<byte> currentRow,
+        int bytesPerPixel)
+    {
+        for (int i = 0; i < rawRow.Length; i++)
+        {
+            int left = i >= bytesPerPixel ? currentRow[i - bytesPerPixel] : 0;
+            int up = prevRow[i];
+            int upLeft = i >= bytesPerPixel ? prevRow[i - bytesPerPixel] : 0;
+
+            currentRow[i] = filterType switch
+            {
+                0 => rawRow[i],
+                1 => (byte)(rawRow[i] + left),
+                2 => (byte)(rawRow[i] + up),
+                3 => (byte)(rawRow[i] + ((left + up) >> 1)),
+                _ => (byte)(rawRow[i] + PaethPredictor(left, up, upLeft)),
+            };
+        }
+    }
+
+    private static int PaethPredictor(int a, int b, int c)
+    {
+        int p = a + b - c;
+        int pa = Math.Abs(p - a);
+        int pb = Math.Abs(p - b);
+        int pc = Math.Abs(p - c);
+        if (pa <= pb && pa <= pc)
+        {
+            return a;
+        }
+
+        return pb <= pc ? b : c;
+    }
+
+    private static byte[] UnfilterTiffPredictorRows(byte[] encoded, int columns, int colors)
+    {
+        long rowBytesLong = (long)columns * colors;
+        if (rowBytesLong <= 0 || rowBytesLong > encoded.Length)
+        {
+            return encoded;
+        }
+
+        int rowBytes = (int)rowBytesLong;
+        byte[] output = encoded.ToArray();
+        int fullRows = output.Length / rowBytes;
+        for (int r = 0; r < fullRows; r++)
+        {
+            int rowStart = r * rowBytes;
+            for (int i = colors; i < rowBytes; i++)
+            {
+                output[rowStart + i] = (byte)(output[rowStart + i] + output[rowStart + i - colors]);
+            }
+        }
+
+        return output;
     }
 
     private static int FindStreamKeyword(string latinView, int startIndex)
@@ -401,7 +666,7 @@ public sealed partial class DeterministicPdfExtractor
             decoded = ReadBoundedDecompressedBytes(decompressor, MaxDecompressedStreamBytes, out capExceeded);
             return true;
         }
-        catch (InvalidDataException) when (!capExceeded)
+        catch (Exception ex) when (!capExceeded && ex is InvalidDataException or IOException or ArgumentException)
         {
             return false;
         }
@@ -527,14 +792,21 @@ public sealed partial class DeterministicPdfExtractor
 
         foreach (byte[] stream in streams)
         {
-            string content = Encoding.Latin1.GetString(stream);
-            if (content.Contains("beginbfchar", StringComparison.Ordinal) || content.Contains("beginbfrange", StringComparison.Ordinal))
+            try
             {
-                continue;
-            }
+                string content = Encoding.Latin1.GetString(stream);
+                if (content.Contains("beginbfchar", StringComparison.Ordinal) || content.Contains("beginbfrange", StringComparison.Ordinal))
+                {
+                    continue;
+                }
 
-            ParseContentStreamOperators(stream, cidUnicodeMap, lines, currentLine);
-            FlushLine(lines, currentLine);
+                ParseContentStreamOperators(stream, cidUnicodeMap, lines, currentLine);
+                FlushLine(lines, currentLine);
+            }
+            catch (Exception ex) when (ex is FormatException or ArgumentException or DecoderFallbackException or IndexOutOfRangeException)
+            {
+                currentLine.Clear();
+            }
         }
 
         return lines;
@@ -1116,7 +1388,7 @@ public sealed partial class DeterministicPdfExtractor
         return (scrubbed, firstDecodedDob, redacted);
     }
 
-    private static string? TryMatchHeaderField(string line, Regex pattern)
+    private static string? TryMatchHeaderField(string line, Regex pattern, bool truncateInlineFields = false)
     {
         Match match = pattern.Match(line);
         if (!match.Success)
@@ -1125,17 +1397,27 @@ public sealed partial class DeterministicPdfExtractor
         }
 
         string value = match.Groups["val"].Value.Trim();
-        if (value.Contains(RedactedNationalIdPlaceholder, StringComparison.Ordinal))
+        if (truncateInlineFields)
         {
-            value = value.Replace(RedactedNationalIdPlaceholder, string.Empty, StringComparison.Ordinal).Trim(' ', ',', ';', '|', '-');
+            Match trailing = InlineHeaderFieldBoundaryRegex().Match(value);
+            if (trailing.Success && trailing.Index > 0)
+            {
+                value = value[..trailing.Index];
+            }
         }
 
+        if (value.Contains(RedactedNationalIdPlaceholder, StringComparison.Ordinal))
+        {
+            value = value.Replace(RedactedNationalIdPlaceholder, string.Empty, StringComparison.Ordinal);
+        }
+
+        value = value.Trim(' ', ',', ';', '|', '-');
         return value.Length > 0 ? value : null;
     }
 
     private static bool TryParseFlexibleDate(string rawDateText, out DateOnly result)
     {
-        string token = rawDateText.Trim();
+        string token = SpacedDotRegex().Replace(rawDateText.Trim(), ".");
         int spaceIdx = token.IndexOf(' ', StringComparison.Ordinal);
         if (spaceIdx > 0)
         {
@@ -1231,6 +1513,13 @@ public sealed partial class DeterministicPdfExtractor
         List<ExtractedPdfLabRow> parsedRows = [];
         foreach (string line in redactedLines)
         {
+            List<ExtractedPdfLabRow>? multiRows = await TryParseInlineMultiAnalyteRowsAsync(line, languageTag, ct).ConfigureAwait(false);
+            if (multiRows is { Count: >= 2 })
+            {
+                parsedRows.AddRange(multiRows);
+                continue;
+            }
+
             ExtractedPdfLabRow? row = await TryParseSingleLabRowAsync(line, languageTag, ct).ConfigureAwait(false);
             if (row is not null)
             {
@@ -1239,6 +1528,31 @@ public sealed partial class DeterministicPdfExtractor
         }
 
         return parsedRows;
+    }
+
+    private async Task<List<ExtractedPdfLabRow>?> TryParseInlineMultiAnalyteRowsAsync(
+        string line,
+        string languageTag,
+        CancellationToken ct)
+    {
+        MatchCollection matches = InlineAnalyteSegmentRegex().Matches(line);
+        if (matches.Count < 2)
+        {
+            return null;
+        }
+
+        List<ExtractedPdfLabRow> segmentRows = new(matches.Count);
+        for (int i = 0; i < matches.Count; i++)
+        {
+            ExtractedPdfLabRow? built = await BuildExtractedLabRowFromMatchGroupsAsync(matches[i].Groups, requireRecognizedUnitOrCatalog: true, languageTag, ct)
+                .ConfigureAwait(false);
+            if (built is not null)
+            {
+                segmentRows.Add(built);
+            }
+        }
+
+        return segmentRows.Count >= 2 ? segmentRows : null;
     }
 
     private async Task<ExtractedPdfLabRow?> TryParseSingleLabRowAsync(
@@ -1257,24 +1571,36 @@ public sealed partial class DeterministicPdfExtractor
             return null;
         }
 
-        string rawLabel = rowMatch.Groups["name"].Value.Trim(' ', ':', '|', '\t', '-');
-        if (rawLabel.Length < 2 || rawLabel.All(static c => !char.IsLetter(c))
-            || !TryParseLocalizedDecimal(rowMatch.Groups["val"].Value, out decimal rawValue))
+        return await BuildExtractedLabRowFromMatchGroupsAsync(rowMatch.Groups, requireRecognizedUnitOrCatalog: false, languageTag, ct)
+            .ConfigureAwait(false);
+    }
+
+    private async Task<ExtractedPdfLabRow?> BuildExtractedLabRowFromMatchGroupsAsync(
+        GroupCollection groups,
+        bool requireRecognizedUnitOrCatalog,
+        string languageTag,
+        CancellationToken ct)
+    {
+        string rawLabel = groups["name"].Value.Trim(' ', ':', '|', '\t', '-', ';', ',');
+        if (rawLabel.Length < 2
+            || !rawLabel.Any(char.IsLetter)
+            || IsNonAnalyteHeaderToken(rawLabel)
+            || !TryParseLocalizedDecimal(groups["val"].Value, out decimal rawValue))
         {
             return null;
         }
 
-        string comparator = string.IsNullOrWhiteSpace(rowMatch.Groups["comp"].Value) ? "=" : rowMatch.Groups["comp"].Value.Trim();
-        string rawUnit = rowMatch.Groups["unit"].Value.Trim();
-        string? rawRangeText = rowMatch.Groups["range"].Success && !string.IsNullOrWhiteSpace(rowMatch.Groups["range"].Value)
-            ? rowMatch.Groups["range"].Value.Trim()
-            : null;
-        LabAbnormalityClassification? printedFlag = ParsePrintedFlag(rowMatch.Groups["flag"].Value);
+        string comparator = string.IsNullOrWhiteSpace(groups["comp"].Value) ? "=" : groups["comp"].Value.Trim();
+        string rawUnit = groups["unit"].Value.Trim();
+        string? rawRangeText = ExtractOptionalRangeGroup(groups);
+        LabAbnormalityClassification? printedFlag = ParsePrintedFlag(groups["flag"].Value);
         (decimal? refLowRaw, decimal? refHighRaw) = ParseReferenceInterval(rawRangeText);
 
-        AnalyteCatalogMatch? match = _catalog is not null
-            ? await _catalog.LookupAnalyteAsync(rawLabel, specimenMatrixHint: null, languageTagHint: languageTag, ct).ConfigureAwait(false)
-            : null;
+        AnalyteCatalogMatch? match = await LookupAnalyteWithPrefixFallbackAsync(rawLabel, languageTag, ct).ConfigureAwait(false);
+        if (requireRecognizedUnitOrCatalog && match is null && !IsRecognizedRawClinicalUnit(rawUnit))
+        {
+            return null;
+        }
 
         (UcumUnit? canonicalUnit, decimal conversionFactor) = ResolveCanonicalUnitAndFactor(rawUnit, match);
         decimal canonicalValue = Math.Round(rawValue * conversionFactor, 4, MidpointRounding.AwayFromZero);
@@ -1296,6 +1622,85 @@ public sealed partial class DeterministicPdfExtractor
             ReferenceRangeRawText: rawRangeText,
             PrintedAbnormalFlag: printedFlag,
             CatalogMatch: match);
+    }
+
+    private static string? ExtractOptionalRangeGroup(GroupCollection groups)
+    {
+        if (groups["range"].Success && !string.IsNullOrWhiteSpace(groups["range"].Value))
+        {
+            return groups["range"].Value.Trim();
+        }
+
+        return groups["range2"].Success && !string.IsNullOrWhiteSpace(groups["range2"].Value)
+            ? groups["range2"].Value.Trim()
+            : null;
+    }
+
+    private async Task<AnalyteCatalogMatch?> LookupAnalyteWithPrefixFallbackAsync(
+        string rawLabel,
+        string languageTag,
+        CancellationToken ct)
+    {
+        if (_catalog is null)
+        {
+            return null;
+        }
+
+        AnalyteCatalogMatch? direct = await _catalog
+            .LookupAnalyteAsync(rawLabel, specimenMatrixHint: null, languageTagHint: languageTag, ct)
+            .ConfigureAwait(false);
+        if (direct is not null)
+        {
+            return direct;
+        }
+
+        (string stripped, SpecimenMatrix? matrixHint) = StripSpecimenPrefixForLookup(rawLabel);
+        return !string.Equals(stripped, rawLabel, StringComparison.Ordinal)
+            ? await _catalog.LookupAnalyteAsync(stripped, matrixHint, languageTagHint: languageTag, ct).ConfigureAwait(false)
+            : null;
+    }
+
+    private static (string Stripped, SpecimenMatrix? Matrix) StripSpecimenPrefixForLookup(string rawLabel)
+    {
+        ReadOnlySpan<(string Prefix, SpecimenMatrix Matrix)> prefixes =
+        [
+            ("P-P-", SpecimenMatrix.SerumOrPlasma),
+            ("fS-", SpecimenMatrix.SerumOrPlasma),
+            ("fP-", SpecimenMatrix.SerumOrPlasma),
+            ("dU-", SpecimenMatrix.Urine24Hour),
+            ("vB-", SpecimenMatrix.VenousBlood),
+            ("kB-", SpecimenMatrix.CapillaryBlood),
+            ("S-", SpecimenMatrix.SerumOrPlasma),
+            ("P-", SpecimenMatrix.SerumOrPlasma),
+            ("B-", SpecimenMatrix.WholeBlood),
+            ("U-", SpecimenMatrix.UrineSpot),
+            ("F-", SpecimenMatrix.Stool),
+        ];
+
+        string trimmed = rawLabel.Trim();
+        foreach ((string prefix, SpecimenMatrix matrix) in prefixes)
+        {
+            if (trimmed.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) && trimmed.Length > prefix.Length)
+            {
+                return (trimmed[prefix.Length..].Trim(), matrix);
+            }
+        }
+
+        return (trimmed, null);
+    }
+
+    private static bool IsNonAnalyteHeaderToken(string label) =>
+        HeaderKeywordTokenRegex().IsMatch(label);
+
+    private static bool IsRecognizedRawClinicalUnit(string rawUnit)
+    {
+        string normalizedUpper = rawUnit.Trim()
+            .Replace('μ', 'u')
+            .Replace('µ', 'u')
+            .Replace('²', '2')
+            .ToUpperInvariant();
+        return MapRawUpperUnitToUcum(normalizedUpper) is not null
+            || IsSecondsPerMinuteEgfrUnit(normalizedUpper);
     }
 
     private static bool IsHeaderMetadataLine(string line) =>
@@ -1370,12 +1775,19 @@ public sealed partial class DeterministicPdfExtractor
         string normalizedUpper = trimmed
             .Replace('μ', 'u')
             .Replace('µ', 'u')
+            .Replace('²', '2')
             .ToUpperInvariant();
 
         if (normalizedUpper is "UKAT/L" or "UKAT/1" && catalogMatch is not null
             && string.Equals(catalogMatch.CanonicalUcumUnit.Value, "U/L", StringComparison.Ordinal))
         {
             return (catalogMatch.CanonicalUcumUnit, 60.0m);
+        }
+
+        if (IsSecondsPerMinuteEgfrUnit(normalizedUpper)
+            && (catalogMatch is null || string.Equals(catalogMatch.CanonicalUcumUnit.Value, "mL/min/{1.73_m2}", StringComparison.Ordinal)))
+        {
+            return (new UcumUnit("mL/min/{1.73_m2}"), 60.0m);
         }
 
         string? mappedUcum = MapRawUpperUnitToUcum(normalizedUpper);
@@ -1395,6 +1807,9 @@ public sealed partial class DeterministicPdfExtractor
             ? (fallback, 1.0m)
             : (catalogMatch?.CanonicalUcumUnit, 1.0m);
     }
+
+    private static bool IsSecondsPerMinuteEgfrUnit(string normalizedUpper) =>
+        normalizedUpper is "ML/S/1.73M2" or "ML/S/1,73M2" or "ML/S/{1.73_M2}" or "МЛ/С/1.73М2" or "МЛ/С/1,73М2";
 
     private static string? MapRawUpperUnitToUcum(string normalizedUpper) => normalizedUpper switch
     {
@@ -1445,35 +1860,71 @@ public sealed partial class DeterministicPdfExtractor
     [StructLayout(LayoutKind.Auto)]
     private readonly record struct PdfToken(PdfTokenKind Kind, string TextValue, double NumericValue);
 
+    [GeneratedRegex(@"(?:^|[\r\n\s])\d+\s+\d+\s+obj(?=$|[\r\n\s<])", RegexOptions.ExplicitCapture | RegexOptions.CultureInvariant, matchTimeoutMilliseconds: 1000)]
+    private static partial Regex EnclosingPdfObjHeaderRegex();
+
+    [GeneratedRegex(@"/Fl(?=$|[\s/\[\]<>()])", RegexOptions.ExplicitCapture | RegexOptions.CultureInvariant, matchTimeoutMilliseconds: 1000)]
+    private static partial Regex AbbreviatedFlateFilterRegex();
+
+    [GeneratedRegex(@"(?:/Subtype\s*/(?:Image|Type1C|CIDFontType0C|OpenType)|/Type\s*/(?:XRef|Metadata)|/(?:DCTDecode|DCT|JPXDecode|CCITTFaxDecode|CCF|JBIG2Decode)|/Length1\s+\d+)(?=$|[\s/\[\]<>()])", RegexOptions.ExplicitCapture | RegexOptions.CultureInvariant, matchTimeoutMilliseconds: 1000)]
+    private static partial Regex NonTextBinaryStreamRegex();
+
+    [GeneratedRegex(@"/Predictor\s+(?<val>\d+)", RegexOptions.ExplicitCapture | RegexOptions.CultureInvariant, matchTimeoutMilliseconds: 1000)]
+    private static partial Regex PredictorParamRegex();
+
+    [GeneratedRegex(@"/Columns\s+(?<val>\d+)", RegexOptions.ExplicitCapture | RegexOptions.CultureInvariant, matchTimeoutMilliseconds: 1000)]
+    private static partial Regex ColumnsParamRegex();
+
+    [GeneratedRegex(@"/Colors\s+(?<val>\d+)", RegexOptions.ExplicitCapture | RegexOptions.CultureInvariant, matchTimeoutMilliseconds: 1000)]
+    private static partial Regex ColorsParamRegex();
+
+    [GeneratedRegex(@"/BitsPerComponent\s+(?<val>\d+)", RegexOptions.ExplicitCapture | RegexOptions.CultureInvariant, matchTimeoutMilliseconds: 1000)]
+    private static partial Regex BitsPerComponentParamRegex();
+
     [GeneratedRegex(@"<(?<src>[0-9A-Fa-f]+)>\s*<(?<dst>[0-9A-Fa-f]+)>", RegexOptions.ExplicitCapture | RegexOptions.CultureInvariant, matchTimeoutMilliseconds: 1000)]
     private static partial Regex BfCharEntryRegex();
 
     [GeneratedRegex(@"<(?<start>[0-9A-Fa-f]+)>\s*<(?<end>[0-9A-Fa-f]+)>\s*<(?<base>[0-9A-Fa-f]+)>", RegexOptions.ExplicitCapture | RegexOptions.CultureInvariant, matchTimeoutMilliseconds: 1000)]
     private static partial Regex BfRangeEntryRegex();
 
-    [GeneratedRegex(@"\b[0-9]{2}(?:0[1-9]|1[0-2]|2[1-9]|3[0-2]|5[1-9]|6[0-2]|7[1-9]|8[0-2])(?:0[1-9]|[12][0-9]|3[01])\s*/\s*[0-9]{3,4}\b", RegexOptions.ExplicitCapture | RegexOptions.CultureInvariant, matchTimeoutMilliseconds: 1000)]
+    [GeneratedRegex(@"\b[0-9]{2}\s*(?:0[1-9]|1[0-2]|2[1-9]|3[0-2]|5[1-9]|6[0-2]|7[1-9]|8[0-2])\s*(?:0[1-9]|[12][0-9]|3[01]|5[1-9]|[67][0-9]|8[01])\s*/\s*[0-9]{3,4}\b", RegexOptions.ExplicitCapture | RegexOptions.CultureInvariant, matchTimeoutMilliseconds: 1000)]
     private static partial Regex SlashedBirthNumberRegex();
 
-    [GeneratedRegex(@"(?<prefix>(?:rodn[eé]\s*[cč][ií]slo|\br[cč]\b|[cč][ií]slo\s*poji[sš]t[eě]nce)\s*[:=]\s*)(?<digits>[0-9]{9,10})\b", RegexOptions.IgnoreCase | RegexOptions.ExplicitCapture | RegexOptions.CultureInvariant, matchTimeoutMilliseconds: 1000)]
+    [GeneratedRegex(@"(?<prefix>(?:rodn[eé]\s*[cč][ií]slo|\br[cč]\b|[cč][ií]slo\s*poji[sš]t[eě]nce|\b[cč]p\b)\s*[:=]\s*)(?<digits>(?:[0-9]{2}\s+){2}[0-9]{2}\s*[0-9]{3,4}|[0-9]{9,10})\b", RegexOptions.IgnoreCase | RegexOptions.ExplicitCapture | RegexOptions.CultureInvariant, matchTimeoutMilliseconds: 1000)]
     private static partial Regex LabeledSlashlessNationalIdRegex();
 
-    [GeneratedRegex(@"^(?:Pacient(?:ka)?|Jm[eé]no(?:\s+a\s+p[rř][ií]jmen[ií])?|Patient(?:\s+Name)?|Name|Пациент|ФИО)\s*[:=]\s*(?<val>.+)$", RegexOptions.IgnoreCase | RegexOptions.ExplicitCapture | RegexOptions.CultureInvariant, matchTimeoutMilliseconds: 1000)]
+    [GeneratedRegex(@"(?:^|[\s;|])(?:Pacient(?:ka)?|Jm[eé]no(?:\s+a\s+p[rř][ií]jmen[ií])?|Patient(?:\s+Name)?|Name|Пациент|ФИО)\s*[:=]\s*(?<val>[^|;\r\n]+)", RegexOptions.IgnoreCase | RegexOptions.ExplicitCapture | RegexOptions.CultureInvariant, matchTimeoutMilliseconds: 1000)]
     private static partial Regex HeaderNameRegex();
 
-    [GeneratedRegex(@"^(?:Datum\s+narozen[ií]|Nar(?:\.|ozen[ií])|Date\s+of\s+Birth|DOB|Birth\s+Date|Дата\s+рождения)\s*[:=]\s*(?<val>.+)$", RegexOptions.IgnoreCase | RegexOptions.ExplicitCapture | RegexOptions.CultureInvariant, matchTimeoutMilliseconds: 1000)]
+    [GeneratedRegex(@"\s+(?:Datum\s+narozen[ií]|Narozen(?:[aá]|o|[ií])?\b|Nar\.|Date\s+of\s+Birth|\bDOB\b|Birth\s*Date|Дата\s+рождения|Rodn[eé]\s*[cč][ií]slo|\bR[CČ]\b|[CČ][ií]slo\s*poji[sš]t[eě]nce|\b[CČ]P\b|Poji[sš][tť]ovna|Pohlav[ií]|Sex\s*:|Gender\s*:|\[REDACTED_NATIONAL_ID\])", RegexOptions.IgnoreCase | RegexOptions.ExplicitCapture | RegexOptions.CultureInvariant, matchTimeoutMilliseconds: 1000)]
+    private static partial Regex InlineHeaderFieldBoundaryRegex();
+
+    [GeneratedRegex(@"(?:^|[\s,;(|])(?:Datum\s+narozen[ií]|Narozen(?:[aá]|o|[ií])?|Nar\.|Date\s+of\s+Birth|\bDOB\b|Birth\s+Date|Дата\s+рождения)(?:\s*[:=]\s*|\s+)(?<val>\d{4}-\d{2}-\d{2}|\d{1,2}\.\s*\d{1,2}\.\s*\d{4}|\d{1,2}/\d{1,2}/\d{4})", RegexOptions.IgnoreCase | RegexOptions.ExplicitCapture | RegexOptions.CultureInvariant, matchTimeoutMilliseconds: 1000)]
     private static partial Regex HeaderDobRegex();
 
-    [GeneratedRegex(@"^(?:Datum\s+odb[eě]ru|Odb[eě]r|Specimen\s+(?:Collected|Date)|Collected(?:\s+At)?|Collection\s+Date|Дата\s+(?:взятия(?:\s+биоматериала)?|сбора))\s*[:=]\s*(?<val>.+)$", RegexOptions.IgnoreCase | RegexOptions.ExplicitCapture | RegexOptions.CultureInvariant, matchTimeoutMilliseconds: 1000)]
+    [GeneratedRegex(@"(?:^|[\s,;(|])(?:Datum\s+odb[eě]ru|Odb[eě]r|Specimen\s+(?:Collected|Date)|Collected(?:\s+At)?|Collection\s+Date|Дата\s+(?:взятия(?:\s+биоматериала)?|сбора))\s*[:=]\s*(?<val>\d{4}-\d{2}-\d{2}(?:[T ]\d{1,2}:\d{2}(?::\d{2})?(?:Z|[+-]\d{2}:?\d{2})?)?|\d{1,2}\.\s*\d{1,2}\.\s*\d{4}(?:\s+\d{1,2}:\d{2})?)", RegexOptions.IgnoreCase | RegexOptions.ExplicitCapture | RegexOptions.CultureInvariant, matchTimeoutMilliseconds: 1000)]
     private static partial Regex HeaderSpecimenDateRegex();
 
     [GeneratedRegex(@"^(?:Laborato[rř]|Pracovi[sš]t[eě]|Laboratory|Facility|Лаборатория)\s*[:=]\s*(?<val>.+)$", RegexOptions.IgnoreCase | RegexOptions.ExplicitCapture | RegexOptions.CultureInvariant, matchTimeoutMilliseconds: 1000)]
     private static partial Regex HeaderFacilityRegex();
 
+    [GeneratedRegex(@"^(?:Pacient(?:ka)?|Jm[eé]no|Datum|Narozen[aáoí]?|Nar|Odb[eě]r|Laborato[rř]|Pracovi[sš]t[eě]|Patient|Date|DOB|Specimen|Collected|Laboratory|Facility|Пациент|ФИО|Дата|Лаборатория)$", RegexOptions.IgnoreCase | RegexOptions.ExplicitCapture | RegexOptions.CultureInvariant, matchTimeoutMilliseconds: 1000)]
+    private static partial Regex HeaderKeywordTokenRegex();
+
     [GeneratedRegex(
-        @"^(?<name>[^\d<>≤≥:=]+?(?:\([A-Za-zА-Яа-я0-9]+\))?)\s*[:|\t ]+\s*(?<comp><=|>=|<|>|=)?\s*(?<val>\d+(?:[.,]\d+)?)\s+(?<unit>(?:10\^[0-9]+/[A-Za-zА-Яа-я]+|10\*[0-9]+/[A-Za-zА-Яа-я]+|x10\^[0-9]+/[A-Za-zА-Яа-я]+|[A-Za-zА-Яа-яµμ%]+(?:/[A-Za-zА-Яа-я0-9.,_{}]+)*))(?:\s+\[?(?<range>(?:<=|>=|<|>)?\s*\d+(?:[.,]\d+)?(?:\s*[-–]\s*\d+(?:[.,]\d+)?)?)\]?)?(?:\s+(?<flag>HH|LL|H|L|N|A|\+\+|--|\+|↑|↓|\*))?\s*$",
+        @"(?:^|\s|;|,)(?<name>(?:(?:fS|fP|P-P|P_P|dU|vB|kB|S|P|B|U|F)[-_])?(?:25[-\s]?OH[-\s]+)?[A-Za-zА-Яа-яČčĎďĚěŇňŘřŠšŤťÚúŮůÝýŽžÁáÉéÍíÓó][A-Za-zА-Яа-яČčĎďĚěŇňŘřŠšŤťÚúŮůÝýŽžÁáÉéÍíÓó0-9()/_-]{0,30})\s*[:=]\s*(?<comp><=|>=|<|>|=)?\s*(?<val>\d+(?:[.,]\d+)?)\s*(?<unit>10\^[0-9]+/[A-Za-zА-Яа-я]+|10\*[0-9]+/[A-Za-zА-Яа-я]+|x10\^[0-9]+/[A-Za-zА-Яа-я]+|[A-Za-zА-Яа-яµμ%]+(?:/[A-Za-zА-Яа-я0-9.,_{}²]+)*)(?:\s+(?:\[(?<range>[^\]]+)\]|\((?<range2>(?:<=|>=|<|>)?\s*\d+(?:[.,]\d+)?(?:\s*[-–]\s*\d+(?:[.,]\d+)?)?)\)))?(?:\s+(?<flag>HH|LL|H|L|\+\+|--|\+|↑|↓|\*))?(?=\s+|$|;|,)",
+        RegexOptions.ExplicitCapture | RegexOptions.CultureInvariant,
+        matchTimeoutMilliseconds: 1000)]
+    private static partial Regex InlineAnalyteSegmentRegex();
+
+    [GeneratedRegex(
+        @"^(?<name>(?:25[-\s]?OH\s+|25\(OH\))?[A-Za-zА-Яа-яČčĎďĚěŇňŘřŠšŤťÚúŮůÝýŽžÁáÉéÍíÓó][^\n<>≤≥:=|]*?(?:\([A-Za-zА-Яа-я0-9]+\))?)\s*[:|\t ]+\s*(?<comp><=|>=|<|>|=)?\s*(?<val>\d+(?:[.,]\d+)?)\s+(?<unit>(?:10\^[0-9]+/[A-Za-zА-Яа-я]+|10\*[0-9]+/[A-Za-zА-Яа-я]+|x10\^[0-9]+/[A-Za-zА-Яа-я]+|[A-Za-zА-Яа-яµμ%]+(?:/[A-Za-zА-Яа-я0-9.,_{}²]+)*))(?:\s+[\[(]?(?<range>(?:<=|>=|<|>)?\s*\d+(?:[.,]\d+)?(?:\s*[-–]\s*\d+(?:[.,]\d+)?)?)[\])]?)?(?:\s+(?<flag>HH|LL|H|L|N|A|\+\+|--|\+|↑|↓|\*))?\s*$",
         RegexOptions.ExplicitCapture | RegexOptions.CultureInvariant,
         matchTimeoutMilliseconds: 1000)]
     private static partial Regex LabRowPatternRegex();
+
+    [GeneratedRegex(@"\.\s+", RegexOptions.ExplicitCapture | RegexOptions.CultureInvariant, matchTimeoutMilliseconds: 1000)]
+    private static partial Regex SpacedDotRegex();
 
     [GeneratedRegex(@"^(?<low>\d+(?:[.,]\d+)?)\s*[-–]\s*(?<high>\d+(?:[.,]\d+)?)$", RegexOptions.ExplicitCapture | RegexOptions.CultureInvariant, matchTimeoutMilliseconds: 1000)]
     private static partial Regex ReferenceSpanRegex();

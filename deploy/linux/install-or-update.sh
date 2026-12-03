@@ -386,10 +386,12 @@ install -d -m 0700 -o "${SERVICE_USER}" -g "${SERVICE_USER}" \
     "${DATA_ROOT}/keys" \
     "${DATA_ROOT}/users" \
     "${DATA_ROOT}/runtime"
+install -d -m 0700 -o "${SERVICE_USER}" -g "${SERVICE_USER}" "${DATA_ROOT}/runtime/copilot-state"
 install -d -m 0500 -o "${SERVICE_USER}" -g "${SERVICE_USER}" "${DATA_ROOT}/runtime/empty-jail"
 
 chown -R "${SERVICE_USER}:${SERVICE_USER}" "${DATA_ROOT}"
 chmod 0700 "${DATA_ROOT}" "${DATA_ROOT}/keys" "${DATA_ROOT}/users" "${DATA_ROOT}/runtime"
+chmod 0700 "${DATA_ROOT}/runtime/copilot-state"
 chmod 0500 "${DATA_ROOT}/runtime/empty-jail"
 find "${DATA_ROOT}/keys" "${DATA_ROOT}/users" -type d -exec chmod 0700 {} +
 find "${DATA_ROOT}/keys" "${DATA_ROOT}/users" -type f -exec chmod 0600 {} +

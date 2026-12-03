@@ -117,6 +117,7 @@ internal static partial class CliDoctorRunner
             DoctorCheckItemDto userVaultsCheck = await CheckUserVaultsAsync(
                 canonicalDataRoot,
                 connectionFactory,
+                context.TimeProvider,
                 purgedRevokedUsers,
                 context.Redactor,
                 ct).ConfigureAwait(false);
@@ -412,6 +413,7 @@ internal static partial class CliDoctorRunner
     private static async Task<DoctorCheckItemDto> CheckUserVaultsAsync(
         string canonicalDataRoot,
         SqlCipherConnectionFactory connectionFactory,
+        TimeProvider timeProvider,
         HashSet<Guid> purgedRevokedUsers,
         CliSecretRedactor redactor,
         CancellationToken ct)
@@ -442,7 +444,13 @@ internal static partial class CliDoctorRunner
                     continue;
                 }
 
-                string? vaultFailure = await VerifySingleUserVaultAsync(userDir, medicalDbPath, userId, connectionFactory, ct).ConfigureAwait(false);
+                string? vaultFailure = await VerifySingleUserVaultAsync(
+                    userDir,
+                    medicalDbPath,
+                    userId,
+                    connectionFactory,
+                    timeProvider,
+                    ct).ConfigureAwait(false);
                 if (vaultFailure is not null)
                 {
                     return new DoctorCheckItemDto("storage.uservaults", FailStatus, redactor.Redact(vaultFailure));
@@ -457,7 +465,7 @@ internal static partial class CliDoctorRunner
                 PassStatus,
                 $"{countText}/{countText} SQLCipher user vaults passed PRAGMA quick_check");
         }
-        catch (Exception ex) when (ex is SqliteException or CryptographicException or IOException or UnauthorizedAccessException)
+        catch (Exception ex) when (ex is SqliteException or CryptographicException or IOException or UnauthorizedAccessException or InvalidOperationException)
         {
             return new DoctorCheckItemDto(
                 "storage.uservaults",
@@ -471,6 +479,7 @@ internal static partial class CliDoctorRunner
         string medicalDbPath,
         Guid userId,
         SqlCipherConnectionFactory connectionFactory,
+        TimeProvider timeProvider,
         CancellationToken ct)
     {
         string canonicalUserId = UuidV7.FormatCanonical(userId);
@@ -485,13 +494,52 @@ internal static partial class CliDoctorRunner
             return $"Missing blobs/ directory for provisioned user '{canonicalUserId}'.";
         }
 
+        (string? initialFailure, long initialVersion) = await InspectReadOnlyUserVaultAsync(userId, canonicalUserId, connectionFactory, ct)
+            .ConfigureAwait(false);
+        if (initialFailure is not null)
+        {
+            return initialFailure;
+        }
+
+        if (initialVersion is > 0 and < MedicalVaultSchemaMigrator.CurrentVersion)
+        {
+            SqliteConnection writableConnection = await connectionFactory.OpenMedicalVaultConnectionAsync(userId, ct).ConfigureAwait(false);
+            await using (writableConnection.ConfigureAwait(false))
+            {
+                await MedicalVaultSchemaMigrator.MigrateAsync(writableConnection, timeProvider, ct).ConfigureAwait(false);
+            }
+
+            (string? migratedFailure, long migratedVersion) = await InspectReadOnlyUserVaultAsync(userId, canonicalUserId, connectionFactory, ct)
+                .ConfigureAwait(false);
+            if (migratedFailure is not null)
+            {
+                return migratedFailure;
+            }
+
+            initialVersion = migratedVersion;
+        }
+
+        if (initialVersion != MedicalVaultSchemaMigrator.CurrentVersion)
+        {
+            return $"Vault '{canonicalUserId}' has unexpected schema version {initialVersion.ToString(CultureInfo.InvariantCulture)}.";
+        }
+
+        return null;
+    }
+
+    private static async Task<(string? Failure, long SchemaVersion)> InspectReadOnlyUserVaultAsync(
+        Guid userId,
+        string canonicalUserId,
+        SqlCipherConnectionFactory connectionFactory,
+        CancellationToken ct)
+    {
         SqliteConnection connection = await connectionFactory.OpenReadOnlyMedicalVaultConnectionAsync(userId, ct).ConfigureAwait(false);
         await using (connection.ConfigureAwait(false))
         {
             string? cipherErr = await RunCipherIntegrityCheckAsync(connection, ct).ConfigureAwait(false);
             if (cipherErr is not null)
             {
-                return $"Vault '{canonicalUserId}': {cipherErr}";
+                return ($"Vault '{canonicalUserId}': {cipherErr}", 0L);
             }
 
             using (SqliteCommand quickCmd = connection.CreateCommand())
@@ -500,20 +548,15 @@ internal static partial class CliDoctorRunner
                 string? quickResult = await quickCmd.ExecuteScalarAsync(ct).ConfigureAwait(false) as string;
                 if (!string.Equals(quickResult, "ok", StringComparison.OrdinalIgnoreCase))
                 {
-                    return $"Vault '{canonicalUserId}' failed PRAGMA quick_check: {quickResult ?? "null"}.";
+                    return ($"Vault '{canonicalUserId}' failed PRAGMA quick_check: {quickResult ?? "null"}.", 0L);
                 }
             }
 
             using SqliteCommand versionCmd = connection.CreateCommand();
             versionCmd.CommandText = "SELECT coalesce(max(version), 0) FROM schema_migrations;";
             long version = (long)(await versionCmd.ExecuteScalarAsync(ct).ConfigureAwait(false) ?? 0L);
-            if (version != MedicalVaultSchemaMigrator.CurrentVersion)
-            {
-                return $"Vault '{canonicalUserId}' has unexpected schema version {version.ToString(CultureInfo.InvariantCulture)}.";
-            }
+            return (null, version);
         }
-
-        return null;
     }
 
     private static async Task<string?> RunCipherIntegrityCheckAsync(SqliteConnection connection, CancellationToken ct)
@@ -698,10 +741,14 @@ internal static partial class CliDoctorRunner
 
         if (options.Mode == LlmInferenceMode.Copilot)
         {
+            string? ghToken = CliConfigurationResolver.GetEnvironmentValue(context.Environment, "COPILOT_GITHUB_TOKEN")
+                ?? CliConfigurationResolver.GetEnvironmentValue(context.Environment, "GH_TOKEN")
+                ?? CliConfigurationResolver.GetEnvironmentValue(context.Environment, "GITHUB_TOKEN");
+            string tokenSource = string.IsNullOrWhiteSpace(ghToken) ? "logged-in-user" : "token-configured";
             return new DoctorCheckItemDto(
                 "inference.backend",
                 PassStatus,
-                $"mode={wireMode} auth={wireAuth} wire={wireApi} (primary={options.Model}, verifier={options.VerifierModel})");
+                $"mode={wireMode} auth={wireAuth} wire={wireApi} ({tokenSource}, primary={options.Model}, verifier={options.VerifierModel})");
         }
 
         if (offline)

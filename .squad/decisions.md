@@ -95,7 +95,7 @@
 ### 2026-11-30T13:16:57.055+01:00: ADR-010 — Post-Review Canonical Alignment for Inference Backends & Personal Trainer
 - **By:** Squad (Coordinator) enforcing `reviewer` & `Rai` review gates
 - **What:**
-  1. **Synthetic Test Canaries:** Never place strings matching `sk-*` or real key regexes in specs/tests; use `TEST_REDACTED_API_KEY_PLACEHOLDER` so `.githooks/pre-commit` and `verify-repo-guards.ps1` remain strict with zero exceptions.
+  1. **Synthetic Test Canaries:** Never place strings matching OpenAI-prefixed key literals or real key regexes in specs/tests; use `TEST_REDACTED_API_KEY_PLACEHOLDER` so `.githooks/pre-commit` and `verify-repo-guards.ps1` remain strict with zero exceptions.
   2. **ADR-008 Inference & `Azure.Identity` Alignment:**
      - `Azure.Core` and `Azure.Identity` are permitted in `AiMedical.Harness`, `AiMedical.Bot.Host`, and `AiMedical.Cli` (for `aimed doctor` Entra ID token checks), and forbidden in `Domain`, `ClinicalEngine`, `Grounding`, and `Storage`.
      - `LlmInferenceOptions` includes `bool AllowLoopbackHttp = false` (`AIMED__INFERENCE__ALLOWLOOPBACKHTTP`), snake_case enum binding (`copilot`, `openai_compatible`, `azure_foundry`; `responses`, `completions`; `entra_id`, `api_key`, `none`), remote `https://` enforcement (e.g., `https://vllm.internal.example/v1`), `Type = "openai"` for `/openai/v1/` or Foundry `/models` routes vs `Type = "azure"` for native Azure resource or `/api/projects/<project>` routes, and explicit Zero-Data-Retention (ZDR) + PII-scrubbing guidance in `specs/03`, `.env.example`, and `README.md`.
@@ -125,6 +125,19 @@
      - Triggered on `v*.*.*` tags and `workflow_dispatch`; runs full CI/PHI/Squad gates, publishes self-contained `linux-x64` and `linux-arm64` bundles (`PublishSingleFile=false` so native `copilot-runtime`, `runtime.node`, and `libe_sqlcipher.so` sidecars remain intact alongside `AiMedical.Bot.Host` and `aimed`), includes `deploy/linux/{install-or-update.sh,aimed-bot.service,aimed-launcher.sh,aimed.env.example}`, emits `SHA256SUMS.txt`, and uploads to GitHub Releases.
      - `install-or-update.sh` verifies `SHA256SUMS.txt`, extracts into `/opt/aimed/releases/<version>/`, atomically flips `/opt/aimed/current`, restarts `aimed-bot.service` (auto-applying forward-only idempotent SQLCipher schema migrations without touching `--data-root`), and retains the previous 2 releases for instant symlink rollback.
 - **Why:** Delivers immediate turnkey Linux installation, zero-data-loss OS reinstall survival, clean terminal `aimed` ergonomics, and atomic upgrades/rollbacks.
+
+### 2026-12-03T08:43:11.034+01:00: ADR-012 — Zero-Emoji Clinical Tone, Instant Multi-Persona Provisioning, Wizard-Free Fluent Chat & Runtime/PDF Reliability Fixes
+- **By:** Arkady Magomedov & Squad
+- **What:**
+  1. **Strict Zero-Emoji Policy:** Remove all emojis and decorative symbols from 100% of Forum Topic titles (`General Physician`, `Personal Trainer`), bot messages, headers, buttons, chart captions, disclaimers, and LLM prompts; enforce calm, concise professional prose.
+  2. **Instant All-Persona Provisioning & Zero Guided Wizards:**
+     - Redeeming `/start <token>` (or any next message from an account still in `pending_onboarding`) immediately activates the account, creates the primary `Self` profile (`date_of_birth` and `sex_at_birth` optional until extracted from uploaded PDFs or mentioned naturally in chat via `update_patient_demographics`), and creates all specialist Forum Topics (`General Physician` and `Personal Trainer`) at once.
+     - Remove the multi-step onboarding wizard and the 5-step Personal Trainer goal wizard (`TrainerGoalWizardState`) completely; all goal setting, profile updates, routine building, and workout logging happen through natural LLM conversation and scoped tools.
+  3. **End-to-End Runtime & PDF Reliability Fixes:**
+     - Separate writable `{DataRoot}/runtime/copilot-state` (`0700`) from read-only `empty-jail` (`0500`); preserve essential host OS/TLS/proxy/auth env vars in `SessionInferenceOptionsFactory`, wire `COPILOT_GITHUB_TOKEN` / `GH_TOKEN` into `ClientGitHubOptions.Token`, and leave `Model` unset in `copilot` mode unless `AIMED__INFERENCE__MODEL` is explicitly configured.
+     - Register `AddSimpleConsole` wrapped by `RedactingLoggerProvider` in `BotHostCommandLine`, emit `sendChatAction(Typing)` during turns, never delete user uploads before replying, and always send a clear emoji-free error message in Telegram if an unexpected turn failure occurs.
+     - Fix `DeterministicPdfExtractor` to scan stream dictionaries from `obj` (so nested `/DecodeParms <<...>>` never masks `/FlateDecode`), parse inline multi-analyte biochemical lines and inline headers, store `extracted_redacted_text` on `clinical_documents` so the General Physician LLM can read full report text, and auto-commit single-user uploads when no conflicting DOB exists.
+- **Why:** Fixes live Linux bot silence (`chmod 0500` `baseDirectory` + wiped child env + invisible `NullLogger` + nested-dictionary PDF parse bug) and eliminates unprofessional emojis and rigid button wizards.
 
 ## Governance
 

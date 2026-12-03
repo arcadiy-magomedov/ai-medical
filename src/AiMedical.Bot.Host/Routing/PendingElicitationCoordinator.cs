@@ -165,14 +165,14 @@ internal sealed class PendingElicitationCoordinator
             && choiceIndex < entry.Prompt.SuggestedChoices.Count)
         {
             string selected = entry.Prompt.SuggestedChoices[choiceIndex];
-            await AcknowledgeCallbackIfPresentAsync(update.CallbackQueryId, $"✓ {selected}", transport, ct).ConfigureAwait(false);
+            await AcknowledgeCallbackIfPresentAsync(update.CallbackQueryId, selected, transport, ct).ConfigureAwait(false);
 
             if (update.MessageId is int messageId)
             {
                 await transport.EditMessageTextAsync(
                     entry.ChatId,
                     messageId,
-                    $"{entry.HeaderLine}\n{entry.Prompt.QuestionLocalized}\n✓ {selected}",
+                    $"{entry.HeaderLine}\n{entry.Prompt.QuestionLocalized}\nSelected: {selected}",
                     inlineKeyboard: null,
                     ct: ct).ConfigureAwait(false);
             }

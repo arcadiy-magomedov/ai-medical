@@ -15,7 +15,8 @@ public sealed class SqliteMedicalVaultRepository
     private const string SelectAllPatientsSql = """
         SELECT patient_id, relationship, display_name, legal_full_name, verified_name_aliases_json,
                sex_at_birth, date_of_birth, gestational_age_at_birth_weeks,
-               known_allergies_json, chronic_conditions_json, is_archived, created_at_utc, updated_at_utc
+               known_allergies_json, chronic_conditions_json, is_archived, created_at_utc, updated_at_utc,
+               demographics_confirmed
         FROM patients
         ORDER BY created_at_utc ASC;
         """;
@@ -23,7 +24,8 @@ public sealed class SqliteMedicalVaultRepository
     private const string SelectActivePatientsSql = """
         SELECT patient_id, relationship, display_name, legal_full_name, verified_name_aliases_json,
                sex_at_birth, date_of_birth, gestational_age_at_birth_weeks,
-               known_allergies_json, chronic_conditions_json, is_archived, created_at_utc, updated_at_utc
+               known_allergies_json, chronic_conditions_json, is_archived, created_at_utc, updated_at_utc,
+               demographics_confirmed
         FROM patients
         WHERE is_archived = 0
         ORDER BY created_at_utc ASC;
@@ -32,28 +34,34 @@ public sealed class SqliteMedicalVaultRepository
     private const string SelectPatientByIdSql = """
         SELECT patient_id, relationship, display_name, legal_full_name, verified_name_aliases_json,
                sex_at_birth, date_of_birth, gestational_age_at_birth_weeks,
-               known_allergies_json, chronic_conditions_json, is_archived, created_at_utc, updated_at_utc
+               known_allergies_json, chronic_conditions_json, is_archived, created_at_utc, updated_at_utc,
+               demographics_confirmed
         FROM patients
         WHERE patient_id = $patient_id;
         """;
 
     private readonly SqlCipherConnectionFactory _connectionFactory;
+    private readonly TimeProvider _timeProvider;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="SqliteMedicalVaultRepository"/> class.
     /// </summary>
     /// <param name="connectionFactory">SQLCipher connection factory.</param>
-    public SqliteMedicalVaultRepository(SqlCipherConnectionFactory connectionFactory)
+    /// <param name="timeProvider">Optional deterministic clock source (defaults to <see cref="TimeProvider.System"/>).</param>
+    public SqliteMedicalVaultRepository(
+        SqlCipherConnectionFactory connectionFactory,
+        TimeProvider? timeProvider = null)
     {
         ArgumentNullException.ThrowIfNull(connectionFactory);
         _connectionFactory = connectionFactory;
+        _timeProvider = timeProvider ?? TimeProvider.System;
     }
 
     /// <summary>
     /// Inserts or updates a <see cref="PatientProfile"/> inside <c>{DataRoot}/users/{userId}/medical.db</c>.
     /// </summary>
     /// <param name="userId">Owning account UUIDv7 identifier.</param>
-    /// <param name="profile">Validated <see cref="PatientProfile"/> with mandatory DateOfBirth and SexAtBirth.</param>
+    /// <param name="profile">Validated <see cref="PatientProfile"/>.</param>
     /// <param name="ct">Cancellation token.</param>
     /// <returns>The persisted <see cref="PatientProfile"/>.</returns>
     public async Task<PatientProfile> UpsertPatientProfileAsync(
@@ -74,11 +82,13 @@ public sealed class SqliteMedicalVaultRepository
                 INSERT INTO patients (
                     patient_id, relationship, display_name, legal_full_name, verified_name_aliases_json,
                     sex_at_birth, date_of_birth, gestational_age_at_birth_weeks,
-                    known_allergies_json, chronic_conditions_json, is_archived, created_at_utc, updated_at_utc
+                    known_allergies_json, chronic_conditions_json, is_archived, created_at_utc, updated_at_utc,
+                    demographics_confirmed
                 ) VALUES (
                     $patient_id, $relationship, $display_name, $legal_name, $aliases_json,
                     $sex, $dob, $gestational_weeks,
-                    $allergies_json, $conditions_json, $is_archived, $created_at, $updated_at
+                    $allergies_json, $conditions_json, $is_archived, $created_at, $updated_at,
+                    $demographics_confirmed
                 )
                 ON CONFLICT(patient_id) DO UPDATE SET
                     relationship = excluded.relationship,
@@ -91,12 +101,127 @@ public sealed class SqliteMedicalVaultRepository
                     known_allergies_json = excluded.known_allergies_json,
                     chronic_conditions_json = excluded.chronic_conditions_json,
                     is_archived = excluded.is_archived,
-                    updated_at_utc = excluded.updated_at_utc;
+                    updated_at_utc = excluded.updated_at_utc,
+                    demographics_confirmed = excluded.demographics_confirmed;
                 """;
             BindPatientProfileParameters(cmd, canonicalPatientId, displayName, legalName, profile);
             await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
 
             return profile with { DisplayName = displayName, LegalFullName = legalName };
+        }
+    }
+
+    /// <summary>
+    /// Updates demographic and baseline history fields (<c>DateOfBirth</c>, <c>SexAtBirth</c>, <c>IsDemographicsConfirmed</c>,
+    /// <c>KnownAllergies</c>, and <c>ChronicConditions</c>) for a specific patient inside <paramref name="userId"/>'s vault (ADR-012).
+    /// </summary>
+    /// <param name="userId">Owning account UUIDv7 identifier.</param>
+    /// <param name="patientId">Target patient UUIDv7 identifier.</param>
+    /// <param name="dateOfBirth">Optional verified calendar date of birth to store.</param>
+    /// <param name="sexAtBirth">Optional biological sex at birth to store.</param>
+    /// <param name="knownAllergies">Optional updated allergies list when non-null.</param>
+    /// <param name="chronicConditions">Optional updated chronic conditions list when non-null.</param>
+    /// <param name="ct">Cancellation token.</param>
+    /// <returns>The updated <see cref="PatientProfile"/>.</returns>
+    public Task<PatientProfile> UpdatePatientDemographicsAsync(
+        Guid userId,
+        Guid patientId,
+        DateOnly? dateOfBirth,
+        SexAtBirth? sexAtBirth,
+        IReadOnlyList<string>? knownAllergies = null,
+        IReadOnlyList<string>? chronicConditions = null,
+        CancellationToken ct = default) =>
+        UpdatePatientDemographicsAsync(
+            userId,
+            patientId,
+            dateOfBirth,
+            confirmDateOfBirth: dateOfBirth.HasValue,
+            sexAtBirth,
+            knownAllergies,
+            chronicConditions,
+            ct);
+
+    /// <summary>
+    /// Updates demographic and baseline history fields (<c>DateOfBirth</c>, <c>SexAtBirth</c>, <c>IsDemographicsConfirmed</c>,
+    /// <c>KnownAllergies</c>, and <c>ChronicConditions</c>) for a specific patient inside <paramref name="userId"/>'s vault (ADR-012),
+    /// preserving confirmed <c>DateOfBirth</c> values immutably once <see cref="PatientProfile.IsDemographicsConfirmed"/> is <see langword="true"/>.
+    /// </summary>
+    /// <param name="userId">Owning account UUIDv7 identifier.</param>
+    /// <param name="patientId">Target patient UUIDv7 identifier.</param>
+    /// <param name="dateOfBirth">Optional calendar date of birth to store when demographics are not yet confirmed.</param>
+    /// <param name="confirmDateOfBirth">When <see langword="true"/> and <paramref name="dateOfBirth"/> is provided, confirms demographics.</param>
+    /// <param name="sexAtBirth">Optional biological sex at birth to store.</param>
+    /// <param name="knownAllergies">Optional updated allergies list when non-null.</param>
+    /// <param name="chronicConditions">Optional updated chronic conditions list when non-null.</param>
+    /// <param name="ct">Cancellation token.</param>
+    /// <returns>The updated <see cref="PatientProfile"/>.</returns>
+    public async Task<PatientProfile> UpdatePatientDemographicsAsync(
+        Guid userId,
+        Guid patientId,
+        DateOnly? dateOfBirth,
+        bool confirmDateOfBirth,
+        SexAtBirth? sexAtBirth,
+        IReadOnlyList<string>? knownAllergies = null,
+        IReadOnlyList<string>? chronicConditions = null,
+        CancellationToken ct = default)
+    {
+        _ = VaultKeyManager.ValidateAndFormatUuidV7(userId, nameof(userId));
+        string canonicalPatientId = VaultKeyManager.ValidateAndFormatUuidV7(patientId, nameof(patientId));
+
+        SqliteConnection connection = await _connectionFactory.OpenMedicalVaultConnectionAsync(userId, ct).ConfigureAwait(false);
+        await using (connection.ConfigureAwait(false))
+        {
+            return await UpdatePatientDemographicsInternalAsync(
+                connection,
+                canonicalPatientId,
+                new PatientDemographicsPatch(
+                    DateOfBirth: dateOfBirth,
+                    ConfirmDateOfBirth: confirmDateOfBirth,
+                    SexAtBirth: sexAtBirth,
+                    KnownAllergies: knownAllergies,
+                    ChronicConditions: chronicConditions,
+                    VerifiedNameAlias: null,
+                    UpdatedAtUtc: _timeProvider.GetUtcNow()),
+                ct).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>
+    /// Confirms an unconfirmed patient's <c>DateOfBirth</c> (and optional extracted header name alias) from a verified clinical PDF upload (ADR-012).
+    /// </summary>
+    /// <param name="userId">Owning account UUIDv7 identifier.</param>
+    /// <param name="patientId">Target patient UUIDv7 identifier.</param>
+    /// <param name="dateOfBirth">Verified DateOfBirth extracted from the document.</param>
+    /// <param name="verifiedNameAlias">Optional header name extracted from the document to add to <see cref="PatientProfile.VerifiedNameAliases"/>.</param>
+    /// <param name="updatedAtUtc">UTC timestamp.</param>
+    /// <param name="ct">Cancellation token.</param>
+    /// <returns>The updated <see cref="PatientProfile"/> with <see cref="PatientProfile.IsDemographicsConfirmed"/> set to <see langword="true"/>.</returns>
+    public async Task<PatientProfile> ConfirmPatientDemographicsFromDocumentAsync(
+        Guid userId,
+        Guid patientId,
+        DateOnly dateOfBirth,
+        string? verifiedNameAlias,
+        DateTimeOffset updatedAtUtc,
+        CancellationToken ct = default)
+    {
+        _ = VaultKeyManager.ValidateAndFormatUuidV7(userId, nameof(userId));
+        string canonicalPatientId = VaultKeyManager.ValidateAndFormatUuidV7(patientId, nameof(patientId));
+
+        SqliteConnection connection = await _connectionFactory.OpenMedicalVaultConnectionAsync(userId, ct).ConfigureAwait(false);
+        await using (connection.ConfigureAwait(false))
+        {
+            return await UpdatePatientDemographicsInternalAsync(
+                connection,
+                canonicalPatientId,
+                new PatientDemographicsPatch(
+                    DateOfBirth: dateOfBirth,
+                    ConfirmDateOfBirth: true,
+                    SexAtBirth: null,
+                    KnownAllergies: null,
+                    ChronicConditions: null,
+                    VerifiedNameAlias: verifiedNameAlias,
+                    UpdatedAtUtc: updatedAtUtc),
+                ct).ConfigureAwait(false);
         }
     }
 
@@ -137,6 +262,7 @@ public sealed class SqliteMedicalVaultRepository
         cmd.Parameters.AddWithValue("$is_archived", profile.IsArchived ? 1 : 0);
         cmd.Parameters.AddWithValue("$created_at", SqliteValueCodec.FormatUtc(profile.CreatedAtUtc));
         cmd.Parameters.AddWithValue("$updated_at", SqliteValueCodec.FormatUtc(profile.UpdatedAtUtc));
+        cmd.Parameters.AddWithValue("$demographics_confirmed", profile.IsDemographicsConfirmed ? 1 : 0);
     }
 
     /// <summary>
@@ -281,14 +407,14 @@ public sealed class SqliteMedicalVaultRepository
                 document_kind, verification_state, language_tag, source_facility_name,
                 specimen_or_exam_at_utc, reported_at_utc, extraction_model_id,
                 extraction_confidence, identity_match_mode, extracted_header_name,
-                extracted_header_dob, ingested_at_utc
+                extracted_header_dob, ingested_at_utc, extracted_redacted_text
             ) VALUES (
                 $doc_id, $patient_id, $blob_id, $blob_sha, $blob_path,
                 'AES-256-GCM', $blob_size, $mime_type, $orig_filename,
                 $doc_kind, 'verified', $lang_tag, $facility,
                 $specimen_utc, $reported_utc, $model_id,
                 $confidence, $match_mode, $header_name,
-                $header_dob, $ingested_utc
+                $header_dob, $ingested_utc, $extracted_text
             );
             """;
         docCmd.Parameters.AddWithValue("$doc_id", canonicalDocId);
@@ -310,6 +436,7 @@ public sealed class SqliteMedicalVaultRepository
         docCmd.Parameters.AddWithValue("$header_name", SqliteValueCodec.FormatNullableString(document.ExtractedHeaderName));
         docCmd.Parameters.AddWithValue("$header_dob", SqliteValueCodec.FormatNullableDateOnly(document.ExtractedHeaderDob));
         docCmd.Parameters.AddWithValue("$ingested_utc", SqliteValueCodec.FormatUtc(document.IngestedAtUtc));
+        docCmd.Parameters.AddWithValue("$extracted_text", SqliteValueCodec.FormatNullableString(document.ExtractedRedactedText));
         await docCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
     }
 
@@ -490,12 +617,121 @@ public sealed class SqliteMedicalVaultRepository
         cmd.Parameters.AddWithValue("$created_utc", SqliteValueCodec.FormatUtc(obs.CreatedAtUtc));
     }
 
+    internal readonly record struct PatientDemographicsPatch(
+        DateOnly? DateOfBirth,
+        bool ConfirmDateOfBirth,
+        SexAtBirth? SexAtBirth,
+        IReadOnlyList<string>? KnownAllergies,
+        IReadOnlyList<string>? ChronicConditions,
+        string? VerifiedNameAlias,
+        DateTimeOffset UpdatedAtUtc);
+
+    internal static async Task<PatientProfile> UpdatePatientDemographicsInternalAsync(
+        SqliteConnection connection,
+        string canonicalPatientId,
+        PatientDemographicsPatch patch,
+        CancellationToken ct)
+    {
+        System.Data.Common.DbTransaction transaction = await connection.BeginTransactionAsync(ct).ConfigureAwait(false);
+        await using (transaction.ConfigureAwait(false))
+        {
+            SqliteTransaction sqliteTx = (SqliteTransaction)transaction;
+            PatientProfile existing = await ReadPatientByIdInternalAsync(connection, canonicalPatientId, ct, sqliteTx).ConfigureAwait(false)
+                ?? throw new InvalidOperationException($"Bound patient '{canonicalPatientId}' was not found in medical.db.");
+
+            PatientProfile updated = MergeDemographicsPatch(existing, patch);
+            using (SqliteCommand updateCmd = connection.CreateCommand())
+            {
+                updateCmd.Transaction = sqliteTx;
+                updateCmd.CommandText = """
+                    UPDATE patients
+                    SET sex_at_birth = $sex,
+                        date_of_birth = $dob,
+                        verified_name_aliases_json = $aliases_json,
+                        known_allergies_json = $allergies_json,
+                        chronic_conditions_json = $conditions_json,
+                        demographics_confirmed = $demographics_confirmed,
+                        updated_at_utc = $updated_at
+                    WHERE patient_id = $patient_id;
+                    """;
+                updateCmd.Parameters.AddWithValue("$sex", SqliteValueCodec.ToWireEnum(updated.SexAtBirth));
+                updateCmd.Parameters.AddWithValue("$dob", SqliteValueCodec.FormatDateOnly(updated.DateOfBirth));
+                updateCmd.Parameters.AddWithValue("$aliases_json", SqliteValueCodec.SerializeStringList(updated.VerifiedNameAliases));
+                updateCmd.Parameters.AddWithValue("$allergies_json", SqliteValueCodec.SerializeStringList(updated.KnownAllergies));
+                updateCmd.Parameters.AddWithValue("$conditions_json", SqliteValueCodec.SerializeStringList(updated.ChronicConditions));
+                updateCmd.Parameters.AddWithValue("$demographics_confirmed", updated.IsDemographicsConfirmed ? 1 : 0);
+                updateCmd.Parameters.AddWithValue("$updated_at", SqliteValueCodec.FormatUtc(updated.UpdatedAtUtc));
+                updateCmd.Parameters.AddWithValue("$patient_id", canonicalPatientId);
+                await updateCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            }
+
+            await transaction.CommitAsync(ct).ConfigureAwait(false);
+            return updated;
+        }
+    }
+
+    private static PatientProfile MergeDemographicsPatch(PatientProfile existing, PatientDemographicsPatch patch)
+    {
+        DateOnly resolvedDob = existing.IsDemographicsConfirmed
+            ? existing.DateOfBirth
+            : (patch.DateOfBirth ?? existing.DateOfBirth);
+        SexAtBirth resolvedSex = patch.SexAtBirth ?? existing.SexAtBirth;
+        bool resolvedConfirmed = existing.IsDemographicsConfirmed
+            || (patch.DateOfBirth.HasValue && patch.ConfirmDateOfBirth);
+        IReadOnlyList<string> resolvedAllergies = patch.KnownAllergies is not null
+            ? NormalizeDistinctStringList(patch.KnownAllergies)
+            : existing.KnownAllergies;
+        IReadOnlyList<string> resolvedConditions = patch.ChronicConditions is not null
+            ? NormalizeDistinctStringList(patch.ChronicConditions)
+            : existing.ChronicConditions;
+        IReadOnlyList<string> resolvedAliases = MergeOptionalNameAlias(existing, patch.VerifiedNameAlias);
+
+        return existing with
+        {
+            DateOfBirth = resolvedDob,
+            SexAtBirth = resolvedSex,
+            IsDemographicsConfirmed = resolvedConfirmed,
+            VerifiedNameAliases = resolvedAliases,
+            KnownAllergies = resolvedAllergies,
+            ChronicConditions = resolvedConditions,
+            UpdatedAtUtc = patch.UpdatedAtUtc,
+        };
+    }
+
+    private static IReadOnlyList<string> MergeOptionalNameAlias(PatientProfile existing, string? aliasCandidate)
+    {
+        if (string.IsNullOrWhiteSpace(aliasCandidate))
+        {
+            return existing.VerifiedNameAliases;
+        }
+
+        string trimmed = aliasCandidate.Trim();
+        if (trimmed.Length > 200
+            || string.Equals(trimmed, existing.DisplayName, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, existing.LegalFullName, StringComparison.OrdinalIgnoreCase)
+            || existing.VerifiedNameAliases.Any(a => string.Equals(a, trimmed, StringComparison.OrdinalIgnoreCase)))
+        {
+            return existing.VerifiedNameAliases;
+        }
+
+        return [.. existing.VerifiedNameAliases, trimmed];
+    }
+
+    private static string[] NormalizeDistinctStringList(IReadOnlyList<string> items) =>
+        items
+            .Where(static s => !string.IsNullOrWhiteSpace(s))
+            .Select(static s => s.Trim())
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+
     internal static async Task<PatientProfile?> ReadPatientByIdInternalAsync(
         SqliteConnection connection,
         string canonicalPatientId,
-        CancellationToken ct)
+        CancellationToken ct,
+        SqliteTransaction? transaction = null)
     {
         using SqliteCommand cmd = connection.CreateCommand();
+        cmd.Transaction = transaction;
         cmd.CommandText = SelectPatientByIdSql;
         cmd.Parameters.AddWithValue("$patient_id", canonicalPatientId);
 
@@ -520,7 +756,8 @@ public sealed class SqliteMedicalVaultRepository
             ChronicConditions: SqliteValueCodec.DeserializeStringList(reader.GetString(9)),
             IsArchived: reader.GetInt64(10) == 1L,
             CreatedAtUtc: SqliteValueCodec.ParseUtc(reader.GetString(11)),
-            UpdatedAtUtc: SqliteValueCodec.ParseUtc(reader.GetString(12)));
+            UpdatedAtUtc: SqliteValueCodec.ParseUtc(reader.GetString(12)),
+            IsDemographicsConfirmed: reader.GetInt64(13) == 1L);
 
     internal static async Task<CopilotSessionBinding?> ReadActiveCopilotSessionInternalAsync(
         SqliteConnection connection,

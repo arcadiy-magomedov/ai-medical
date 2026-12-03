@@ -3,8 +3,11 @@ using System.Globalization;
 using System.Net;
 using System.Reflection;
 using System.Text.Json;
+using AiMedical.Bot.Host.Routing;
+using AiMedical.Bot.Host.Transport;
 using AiMedical.Domain.Clinical;
 using AiMedical.Domain.Configuration;
+using AiMedical.Domain.ControlPlane;
 using AiMedical.Domain.Ports;
 using AiMedical.Domain.Primitives;
 using AiMedical.Domain.Training;
@@ -18,6 +21,7 @@ using AiMedical.Harness.Localization;
 using AiMedical.Harness.Security;
 using AiMedical.Harness.Training;
 using AiMedical.Storage.Migrations;
+using AiMedical.Storage.Pdf;
 using AiMedical.Storage.Repositories;
 using AiMedical.Storage.Security;
 using Microsoft.Copilot;
@@ -154,9 +158,10 @@ public sealed class GroundingAndHarnessSafetyTests : IDisposable
 
         var scrubber = new LlmPromptPiiScrubber();
         IReadOnlySet<string> knownNames = LlmPromptPiiScrubber.ExtractKnownPatientNames(profile);
+        string syntheticUploadPath = string.Concat("C:\\", "Users", "\\patient\\Downloads\\krevni_rozbor.pdf");
         string rawPrompt =
             $"Pacient: Jan Novák, RČ: 840512/0000, Email: jan.novak@clinic.example, Tel: +420 602 111 222, " +
-            $"File: C:\\Users\\patient\\Downloads\\krevni_rozbor.pdf. Evaluate Graves disease vs Gilbert syndrome for obs {canonicalUuid}.";
+            $"File: {syntheticUploadPath}. Evaluate Graves disease vs Gilbert syndrome for obs {canonicalUuid}.";
 
         PiiScrubResult result = scrubber.ScrubDetailed(rawPrompt, knownNames);
         Assert.True(result.RedactionCount >= 4);
@@ -946,6 +951,226 @@ public sealed class GroundingAndHarnessSafetyTests : IDisposable
         Assert.DoesNotContain("BMI(23,7", synthesisPrompt, StringComparison.Ordinal);
     }
 
+    [Fact]
+    [Trait("Tier", "Unit")]
+    [SuppressMessage("Minor Code Smell", "S1075:URIs should not be hardcoded", Justification = "Synthetic OpenAI-compatible test endpoint.")]
+    public void SessionInferenceOptionsFactory_RuntimeStateDirectory_EnvironmentInheritance_AndGitHubTokenWiring_Verified()
+    {
+        string runtimeRoot = _workspace.CreateChildDirectory("adr012-runtime");
+        string emptyJail = Path.Combine(runtimeRoot, "empty-jail");
+        string copilotState = Path.Combine(runtimeRoot, "copilot-state");
+        Directory.CreateDirectory(emptyJail);
+
+        const string syntheticGitHubToken = "TEST_REDACTED_COPILOT_OAUTH_TOKEN_PLACEHOLDER";
+        const string syntheticMasterKey = "TEST_REDACTED_MASTER_KEY_BASE64_PLACEHOLDER==";
+
+        var hostEnv = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["HOME"] = "/home/aimed-svc",
+            ["PATH"] = "/usr/local/bin:/usr/bin:/bin",
+            ["SSL_CERT_FILE"] = "/etc/ssl/certs/ca-certificates.crt",
+            ["TELEGRAM__BOTTOKEN"] = TestConstants.GuardSafeTelegramBotToken,
+            ["TELEGRAM__BOTUSERNAME"] = TestConstants.DefaultBotUsername,
+            ["AIMED__MASTERKEYBASE64"] = syntheticMasterKey,
+            ["AIMED__INFERENCE__APIKEY"] = TestConstants.RedactedApiKeyPlaceholder,
+            ["COPILOT_GITHUB_TOKEN"] = syntheticGitHubToken,
+        };
+
+        CopilotHarnessOptions tokenHarness = VerifyCopilotTokenAndEnvironmentInheritance(emptyJail, copilotState, syntheticGitHubToken, hostEnv);
+        VerifyLoggedInOAuthAndCustomTcpBaseDirectoryIsolation(emptyJail, copilotState, syntheticGitHubToken, hostEnv, tokenHarness);
+    }
+
+    private static CopilotHarnessOptions VerifyCopilotTokenAndEnvironmentInheritance(
+        string emptyJail,
+        string copilotState,
+        string syntheticGitHubToken,
+        Dictionary<string, string?> hostEnv)
+    {
+        var copilotAutoOptions = new LlmInferenceOptions
+        {
+            Mode = LlmInferenceMode.Copilot,
+            Model = "auto",
+            VerifierModel = "auto",
+        };
+        Assert.True(InferenceOptionsValidator.Validate(copilotAutoOptions).IsValid);
+
+        var tokenHarness = new CopilotHarnessOptions
+        {
+            EmptyJailDirectory = emptyJail,
+            RuntimeStateDirectory = copilotState,
+            Inference = copilotAutoOptions,
+        };
+
+        CopilotClientOptions tokenClientOptions = SessionInferenceOptionsFactory.CreateClientOptions(tokenHarness, hostEnv);
+        var stdioConn = Assert.IsType<SpawnedStdioRuntimeConnection>(tokenClientOptions.Runtime);
+        Assert.Equal(emptyJail, stdioConn.WorkingDirectory);
+        Assert.NotEqual(Path.GetFullPath(emptyJail), stdioConn.BaseDirectory, StringComparer.Ordinal);
+        Assert.Equal(Path.GetFullPath(copilotState), stdioConn.BaseDirectory);
+        Assert.True(Directory.Exists(copilotState));
+
+        string probeFile = Path.Combine(copilotState, "state-write-probe.txt");
+        File.WriteAllText(probeFile, "ok");
+        Assert.True(File.Exists(probeFile));
+        File.Delete(probeFile);
+
+        IReadOnlyDictionary<string, string> childEnv = Assert.IsAssignableFrom<IReadOnlyDictionary<string, string>>(stdioConn.Environment);
+        Assert.Equal("/home/aimed-svc", childEnv["HOME"]);
+        Assert.Equal("/usr/local/bin:/usr/bin:/bin", childEnv["PATH"]);
+        Assert.Equal("/etc/ssl/certs/ca-certificates.crt", childEnv["SSL_CERT_FILE"]);
+        Assert.Equal(syntheticGitHubToken, childEnv["COPILOT_GITHUB_TOKEN"]);
+        Assert.Equal("true", childEnv["COPILOT_TELEMETRY_DISABLED"]);
+        Assert.False(childEnv.ContainsKey("TELEGRAM__BOTTOKEN"));
+        Assert.False(childEnv.ContainsKey("TELEGRAM__BOTUSERNAME"));
+        Assert.False(childEnv.ContainsKey("AIMED__MASTERKEYBASE64"));
+        Assert.False(childEnv.ContainsKey("AIMED__INFERENCE__APIKEY"));
+
+        Assert.NotNull(tokenClientOptions.GitHub);
+        Assert.Equal(syntheticGitHubToken, tokenClientOptions.GitHub.Token);
+        Assert.Equal(false, tokenClientOptions.GitHub.UseLoggedInUser);
+        return tokenHarness;
+    }
+
+    [SuppressMessage("Minor Code Smell", "S1075:URIs should not be hardcoded", Justification = "Synthetic OpenAI-compatible test endpoint.")]
+    private static void VerifyLoggedInOAuthAndCustomTcpBaseDirectoryIsolation(
+        string emptyJail,
+        string copilotState,
+        string syntheticGitHubToken,
+        Dictionary<string, string?> hostEnv,
+        CopilotHarnessOptions tokenHarness)
+    {
+        var envWithoutToken = new Dictionary<string, string?>(hostEnv, StringComparer.OrdinalIgnoreCase);
+        envWithoutToken.Remove("COPILOT_GITHUB_TOKEN");
+
+        CopilotClientOptions loggedInClientOptions = SessionInferenceOptionsFactory.CreateClientOptions(tokenHarness, envWithoutToken);
+        var loggedInStdio = Assert.IsType<SpawnedStdioRuntimeConnection>(loggedInClientOptions.Runtime);
+        Assert.Equal(emptyJail, loggedInStdio.WorkingDirectory);
+        Assert.Null(loggedInStdio.BaseDirectory);
+        Assert.Equal(true, loggedInClientOptions.GitHub?.UseLoggedInUser);
+        Assert.Null(loggedInClientOptions.GitHub?.Token);
+
+        var customHarness = new CopilotHarnessOptions
+        {
+            EmptyJailDirectory = emptyJail,
+            RuntimeStateDirectory = null,
+            Transport = CopilotTransportKind.LoopbackTcp,
+            GitHubToken = syntheticGitHubToken,
+            Inference = new LlmInferenceOptions
+            {
+                Mode = LlmInferenceMode.OpenAiCompatible,
+                BaseUrl = "https://vllm.internal.example/v1",
+                Auth = InferenceAuthMode.ApiKey,
+                ApiKey = TestConstants.RedactedApiKeyPlaceholder,
+            },
+        };
+
+        Assert.DoesNotContain(syntheticGitHubToken, customHarness.ToString(), StringComparison.Ordinal);
+        CopilotClientOptions tcpClientOptions = SessionInferenceOptionsFactory.CreateClientOptions(customHarness, envWithoutToken);
+        var tcpConn = Assert.IsType<SpawnedTcpRuntimeConnection>(tcpClientOptions.Runtime);
+        Assert.Equal(emptyJail, tcpConn.WorkingDirectory);
+        Assert.NotEqual(Path.GetFullPath(emptyJail), tcpConn.BaseDirectory, StringComparer.Ordinal);
+        Assert.Equal(Path.GetFullPath(copilotState), tcpConn.BaseDirectory);
+
+        var turnReq = new AgentTurnRequest(AgentRoleKind.ClinicalSynthesis, AgentModelSlot.PrimaryReasoning, "Inst", "Prompt", [], "en", "sess-auto");
+        CreateSessionOptions autoSession = new SessionInferenceOptionsFactory().CreateSessionOptions(tokenHarness, turnReq, TestContext.Current.CancellationToken);
+        Assert.Null(autoSession.Model);
+    }
+
+    [Fact]
+    [Trait("Tier", "Unit")]
+    public async Task SafetyDisclaimers_AndHarnessOrchestrators_StripAndForbidAllUnicodeEmojisAcrossEnRuCs_Async()
+    {
+        AssertAllSafetyDisclaimerCatalogStringsEmojiFree();
+
+        string vaultDir = _workspace.CreateChildDirectory("harness-emoji-strip");
+        using var keyManager = new VaultKeyManager(vaultDir);
+        var factory = new SqlCipherConnectionFactory(keyManager);
+        await ControlPlaneSchemaMigrator.MigrateAsync(factory, _workspace.Clock, CancellationToken.None).ConfigureAwait(true);
+
+        (_, SqliteTrainerPatientScope adultTrainerScope, _, _) = await SeedTrainerHouseholdVaultAsync(factory).ConfigureAwait(true);
+        var evidenceProvider = new StaticBiomedicalEvidenceProvider(_workspace.Clock);
+        using ScriptedCopilotAgentTransport emojiInjectingTransport = CreateEmojiInjectingTransport(evidenceProvider, _workspace.Clock);
+
+        var clinicalScope = new SqlitePatientClinicalScope(
+            new PatientExecutionScope(
+                adultTrainerScope.ExecutionScope.UserId,
+                adultTrainerScope.ExecutionScope.PatientId,
+                PatientRelationship.Self,
+                7001L,
+                101,
+                adultTrainerScope.ExecutionScope.DateOfBirth,
+                adultTrainerScope.ExecutionScope.SexAtBirth,
+                "en"),
+            factory,
+            _workspace.Clock);
+
+        ClinicalTurnResultDto clinicalTurn = await new ClinicalHarnessOrchestrator(emojiInjectingTransport, evidenceProvider, _workspace.Clock)
+            .ExecuteTurnAsync(clinicalScope, "Review my kidney labs", ct: TestContext.Current.CancellationToken)
+            .ConfigureAwait(true);
+        Assert.All(clinicalTurn.Advice.Claims, static c => EmojiToneGuard.AssertZeroEmojis(c.Statement, "ClinicalClaim.Statement"));
+        Assert.All(clinicalTurn.Advice.ClarifyingQuestions, static q => EmojiToneGuard.AssertZeroEmojis(q, "ClinicalClaim.Question"));
+        EmojiToneGuard.AssertZeroEmojis(clinicalTurn.Advice.DisclaimerText, "ClinicalAdvice.Disclaimer");
+
+        PersonalTrainerTurnResultDto trainerTurn = await new PersonalTrainerHarnessOrchestrator(emojiInjectingTransport, evidenceProvider, _workspace.Clock)
+            .ExecuteTurnAsync(adultTrainerScope, "Check my recovery note", ct: TestContext.Current.CancellationToken)
+            .ConfigureAwait(true);
+        EmojiToneGuard.AssertZeroEmojis(trainerTurn.CoachingMessageLocalized, "Trainer.CoachingMessage");
+        EmojiToneGuard.AssertZeroEmojis(trainerTurn.DisclaimerText, "Trainer.Disclaimer");
+    }
+
+    private static void AssertAllSafetyDisclaimerCatalogStringsEmojiFree()
+    {
+        foreach (string locale in new[] { "en", "ru", "cs" })
+        {
+            EmojiToneGuard.AssertZeroEmojis(SafetyDisclaimers.GetPediatricBadge(locale), $"PediatricBadge[{locale}]");
+            EmojiToneGuard.AssertZeroEmojis(SafetyDisclaimers.GetClinicalDisclaimer(locale, isPediatric: false), $"ClinicalDisclaimerAdult[{locale}]");
+            EmojiToneGuard.AssertZeroEmojis(SafetyDisclaimers.GetClinicalDisclaimer(locale, isPediatric: true), $"ClinicalDisclaimerPediatric[{locale}]");
+            EmojiToneGuard.AssertZeroEmojis(SafetyDisclaimers.GetPersonalTrainerDisclaimer(locale, isPediatric: false), $"TrainerDisclaimerAdult[{locale}]");
+            EmojiToneGuard.AssertZeroEmojis(SafetyDisclaimers.GetPersonalTrainerDisclaimer(locale, isPediatric: true), $"TrainerDisclaimerYouth[{locale}]");
+            EmojiToneGuard.AssertZeroEmojis(SafetyDisclaimers.GetEmergencyClinicalBanner(locale, ["CHEST_PAIN"]), $"EmergencyBanner[{locale}]");
+            EmojiToneGuard.AssertZeroEmojis(SafetyDisclaimers.GetExertionalStopBanner(locale, ["SYNCOPE"]), $"ExertionalBanner[{locale}]");
+        }
+
+        string pollutedSample = "\U0001FA7A General Physician \u2705 \u26A0\uFE0F \U0001F3CB\uFE0F \u270F\uFE0F \U0001F4C8 Clean clinical note.";
+        string sanitizedSample = SafetyDisclaimers.StripEmojisAndDecorativeSymbols(pollutedSample);
+        EmojiToneGuard.AssertZeroEmojis(sanitizedSample, "SanitizedSample");
+        Assert.Contains("General Physician", sanitizedSample, StringComparison.Ordinal);
+        Assert.Contains("Clean clinical note.", sanitizedSample, StringComparison.Ordinal);
+    }
+
+    private static ScriptedCopilotAgentTransport CreateEmojiInjectingTransport(
+        StaticBiomedicalEvidenceProvider evidenceProvider,
+        TimeProvider timeProvider)
+    {
+        EvidenceChunk chunk = evidenceProvider.ConfiguredChunks[0];
+        return new ScriptedCopilotAgentTransport((req, ct) => req.Role switch
+        {
+            AgentRoleKind.ClinicalSynthesis => Task.FromResult<object>(new GroundedClinicalAdviceDto(
+                DetectedLocale: "en",
+                EmergencyEscalationTriggered: false,
+                EmergencyEscalationBanner: null,
+                Claims:
+                [
+                    new ClinicalClaimDto(
+                        UuidV7.NewUuidV7(),
+                        ClinicalAdviceSection.Labs,
+                        ClinicalClaimKind.GuidelineRecommendation,
+                        "\u2705 \U0001FA7A Renal markers remain stable within age-adjusted intervals \U0001F4C8.",
+                        [],
+                        [],
+                        [chunk.ChunkId],
+                        [new EvidenceCitationDto(chunk.SourceId, chunk.ChunkId, chunk.Tier, chunk.CanonicalExternalId, chunk.Title)]),
+                ],
+                ClarifyingQuestions: ["\u26A0\uFE0F Have you started any new supplements recently?"],
+                DisclaimerText: "\U0001FA7A " + SafetyDisclaimers.GetClinicalDisclaimer("en", isPediatric: false))),
+            AgentRoleKind.PersonalTrainerCoach => Task.FromResult<object>(new PersonalTrainerAgentDraftDto(
+                TargetLocale: "en",
+                CoachingMessageLocalized: "\U0001F3CB\uFE0F \u2705 Goal and conditioning note updated without decorative symbols \u270F\uFE0F.",
+                ProposedRoutine: null,
+                DisclaimerText: "\u26A0\uFE0F " + SafetyDisclaimers.GetPersonalTrainerDisclaimer("en", isPediatric: false))),
+            _ => ScriptedCopilotAgentTransport.DispatchDefaultRoleAsync(req, evidenceProvider, timeProvider, ct),
+        });
+    }
+
     private sealed class StaticElicitationBridge(string answerText) : IElicitationBridge
     {
         public Task<ElicitationResponseDto?> RequestClarificationAsync(ElicitationPromptDto prompt, CancellationToken ct) =>
@@ -1015,5 +1240,371 @@ public sealed class GroundingAndHarnessSafetyTests : IDisposable
             string medicalConstraintsSnapshotJson,
             CancellationToken ct) =>
             throw new NotSupportedException();
+    }
+
+    [Fact]
+    [Trait("Tier", "Unit")]
+    public async Task LlmPromptPiiScrubber_AndClinicalHarnessOrchestrator_ScrubTitledAndCommaInvertedHeaders_AliasCommits_AndLabeledBirthDates_Async()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        VerifyScrubberTitledInvertedNamesAndLabeledBirthDates();
+
+        string vaultDir = _workspace.CreateChildDirectory("adr012-pii-doc-alias-scrub");
+        using var keyManager = new VaultKeyManager(vaultDir);
+        var factory = new SqlCipherConnectionFactory(keyManager);
+        await ControlPlaneSchemaMigrator.MigrateAsync(factory, _workspace.Clock, ct).ConfigureAwait(true);
+
+        var evidenceProvider = new StaticBiomedicalEvidenceProvider(_workspace.Clock);
+        JsonElement[] capturedToolDocs = [];
+        using var transport = new ScriptedCopilotAgentTransport(async (req, token) =>
+        {
+            if (req.Role == AgentRoleKind.ClinicalLabAnalyst)
+            {
+                capturedToolDocs = (await ScriptedCopilotAgentTransport.InvokeAllowedToolAsync<JsonElement[]>(
+                    req,
+                    "get_clinical_document_excerpts",
+                    new Dictionary<string, object?>(StringComparer.Ordinal) { ["maxResults"] = 10 },
+                    token).ConfigureAwait(false)) ?? [];
+            }
+
+            return await ScriptedCopilotAgentTransport.DispatchDefaultRoleAsync(req, evidenceProvider, _workspace.Clock, token).ConfigureAwait(false);
+        });
+
+        using var graph = new DisposableHostGraph(keyManager, factory, _workspace.Clock, evidenceProvider: evidenceProvider, agentTransport: transport);
+        (Guid userId, PatientProfile afterUpload, int clinicalThreadId) = await OnboardHonzaAndUploadTitledPdfAsync(graph, ct).ConfigureAwait(true);
+        await SeedHistoricalConsultDocumentWithInvertedHeadersAsync(graph.VaultRepo, userId, afterUpload.PatientId, ct).ConfigureAwait(true);
+
+        int reqCountBeforeTurn = transport.CapturedRequests.Count;
+        await graph.Dispatcher.DispatchUpdateAsync(
+            new BotInboundUpdate(3, 9301L, true, 9301L, clinicalThreadId, "Prosím zhodnoť moje uložené lékařské zprávy."), ct).ConfigureAwait(true);
+
+        AgentTurnRequest[] turnRequests = transport.CapturedRequests.Skip(reqCountBeforeTurn).ToArray();
+        Assert.NotEmpty(turnRequests);
+        Assert.NotEmpty(capturedToolDocs);
+
+        string combinedExcerpts = string.Join(
+            "\n",
+            capturedToolDocs.Select(static d => d.GetProperty("extractedRedactedText").GetString() ?? string.Empty));
+        Assert.Contains(LlmPromptPiiScrubber.PatientToken, combinedExcerpts, StringComparison.Ordinal);
+        Assert.Contains(LlmPromptPiiScrubber.RedactedDobToken, combinedExcerpts, StringComparison.Ordinal);
+
+        foreach (string textToInspect in turnRequests.Select(static r => r.ScrubbedUserPrompt).Append(combinedExcerpts))
+        {
+            AssertNoLeakedNamesOrBirthDates(textToInspect);
+        }
+    }
+
+    private async Task<(Guid UserId, PatientProfile Profile, int ClinicalThreadId)> OnboardHonzaAndUploadTitledPdfAsync(
+        DisposableHostGraph graph,
+        CancellationToken ct)
+    {
+        DateTimeOffset now = _workspace.Clock.GetUtcNow();
+        Guid userId = UuidV7.NewUuidV7(now);
+        GeneratedInviteToken invite = InviteTokenGenerator.Generate();
+        _ = await graph.ControlRepo.CreateAccountWithInviteAsync(
+            new CreateAccountRequest(userId, UuidV7.NewUuidV7(now), "Honza", VaultKeyManager.GenerateAccountSalt(), invite.TokenSha256, 30, "cs", now),
+            ct).ConfigureAwait(false);
+
+        await graph.Dispatcher.DispatchUpdateAsync(new BotInboundUpdate(1, 9301L, true, 9301L, 0, $"/start {invite.PlaintextToken}", MessageId: 10), ct).ConfigureAwait(false);
+        PatientProfile initialSelf = Assert.Single(await graph.VaultRepo.ListHouseholdPatientsAsync(userId, includeArchived: false, ct).ConfigureAwait(false));
+        int clinicalThreadId = graph.Transport.CreatedForumTopics
+            .Single(static t => t.Title.StartsWith("General Physician", StringComparison.Ordinal)).ThreadId;
+
+        _ = await graph.VaultRepo.UpdatePatientDemographicsAsync(
+            userId, initialSelf.PatientId, new DateOnly(1984, 5, 12), SexAtBirth.Male, ct: ct).ConfigureAwait(false);
+
+        ReadOnlyMemory<byte> titledPdf = SyntheticClinicalPdfGenerator.GeneratePdfBytes(new SyntheticClinicalPdfSpec(
+            "cs-CZ",
+            "Ing. Jan Novák",
+            new DateOnly(1984, 5, 12),
+            null,
+            "Syntetická Biochemie Praha",
+            now,
+            [new SyntheticLabPdfRowSpec("Glukóza", "5,40", "mmol/L", "3,9 - 5,6")],
+            UseFlateCompression: true,
+            EncodeStringsAsUtf16Hex: false));
+        graph.Transport.RegisterDownloadableFile("titled-pdf-1", titledPdf);
+
+        await graph.Dispatcher.DispatchUpdateAsync(new BotInboundUpdate(
+            2, 9301L, true, 9301L, clinicalThreadId, MessageId: 20,
+            DocumentAttachment: new BotDocumentAttachment("titled-pdf-1", "nalaz.pdf", "application/pdf", titledPdf.Length)), ct).ConfigureAwait(false);
+
+        PatientProfile afterUpload = Assert.Single(await graph.VaultRepo.ListHouseholdPatientsAsync(userId, includeArchived: false, ct).ConfigureAwait(false));
+        Assert.Contains("Ing. Jan Novák", afterUpload.VerifiedNameAliases, StringComparer.OrdinalIgnoreCase);
+        return (userId, afterUpload, clinicalThreadId);
+    }
+
+    private async Task SeedHistoricalConsultDocumentWithInvertedHeadersAsync(
+        SqliteMedicalVaultRepository vaultRepo,
+        Guid userId,
+        Guid patientId,
+        CancellationToken ct)
+    {
+        DateTimeOffset now = _workspace.Clock.GetUtcNow();
+        Guid histDocId = UuidV7.NewUuidV7(now.AddSeconds(5));
+        Guid histBlobId = UuidV7.NewUuidV7(now.AddSeconds(6));
+        await vaultRepo.CommitVerifiedDocumentWithObservationsAsync(
+            userId,
+            new ClinicalDocumentRecord(
+                histDocId,
+                patientId,
+                histBlobId,
+                new string('c', 64),
+                $"blobs/{UuidV7.FormatCanonical(histBlobId)}.enc",
+                256,
+                "application/pdf",
+                "konzilium.pdf",
+                ClinicalDocumentKind.SpecialistConsult,
+                DocumentVerificationState.Verified,
+                "cs-CZ",
+                "Poliklinika Praha",
+                now.AddDays(-1),
+                now.AddDays(-1),
+                "DeterministicPdfExtractor/v2",
+                0.95m,
+                DocumentIdentityMatchMode.ExactMatch,
+                "MUDr. Karel Dvořák",
+                new DateOnly(1984, 5, 12),
+                now.AddSeconds(6),
+                ExtractedRedactedText:
+                    "Pacient: Ing. Jan Novák | Záznam: Novák, Jan | Konzilium: Dvořák, Karel | " +
+                    "Narozen 12.5.1984 | Nar.: 12.05.1984 | Datum narození: 1984-05-12 | DOB: 1984-05-12 | Glykémie v normě."),
+            [],
+            ct).ConfigureAwait(false);
+    }
+
+    private static void VerifyScrubberTitledInvertedNamesAndLabeledBirthDates()
+    {
+        var scrubber = new LlmPromptPiiScrubber();
+        const string rawExcerpt =
+            "Pacient: Ing. Jan Novák | Pacientka: MUDr. Eva Svobodová, Ph.D. | Patient: Mgr. Petr Horák | " +
+            "Patient Name: Dr. John A. Doe | Full Name: Mr. Robert King | Patient: Mrs. Anna Bell | " +
+            "Pacient: Novák, Jan | Pacient: SVOBODA, Martin | " +
+            "Narozen 12.5.1984 | Nar.: 12.05.1984 | Datum narození: 1984-05-12 | " +
+            "DOB: 1984-05-12 | Date of Birth: 05/12/1984 | Дата рождения: 12.05.1984 | Kreatinin 84 umol/L.";
+
+        string scrubbed = scrubber.Scrub(rawExcerpt);
+        Assert.Contains(LlmPromptPiiScrubber.PatientToken, scrubbed, StringComparison.Ordinal);
+        Assert.Contains(LlmPromptPiiScrubber.RedactedDobToken, scrubbed, StringComparison.Ordinal);
+        Assert.Contains("Kreatinin 84 umol/L.", scrubbed, StringComparison.Ordinal);
+
+        string[] forbiddenTokens =
+        [
+            "Jan", "Novák", "Eva", "Svobodová", "Petr", "Horák",
+            "John", "Doe", "Robert", "King", "Anna", "Bell",
+            "SVOBODA", "Martin",
+            "12.5.1984", "12.05.1984", "1984-05-12", "05/12/1984",
+        ];
+        foreach (string forbidden in forbiddenTokens)
+        {
+            Assert.DoesNotContain(forbidden, scrubbed, StringComparison.OrdinalIgnoreCase);
+        }
+    }
+
+    private static void AssertNoLeakedNamesOrBirthDates(string text)
+    {
+        string[] forbidden =
+        [
+            "Jan Novák", "Novák", "Novak", "Honza", "Karel", "Dvořák", "Dvorak",
+            "12.5.1984", "12.05.1984", "1984-05-12",
+        ];
+        foreach (string token in forbidden)
+        {
+            Assert.DoesNotContain(token, text, StringComparison.OrdinalIgnoreCase);
+        }
+    }
+
+    private static readonly string[] _amoxicillinAllergy = ["Amoxicillin"];
+
+    [Fact]
+    [Trait("Tier", "Unit")]
+    public async Task UpdatePatientDemographics_LocksConfirmedPediatricAndAdultDob_ExcludesSynthesisRole_AndKeepsApproximateAgeUnconfirmed_Async()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string vaultDir = _workspace.CreateChildDirectory("adr012-demographics-lockdown");
+        using var keyManager = new VaultKeyManager(vaultDir);
+        var factory = new SqlCipherConnectionFactory(keyManager);
+        await ControlPlaneSchemaMigrator.MigrateAsync(factory, _workspace.Clock, ct).ConfigureAwait(true);
+
+        DateTimeOffset now = _workspace.Clock.GetUtcNow();
+        Guid userId = UuidV7.NewUuidV7(now);
+        await MedicalVaultSchemaMigrator.ProvisionAndMigrateUserVaultAsync(userId, factory, _workspace.Clock, ct).ConfigureAwait(true);
+        var vaultRepo = new SqliteMedicalVaultRepository(factory, _workspace.Clock);
+
+        await VerifyApproximateAgeVsExactAdultDobConfirmationAsync(factory, vaultRepo, userId, now, ct).ConfigureAwait(true);
+        await VerifyConfirmedPediatricDobImmutabilityAndMismatchGuardAsync(factory, vaultRepo, userId, now, ct).ConfigureAwait(true);
+    }
+
+    private async Task VerifyApproximateAgeVsExactAdultDobConfirmationAsync(
+        SqlCipherConnectionFactory factory,
+        SqliteMedicalVaultRepository vaultRepo,
+        Guid userId,
+        DateTimeOffset now,
+        CancellationToken ct)
+    {
+        PatientProfile unconfirmedSelf = await vaultRepo.UpsertPatientProfileAsync(
+            userId,
+            PatientProfile.CreateUnconfirmedSelf(UuidV7.NewUuidV7(now.AddSeconds(1)), "Martin Synth", now),
+            ct).ConfigureAwait(false);
+        var unconfirmedScope = new SqlitePatientClinicalScope(
+            new PatientExecutionScope(userId, unconfirmedSelf.PatientId, PatientRelationship.Self, 9401L, 101, unconfirmedSelf.DateOfBirth, unconfirmedSelf.SexAtBirth, "en", isDemographicsConfirmed: false),
+            factory,
+            _workspace.Clock);
+
+        VerifyDemographicsToolRoleIsolation(unconfirmedScope, unconfirmedSelf);
+
+        AIFunction triageDemoTool = CreateTriageDemographicsTool(unconfirmedScope, unconfirmedSelf);
+        _ = await InvokeAiToolAsync(triageDemoTool, new Dictionary<string, object?>(StringComparer.Ordinal)
+        {
+            ["dateOfBirthIso"] = null,
+            ["approximateAgeYears"] = 31,
+            ["sexAtBirth"] = "female",
+            ["knownAllergies"] = null,
+            ["chronicConditions"] = null,
+        }).ConfigureAwait(false);
+
+        PatientProfile afterApproxAge = (await vaultRepo.GetPatientByIdAsync(userId, unconfirmedSelf.PatientId, ct).ConfigureAwait(false))!;
+        Assert.False(afterApproxAge.IsDemographicsConfirmed);
+        Assert.Equal(SexAtBirth.Female, afterApproxAge.SexAtBirth);
+        Assert.Equal(31, afterApproxAge.GetCurrentAge(_workspace.Clock).Years);
+
+        DateOnly confirmedAdultDob = new(1995, 8, 21);
+        _ = await InvokeAiToolAsync(triageDemoTool, new Dictionary<string, object?>(StringComparer.Ordinal)
+        {
+            ["dateOfBirthIso"] = "1995-08-21",
+            ["approximateAgeYears"] = null,
+            ["sexAtBirth"] = null,
+            ["knownAllergies"] = null,
+            ["chronicConditions"] = null,
+        }).ConfigureAwait(false);
+
+        PatientProfile confirmedAdult = (await vaultRepo.GetPatientByIdAsync(userId, unconfirmedSelf.PatientId, ct).ConfigureAwait(false))!;
+        Assert.True(confirmedAdult.IsDemographicsConfirmed);
+        Assert.Equal(confirmedAdultDob, confirmedAdult.DateOfBirth);
+
+        _ = await InvokeAiToolAsync(triageDemoTool, new Dictionary<string, object?>(StringComparer.Ordinal)
+        {
+            ["dateOfBirthIso"] = "2015-01-01",
+            ["approximateAgeYears"] = 11,
+            ["sexAtBirth"] = null,
+            ["knownAllergies"] = null,
+            ["chronicConditions"] = null,
+        }).ConfigureAwait(false);
+
+        PatientProfile afterAdultOverwriteAttempt = (await vaultRepo.GetPatientByIdAsync(userId, unconfirmedSelf.PatientId, ct).ConfigureAwait(false))!;
+        Assert.Equal(confirmedAdultDob, afterAdultOverwriteAttempt.DateOfBirth);
+        Assert.True(afterAdultOverwriteAttempt.IsDemographicsConfirmed);
+    }
+
+    private async Task VerifyConfirmedPediatricDobImmutabilityAndMismatchGuardAsync(
+        SqlCipherConnectionFactory factory,
+        SqliteMedicalVaultRepository vaultRepo,
+        Guid userId,
+        DateTimeOffset now,
+        CancellationToken ct)
+    {
+        DateOnly childDob = new(2017, 5, 10);
+        PatientProfile confirmedChild = await vaultRepo.UpsertPatientProfileAsync(
+            userId,
+            new PatientProfile(
+                UuidV7.NewUuidV7(now.AddSeconds(2)),
+                PatientRelationship.Child,
+                "Tomas Synth",
+                "Tomas Synth",
+                [],
+                SexAtBirth.Male,
+                childDob,
+                null,
+                [],
+                [],
+                IsArchived: false,
+                now,
+                now,
+                IsDemographicsConfirmed: true),
+            ct).ConfigureAwait(false);
+
+        var childScope = new SqlitePatientClinicalScope(
+            new PatientExecutionScope(userId, confirmedChild.PatientId, PatientRelationship.Child, 9401L, 102, confirmedChild.DateOfBirth, confirmedChild.SexAtBirth, "en", isDemographicsConfirmed: true),
+            factory,
+            _workspace.Clock);
+        AIFunction childDemoTool = CreateTriageDemographicsTool(childScope, confirmedChild);
+
+        _ = await InvokeAiToolAsync(childDemoTool, new Dictionary<string, object?>(StringComparer.Ordinal)
+        {
+            ["dateOfBirthIso"] = "1980-01-01",
+            ["approximateAgeYears"] = 46,
+            ["sexAtBirth"] = "male",
+            ["knownAllergies"] = _amoxicillinAllergy,
+            ["chronicConditions"] = null,
+        }).ConfigureAwait(false);
+
+        PatientProfile afterRepoOverwriteAttempt = await vaultRepo.UpdatePatientDemographicsAsync(
+            userId,
+            confirmedChild.PatientId,
+            new DateOnly(1980, 1, 1),
+            SexAtBirth.Male,
+            ct: ct).ConfigureAwait(false);
+
+        Assert.Equal(childDob, afterRepoOverwriteAttempt.DateOfBirth);
+        Assert.True(afterRepoOverwriteAttempt.IsDemographicsConfirmed);
+        Assert.True(afterRepoOverwriteAttempt.GetCurrentAge(_workspace.Clock).IsPediatric);
+        Assert.Contains("Amoxicillin", afterRepoOverwriteAttempt.KnownAllergies, StringComparer.OrdinalIgnoreCase);
+
+        IReadOnlyList<PatientProfile> household = await vaultRepo.ListHouseholdPatientsAsync(userId, includeArchived: false, ct).ConfigureAwait(false);
+        DocumentIdentityCheckResult hardConflict = PdfPatientIdentityEvaluator.Evaluate(
+            afterRepoOverwriteAttempt,
+            household,
+            "Tomas Synth",
+            new DateOnly(1980, 1, 1));
+        Assert.True(hardConflict.HasHardDobConflict);
+        Assert.False(hardConflict.CanCommitDirectlyToActivePatient);
+    }
+
+    private void VerifyDemographicsToolRoleIsolation(SqlitePatientClinicalScope scope, PatientProfile profile)
+    {
+        var ctx = new ClinicalScopedToolContext(
+            scope,
+            new ClinicalTurnLedger(),
+            new StaticBiomedicalEvidenceProvider(_workspace.Clock),
+            new OutboundPhiQueryFirewall(),
+            new LlmPromptPiiScrubber(),
+            LlmPromptPiiScrubber.ExtractKnownPatientNames(profile),
+            _workspace.Clock);
+
+        IReadOnlyList<AIFunction> triageTools = ClinicalScopedToolFactory.CreateToolsForRole(AgentRoleKind.ClinicalTriageRouter, ctx);
+        Assert.Contains(triageTools, static t => string.Equals(t.Name, "update_patient_demographics", StringComparison.Ordinal));
+        Assert.DoesNotContain(triageTools, static t => string.Equals(t.Name, "get_clinical_document_excerpts", StringComparison.Ordinal));
+
+        AgentRoleKind[] rolesForbiddenFromDemographicsWrite =
+        [
+            AgentRoleKind.ClinicalLabAnalyst,
+            AgentRoleKind.SpecialistEndocrinology,
+            AgentRoleKind.SpecialistGastroenterology,
+            AgentRoleKind.SpecialistDermatology,
+            AgentRoleKind.SpecialistPediatrics,
+            AgentRoleKind.ClinicalSynthesis,
+            AgentRoleKind.ClinicalEntailmentVerifier,
+        ];
+
+        foreach (AgentRoleKind role in rolesForbiddenFromDemographicsWrite)
+        {
+            IReadOnlyList<AIFunction> roleTools = ClinicalScopedToolFactory.CreateToolsForRole(role, ctx);
+            Assert.DoesNotContain(roleTools, static t => string.Equals(t.Name, "update_patient_demographics", StringComparison.Ordinal));
+        }
+    }
+
+    private AIFunction CreateTriageDemographicsTool(SqlitePatientClinicalScope scope, PatientProfile profile)
+    {
+        var ctx = new ClinicalScopedToolContext(
+            scope,
+            new ClinicalTurnLedger(),
+            new StaticBiomedicalEvidenceProvider(_workspace.Clock),
+            new OutboundPhiQueryFirewall(),
+            new LlmPromptPiiScrubber(),
+            LlmPromptPiiScrubber.ExtractKnownPatientNames(profile),
+            _workspace.Clock);
+        return ClinicalScopedToolFactory
+            .CreateToolsForRole(AgentRoleKind.ClinicalTriageRouter, ctx)
+            .Single(static t => string.Equals(t.Name, "update_patient_demographics", StringComparison.Ordinal));
     }
 }

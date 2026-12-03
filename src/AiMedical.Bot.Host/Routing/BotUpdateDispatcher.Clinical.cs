@@ -91,17 +91,18 @@ internal sealed partial class BotUpdateDispatcher
             messageThreadId: messageThreadId,
             dateOfBirth: patient.DateOfBirth,
             sexAtBirth: patient.SexAtBirth,
-            detectedTurnLanguage: detectedLocale);
-        return new SqlitePatientClinicalScope(executionScope, _connectionFactory);
+            detectedTurnLanguage: detectedLocale,
+            isDemographicsConfirmed: patient.IsDemographicsConfirmed);
+        return new SqlitePatientClinicalScope(executionScope, _connectionFactory, _timeProvider);
     }
 
     private Task<int> SendTrainerCommandInClinicalTopicHintAsync(long chatId, int threadId, string locale, CancellationToken ct)
     {
         string hint = LanguageMirroringService.NormalizeLocale(locale) switch
         {
-            LanguageMirroringService.RussianLocale => "ℹ️ Для работы с дневником тренировок отправьте /trainer start или перейдите в выделенную тему 🏋️ Personal Trainer.",
-            LanguageMirroringService.CzechLocale => "ℹ️ Pro tréninkový deník odešlete /trainer start nebo přejděte do vyhrazeného tématu 🏋️ Personal Trainer.",
-            _ => "ℹ️ Send /trainer start to open your dedicated 🏋️ Personal Trainer Topic for training goals, routines, and progress charts.",
+            LanguageMirroringService.RussianLocale => "Для работы с тренировками и дневником нагрузок отправьте /trainer start или перейдите в выделенную тему Personal Trainer.",
+            LanguageMirroringService.CzechLocale => "Pro tréninkový deník odešlete /trainer start nebo přejděte do vyhrazeného tématu Personal Trainer.",
+            _ => "Send /trainer start or open your dedicated Personal Trainer thread for training goals, routines, and progress charts.",
         };
         return _transport.SendTextMessageAsync(chatId, threadId, hint, ct: ct);
     }
@@ -118,25 +119,41 @@ internal sealed partial class BotUpdateDispatcher
         DateTimeOffset nowUtc,
         CancellationToken ct)
     {
-        ExactClinicalAge currentAge = activePatient.GetCurrentAge(_timeProvider);
-        string headerLine = BotLocalizedTextCatalog.FormatPatientContextHeader(detectedLocale, activePatient, currentAge, TopicPurpose.Clinical);
-        IElicitationBridge elicitationBridge = _elicitationCoordinator.CreateScopedBridge(_transport, chatId, threadId, senderUserId, headerLine);
-
-        ClinicalTurnResultDto turnResult = await _clinicalOrchestrator
-            .ExecuteTurnAsync(clinicalScope, trimmedText, elicitationBridge, ct)
-            .ConfigureAwait(false);
-
-        string formattedReply = FormatClinicalTurnReply(activePatient, currentAge, turnResult, detectedLocale);
-        _ = await _transport.SendTextMessageAsync(chatId, threadId, formattedReply, protectContent: true, ct: ct).ConfigureAwait(false);
-
-        if (turnResult.Advice.RequestedCharts is { Count: > 0 } requestedCharts)
+        TypingIndicatorLease typing = await StartTypingPulseAsync(chatId, threadId, ct).ConfigureAwait(false);
+        await using (typing.ConfigureAwait(false))
         {
-            foreach (ClinicalChartRequestDto chartReq in requestedCharts)
+            IReadOnlySet<string> knownPatientNames = await ResolveKnownPatientNamesAsync(
+                clinicalScope.ExecutionScope.UserId,
+                activePatient,
+                ct).ConfigureAwait(false);
+            ExactClinicalAge initialAge = activePatient.GetCurrentAge(_timeProvider);
+            string headerLine = BotLocalizedTextCatalog.FormatPatientContextHeader(detectedLocale, activePatient, initialAge, TopicPurpose.Clinical);
+            IElicitationBridge elicitationBridge = _elicitationCoordinator.CreateScopedBridge(_transport, chatId, threadId, senderUserId, headerLine);
+
+            ClinicalTurnResultDto turnResult = await _clinicalOrchestrator
+                .ExecuteTurnAsync(clinicalScope, trimmedText, elicitationBridge, knownPatientNames, ct)
+                .ConfigureAwait(false);
+
+            PatientProfile latestPatient = await clinicalScope.GetPatientProfileAsync(ct).ConfigureAwait(false);
+            ExactClinicalAge latestAge = latestPatient.GetCurrentAge(_timeProvider);
+            string formattedReply = FormatClinicalTurnReply(latestPatient, latestAge, turnResult, detectedLocale);
+            _ = await _transport.SendTextMessageAsync(chatId, threadId, formattedReply, protectContent: true, ct: ct).ConfigureAwait(false);
+
+            if (turnResult.Advice.RequestedCharts is { Count: > 0 } requestedCharts)
             {
-                if (chartReq.LoincCode is LoincCode reqLoinc)
+                SqlitePatientClinicalScope chartScope = CreateClinicalScope(
+                    clinicalScope.ExecutionScope.UserId,
+                    latestPatient,
+                    chatId,
+                    threadId,
+                    detectedLocale);
+                foreach (ClinicalChartRequestDto chartReq in requestedCharts)
                 {
-                    await RenderAndSendClinicalBiomarkerChartAsync(chatId, threadId, activePatient, clinicalScope, reqLoinc.Value, detectedLocale, nowUtc, ct)
-                        .ConfigureAwait(false);
+                    if (chartReq.LoincCode is LoincCode reqLoinc)
+                    {
+                        await RenderAndSendClinicalBiomarkerChartAsync(chatId, threadId, latestPatient, chartScope, reqLoinc.Value, detectedLocale, nowUtc, ct)
+                            .ConfigureAwait(false);
+                    }
                 }
             }
         }
@@ -160,18 +177,22 @@ internal sealed partial class BotUpdateDispatcher
             return;
         }
 
-        byte[] rawBytes = await _transport
-            .DownloadFileToMemoryAsync(attachment.FileId, AesGcmEncryptedBlobStore.MaxPlaintextBlobBytes, ct)
-            .ConfigureAwait(false);
-
-        try
+        TypingIndicatorLease typing = await StartTypingPulseAsync(update.ChatId, update.MessageThreadId, ct).ConfigureAwait(false);
+        await using (typing.ConfigureAwait(false))
         {
-            await ProcessDownloadedAttachmentInMemoryAsync(update, senderUserId, account, activePatient, clinicalScope, attachment, rawBytes, detectedLocale, nowUtc, ct)
+            byte[] rawBytes = await _transport
+                .DownloadFileToMemoryAsync(attachment.FileId, AesGcmEncryptedBlobStore.MaxPlaintextBlobBytes, ct)
                 .ConfigureAwait(false);
-        }
-        finally
-        {
-            CryptographicOperations.ZeroMemory(rawBytes);
+
+            try
+            {
+                await ProcessDownloadedAttachmentInMemoryAsync(update, senderUserId, account, activePatient, clinicalScope, attachment, rawBytes, detectedLocale, nowUtc, ct)
+                    .ConfigureAwait(false);
+            }
+            finally
+            {
+                CryptographicOperations.ZeroMemory(rawBytes);
+            }
         }
     }
 
@@ -179,9 +200,9 @@ internal sealed partial class BotUpdateDispatcher
     {
         string tooLarge = LanguageMirroringService.NormalizeLocale(locale) switch
         {
-            LanguageMirroringService.RussianLocale => "⚠️ Файл превышает лимит Telegram Bot API (20 МБ). Загрузите оригинальный цифровой PDF меньшего размера.",
-            LanguageMirroringService.CzechLocale => "⚠️ Soubor překračuje limit Telegram Bot API (20 MB). Nahrajte prosím menší digitální PDF.",
-            _ => "⚠️ File exceeds the 20 MB Telegram Bot API limit. Please upload a smaller digital PDF.",
+            LanguageMirroringService.RussianLocale => "Файл превышает лимит Telegram Bot API (20 МБ). Пожалуйста, загрузите цифровой PDF меньшего размера.",
+            LanguageMirroringService.CzechLocale => "Soubor překračuje limit Telegram Bot API (20 MB). Nahrajte prosím menší digitální PDF.",
+            _ => "File exceeds the 20 MB Telegram Bot API limit. Please upload a smaller digital PDF.",
         };
         return _transport.SendTextMessageAsync(chatId, threadId, tooLarge, ct: ct);
     }
@@ -211,15 +232,14 @@ internal sealed partial class BotUpdateDispatcher
             return;
         }
 
+        ExtractedClinicalPdfDocument extracted = isPdf
+            ? await _pdfExtractor.ExtractAsync(rawBytes, ct).ConfigureAwait(false)
+            : CreateEmptyImageExtraction(detectedLocale);
+
         EncryptedBlobDescriptor savedBlob = await SealRawAttachmentToVaultAsync(account.UserId, activePatient.PatientId, rawBytes, sha256Hex, nowUtc, ct)
             .ConfigureAwait(false);
 
-        if (update.MessageId is int uploadMsgId)
-        {
-            await _transport.DeleteMessageIfPossibleAsync(update.ChatId, uploadMsgId, ct).ConfigureAwait(false);
-        }
-
-        await ExtractAndEvaluateIdentityAsync(update, senderUserId, account, activePatient, attachment, rawBytes, isPdf, verifiedMimeType, savedBlob, detectedLocale, nowUtc, ct)
+        await EvaluateIdentityAndCommitOrQuarantineAsync(update, senderUserId, account, activePatient, attachment, extracted, verifiedMimeType, savedBlob, detectedLocale, nowUtc, ct)
             .ConfigureAwait(false);
     }
 
@@ -227,9 +247,9 @@ internal sealed partial class BotUpdateDispatcher
     {
         string unsupported = LanguageMirroringService.NormalizeLocale(locale) switch
         {
-            LanguageMirroringService.RussianLocale => "⚠️ Поддерживаются только клинические документы PDF и изображения (PNG, JPEG, WebP, TIFF).",
-            LanguageMirroringService.CzechLocale => "⚠️ Podporovány jsou pouze klinické dokumenty PDF a snímky (PNG, JPEG, WebP, TIFF).",
-            _ => "⚠️ Only clinical PDF documents and images (PNG, JPEG, WebP, TIFF) are supported.",
+            LanguageMirroringService.RussianLocale => "Поддерживаются только клинические документы PDF и изображения (PNG, JPEG, WebP, TIFF).",
+            LanguageMirroringService.CzechLocale => "Podporovány jsou pouze klinické dokumenty PDF a snímky (PNG, JPEG, WebP, TIFF).",
+            _ => "Only clinical PDF documents and images (PNG, JPEG, WebP, TIFF) are supported.",
         };
         return _transport.SendTextMessageAsync(chatId, threadId, unsupported, ct: ct);
     }
@@ -251,9 +271,9 @@ internal sealed partial class BotUpdateDispatcher
 
         string dupText = LanguageMirroringService.NormalizeLocale(locale) switch
         {
-            LanguageMirroringService.RussianLocale => $"ℹ️ Этот документ уже сохранён в медицинском хранилище профиля {displayName}.",
-            LanguageMirroringService.CzechLocale => $"ℹ️ Tento dokument je již uložen v trezoru pacienta {displayName}.",
-            _ => $"ℹ️ This document is already stored in {displayName}'s encrypted medical vault.",
+            LanguageMirroringService.RussianLocale => $"Этот документ уже сохранён в зашифрованной медицинской карте профиля {displayName}.",
+            LanguageMirroringService.CzechLocale => $"Tento dokument je již uložen v šifrované zdravotní dokumentaci pacienta {displayName}.",
+            _ => $"This document is already stored in {displayName}'s encrypted medical record.",
         };
         _ = await _transport.SendTextMessageAsync(chatId, threadId, dupText, ct: ct).ConfigureAwait(false);
         return true;
@@ -279,25 +299,20 @@ internal sealed partial class BotUpdateDispatcher
             ct).ConfigureAwait(false);
     }
 
-    [SuppressMessage("Major Code Smell", "S107:Methods should not have too many parameters", Justification = "Internal extraction and 5-branch identity router.")]
-    private async Task ExtractAndEvaluateIdentityAsync(
+    [SuppressMessage("Major Code Smell", "S107:Methods should not have too many parameters", Justification = "Internal 5-branch identity router.")]
+    private async Task EvaluateIdentityAndCommitOrQuarantineAsync(
         BotInboundUpdate update,
         long senderUserId,
         AccountRecord account,
         PatientProfile activePatient,
         BotDocumentAttachment attachment,
-        byte[] rawBytes,
-        bool isPdf,
+        ExtractedClinicalPdfDocument extracted,
         string verifiedMimeType,
         EncryptedBlobDescriptor savedBlob,
         string detectedLocale,
         DateTimeOffset nowUtc,
         CancellationToken ct)
     {
-        ExtractedClinicalPdfDocument extracted = isPdf
-            ? await _pdfExtractor.ExtractAsync(rawBytes, ct).ConfigureAwait(false)
-            : CreateEmptyImageExtraction(detectedLocale);
-
         IReadOnlyList<PatientProfile> householdPatients = await _medicalVault
             .ListHouseholdPatientsAsync(account.UserId, includeArchived: false, ct)
             .ConfigureAwait(false);
@@ -312,8 +327,41 @@ internal sealed partial class BotUpdateDispatcher
 
         if (identityCheck.CanCommitDirectlyToActivePatient)
         {
-            await CommitVerifiedUploadAndNotifyAsync(account, activePatient, update.ChatId, update.MessageThreadId, savedBlob, verifiedMimeType, safeFilename, extracted, DocumentIdentityMatchMode.ExactMatch, detectedLocale, nowUtc, ct)
-                .ConfigureAwait(false);
+            PatientProfile committedPatient = await CommitVerifiedUploadAndNotifyAsync(
+                account,
+                activePatient,
+                update.ChatId,
+                update.MessageThreadId,
+                savedBlob,
+                verifiedMimeType,
+                safeFilename,
+                extracted,
+                DocumentIdentityMatchMode.ExactMatch,
+                detectedLocale,
+                nowUtc,
+                ct).ConfigureAwait(false);
+
+            string? captionQuestion = update.Text?.Trim();
+            if (!string.IsNullOrWhiteSpace(captionQuestion) && !captionQuestion.StartsWith('/') && senderUserId > 0)
+            {
+                SqlitePatientClinicalScope refreshedScope = CreateClinicalScope(
+                    account.UserId,
+                    committedPatient,
+                    update.ChatId,
+                    update.MessageThreadId,
+                    detectedLocale);
+                await RunClinicalConsultationTurnAsync(
+                    update.ChatId,
+                    update.MessageThreadId,
+                    senderUserId,
+                    committedPatient,
+                    refreshedScope,
+                    captionQuestion,
+                    detectedLocale,
+                    nowUtc,
+                    ct).ConfigureAwait(false);
+            }
+
             return;
         }
 
@@ -322,7 +370,7 @@ internal sealed partial class BotUpdateDispatcher
     }
 
     [SuppressMessage("Major Code Smell", "S107:Methods should not have too many parameters", Justification = "Internal verified document commit and notification helper.")]
-    private async Task CommitVerifiedUploadAndNotifyAsync(
+    private async Task<PatientProfile> CommitVerifiedUploadAndNotifyAsync(
         AccountRecord account,
         PatientProfile targetPatient,
         long chatId,
@@ -336,6 +384,26 @@ internal sealed partial class BotUpdateDispatcher
         DateTimeOffset nowUtc,
         CancellationToken ct)
     {
+        if (!targetPatient.IsDemographicsConfirmed && extracted.ExtractedHeaderDateOfBirth is DateOnly pdfDob)
+        {
+            targetPatient = await _medicalVault.ConfirmPatientDemographicsFromDocumentAsync(
+                account.UserId,
+                targetPatient.PatientId,
+                pdfDob,
+                extracted.ExtractedHeaderName,
+                nowUtc,
+                ct).ConfigureAwait(false);
+        }
+        else if (!string.IsNullOrWhiteSpace(extracted.ExtractedHeaderName))
+        {
+            targetPatient = await AppendVerifiedPatientAliasIfNewAsync(
+                account.UserId,
+                targetPatient,
+                extracted.ExtractedHeaderName,
+                nowUtc,
+                ct).ConfigureAwait(false);
+        }
+
         Guid documentId = UuidV7.NewUuidV7(nowUtc);
         IReadOnlyList<LabObservationRecord> observations = await NormalizeExtractedLabObservationsAsync(extracted, targetPatient, documentId, nowUtc, ct)
             .ConfigureAwait(false);
@@ -345,7 +413,7 @@ internal sealed partial class BotUpdateDispatcher
         await AppendDocumentVerifiedAuditAsync(account.UserId, chatId, targetThreadId, targetPatient.PatientId, matchMode, nowUtc, ct).ConfigureAwait(false);
 
         ExactClinicalAge age = targetPatient.GetCurrentAge(_timeProvider);
-        string summaryText = FormatDocumentIngestionSummary(targetPatient, age, observations, locale);
+        string summaryText = FormatDocumentIngestionSummary(targetPatient, age, extracted, observations, locale);
         LoincCode? primaryLoinc = observations.Select(static o => o.LoincCode).FirstOrDefault(static c => c is not null);
         IReadOnlyList<IReadOnlyList<BotInlineButton>>? chartButtons = primaryLoinc is null
             ? null
@@ -353,6 +421,8 @@ internal sealed partial class BotUpdateDispatcher
 
         _ = await _transport.SendTextMessageAsync(chatId, targetThreadId, summaryText, inlineKeyboard: chartButtons, protectContent: true, ct: ct)
             .ConfigureAwait(false);
+
+        return targetPatient;
     }
 
     [SuppressMessage("Major Code Smell", "S107:Methods should not have too many parameters", Justification = "Maps verified blob and PDF header metadata into ClinicalDocumentRecord.")]
@@ -381,12 +451,13 @@ internal sealed partial class BotUpdateDispatcher
             SourceFacilityName: extracted.SourceFacilityName,
             SpecimenOrExamAtUtc: extracted.SpecimenCollectedAtUtc ?? nowUtc,
             ReportedAtUtc: extracted.SpecimenCollectedAtUtc ?? nowUtc,
-            ExtractionModelId: "DeterministicPdfExtractor/v1",
+            ExtractionModelId: "DeterministicPdfExtractor/v2",
             ExtractionConfidence: observationCount > 0 ? 0.98m : 0.85m,
             IdentityMatchMode: matchMode,
             ExtractedHeaderName: extracted.ExtractedHeaderName,
             ExtractedHeaderDob: extracted.ExtractedHeaderDateOfBirth,
-            IngestedAtUtc: nowUtc);
+            IngestedAtUtc: nowUtc,
+            ExtractedRedactedText: string.IsNullOrWhiteSpace(extracted.RedactedFullText) ? null : extracted.RedactedFullText);
 
     private Task<long> AppendDocumentVerifiedAuditAsync(
         Guid userId,
@@ -534,55 +605,88 @@ internal sealed partial class BotUpdateDispatcher
 
         foreach (DocumentResolutionAction action in identityCheck.AllowedActions)
         {
-            switch (action)
+            BotInlineButton? button = CreateQuarantineResolutionButton(
+                action,
+                normalized,
+                token8,
+                activePatient,
+                matchedDependant,
+                householdPatients,
+                identityCheck,
+                hardDobConflict);
+            if (button is not null)
             {
-                case DocumentResolutionAction.RouteToMatchingDependantTopic:
-                    PatientProfile? routeTarget = ResolveQuarantineKeyboardRouteTarget(activePatient, matchedDependant, householdPatients, identityCheck);
-                    if (routeTarget is not null)
-                    {
-                        string routeLabel = normalized switch
-                        {
-                            LanguageMirroringService.RussianLocale => $"↪️ Направить в профиль {routeTarget.DisplayName}",
-                            LanguageMirroringService.CzechLocale => $"↪️ Přesměrovat na {routeTarget.DisplayName}",
-                            _ => $"↪️ Route to Matching Dependant ({routeTarget.DisplayName})",
-                        };
-                        rows.Add([new BotInlineButton(routeLabel, $"qdoc:{token8}:route")]);
-                    }
-
-                    break;
-
-                case DocumentResolutionAction.CreateNewDependantProfile:
-                    string createLabel = normalized switch
-                    {
-                        LanguageMirroringService.RussianLocale => "➕ Создать нового иждивенца",
-                        LanguageMirroringService.CzechLocale => "➕ Vytvořit nového člena domácnosti",
-                        _ => "➕ Create New Dependant",
-                    };
-                    rows.Add([new BotInlineButton(createLabel, $"qdoc:{token8}:newdep")]);
-                    break;
-
-                case DocumentResolutionAction.ConfirmAliasForActivePatient when !hardDobConflict:
-                    rows.Add([new BotInlineButton($"✅ Confirm Alias ({activePatient.DisplayName})", $"qdoc:{token8}:alias")]);
-                    break;
-
-                case DocumentResolutionAction.ConfirmMissingHeaderForActivePatient when !hardDobConflict:
-                    rows.Add([new BotInlineButton($"✅ Confirm ({activePatient.DisplayName})", $"qdoc:{token8}:nohdr")]);
-                    break;
-
-                case DocumentResolutionAction.DiscardUpload:
-                    string discardLabel = normalized switch
-                    {
-                        LanguageMirroringService.RussianLocale => "🗑 Удалить загрузку",
-                        LanguageMirroringService.CzechLocale => "🗑 Zahodit nahrání",
-                        _ => "🗑 Discard Upload",
-                    };
-                    rows.Add([new BotInlineButton(discardLabel, $"qdoc:{token8}:discard")]);
-                    break;
+                rows.Add([button]);
             }
         }
 
         return rows;
     }
+
+    [SuppressMessage("Major Code Smell", "S107:Methods should not have too many parameters", Justification = "Internal inline button factory mapping quarantine resolution actions.")]
+    private static BotInlineButton? CreateQuarantineResolutionButton(
+        DocumentResolutionAction action,
+        string normalized,
+        string token8,
+        PatientProfile activePatient,
+        PatientProfile? matchedDependant,
+        IReadOnlyList<PatientProfile> householdPatients,
+        DocumentIdentityCheckResult identityCheck,
+        bool hardDobConflict)
+    {
+        switch (action)
+        {
+            case DocumentResolutionAction.RouteToMatchingDependantTopic:
+                PatientProfile? routeTarget = ResolveQuarantineKeyboardRouteTarget(activePatient, matchedDependant, householdPatients, identityCheck);
+                if (routeTarget is null)
+                {
+                    return null;
+                }
+
+                string routeLabel = normalized switch
+                {
+                    LanguageMirroringService.RussianLocale => $"Направить в профиль {routeTarget.DisplayName}",
+                    LanguageMirroringService.CzechLocale => $"Přesměrovat na {routeTarget.DisplayName}",
+                    _ => $"Route to {routeTarget.DisplayName}",
+                };
+                return new BotInlineButton(routeLabel, $"qdoc:{token8}:route");
+
+            case DocumentResolutionAction.CreateNewDependantProfile:
+                string createLabel = normalized switch
+                {
+                    LanguageMirroringService.RussianLocale => "Добавить члена семьи",
+                    LanguageMirroringService.CzechLocale => "Přidat člena rodiny",
+                    _ => "Add Family Member",
+                };
+                return new BotInlineButton(createLabel, $"qdoc:{token8}:newdep");
+
+            case DocumentResolutionAction.ConfirmAliasForActivePatient when !hardDobConflict:
+                return new BotInlineButton(FormatConfirmPatientButtonLabel(normalized, activePatient.DisplayName), $"qdoc:{token8}:alias");
+
+            case DocumentResolutionAction.ConfirmMissingHeaderForActivePatient when !hardDobConflict:
+                return new BotInlineButton(FormatConfirmPatientButtonLabel(normalized, activePatient.DisplayName), $"qdoc:{token8}:nohdr");
+
+            case DocumentResolutionAction.DiscardUpload:
+                string discardLabel = normalized switch
+                {
+                    LanguageMirroringService.RussianLocale => "Отклонить загрузку",
+                    LanguageMirroringService.CzechLocale => "Zahodit nahrání",
+                    _ => "Discard Upload",
+                };
+                return new BotInlineButton(discardLabel, $"qdoc:{token8}:discard");
+
+            default:
+                return null;
+        }
+    }
+
+    private static string FormatConfirmPatientButtonLabel(string normalized, string displayName) =>
+        normalized switch
+        {
+            LanguageMirroringService.RussianLocale => $"Подтвердить ({displayName})",
+            LanguageMirroringService.CzechLocale => $"Potvrdit ({displayName})",
+            _ => $"Confirm ({displayName})",
+        };
 
     private static PatientProfile? ResolveQuarantineKeyboardRouteTarget(
         PatientProfile activePatient,
@@ -715,9 +819,9 @@ internal sealed partial class BotUpdateDispatcher
 
         string discardedMsg = LanguageMirroringService.NormalizeLocale(locale) switch
         {
-            LanguageMirroringService.RussianLocale => "🗑 Карантинная загрузка удалена, зашифрованный файл уничтожен.",
-            LanguageMirroringService.CzechLocale => "🗑 Karanténní nahrávka byla zahozena a šifrovaný soubor smazán.",
-            _ => "🗑 Quarantined upload discarded and encrypted blob deleted.",
+            LanguageMirroringService.RussianLocale => "Карантинная загрузка отклонена, зашифрованный файл удалён.",
+            LanguageMirroringService.CzechLocale => "Karanténní nahrávka byla zahozena a šifrovaný soubor smazán.",
+            _ => "Quarantined upload discarded and encrypted blob deleted.",
         };
         await EditOrSendCallbackOutcomeAsync(update, discardedMsg, ct).ConfigureAwait(false);
     }
@@ -756,7 +860,7 @@ internal sealed partial class BotUpdateDispatcher
         await RerouteAndCommitQuarantinedDocumentAsync(account, quarantined, targetPatient, targetThreadId, locale, nowUtc, ct)
             .ConfigureAwait(false);
 
-        string routedNotice = $"↪️ Routed document to {targetPatient.DisplayName} (Topic #{targetThreadId.ToString(CultureInfo.InvariantCulture)}).";
+        string routedNotice = $"Routed document to {targetPatient.DisplayName} (thread #{targetThreadId.ToString(CultureInfo.InvariantCulture)}).";
         await EditOrSendCallbackOutcomeAsync(update, routedNotice, ct).ConfigureAwait(false);
     }
 
@@ -911,7 +1015,7 @@ internal sealed partial class BotUpdateDispatcher
 
         DateOnly? extractedDob = quarantined.ExtractedDocument.ExtractedHeaderDateOfBirth
             ?? quarantined.IdentityCheck.ExtractedHeaderDateOfBirth;
-        if (extractedDob is DateOnly docDob && docDob != activePatient.DateOfBirth)
+        if (extractedDob is DateOnly docDob && activePatient.IsDemographicsConfirmed && docDob != activePatient.DateOfBirth)
         {
             return;
         }
@@ -941,7 +1045,7 @@ internal sealed partial class BotUpdateDispatcher
             ? DocumentIdentityMatchMode.UserConfirmedNameAlias
             : DocumentIdentityMatchMode.UserConfirmedMissingHeader;
 
-        await CommitVerifiedUploadAndNotifyAsync(
+        activePatient = await CommitVerifiedUploadAndNotifyAsync(
             account,
             activePatient,
             quarantined.ChatId,
@@ -955,7 +1059,7 @@ internal sealed partial class BotUpdateDispatcher
             nowUtc,
             ct).ConfigureAwait(false);
 
-        await EditOrSendCallbackOutcomeAsync(update, $"✅ Confirmed for {activePatient.DisplayName}.", ct).ConfigureAwait(false);
+        await EditOrSendCallbackOutcomeAsync(update, $"Confirmed for {activePatient.DisplayName}.", ct).ConfigureAwait(false);
     }
 
     private async Task<PatientProfile> AppendVerifiedPatientAliasIfNewAsync(
@@ -971,7 +1075,10 @@ internal sealed partial class BotUpdateDispatcher
         }
 
         string candidateAlias = rawAlias.Trim();
-        if (activePatient.VerifiedNameAliases.Contains(candidateAlias, StringComparer.OrdinalIgnoreCase))
+        if (candidateAlias.Length > 200
+            || string.Equals(candidateAlias, activePatient.DisplayName, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(candidateAlias, activePatient.LegalFullName, StringComparison.OrdinalIgnoreCase)
+            || activePatient.VerifiedNameAliases.Contains(candidateAlias, StringComparer.OrdinalIgnoreCase))
         {
             return activePatient;
         }
@@ -1100,9 +1207,7 @@ internal sealed partial class BotUpdateDispatcher
             && current.CanonicalUcumUnit is UcumUnit ucum)
         {
             DateOnly obsDate = DateOnly.FromDateTime(current.SpecimenCollectedAtUtc.UtcDateTime);
-            ExactClinicalAge obsAge = obsDate >= patient.DateOfBirth
-                ? ExactClinicalAge.FromBirthDate(patient.DateOfBirth, obsDate)
-                : new ExactClinicalAge(0, 0, 0, 0, PediatricStratum.Neonate);
+            ExactClinicalAge obsAge = patient.GetAgeAt(obsDate);
 
             CalculationOutcome<ReferenceIntervalEvaluationResult> eval = ReferenceIntervalEvaluator.Evaluate(
                 loinc, numericVal, ucum.Value, obsAge, patient.SexAtBirth, current.LabReferenceRangeLow, current.LabReferenceRangeHigh);
@@ -1138,32 +1243,48 @@ internal sealed partial class BotUpdateDispatcher
         TopicPatientRouteRecord? route = await _controlPlane
             .ResolveActiveTopicRouteAsync(update.ChatId, update.MessageThreadId, ct)
             .ConfigureAwait(false);
-        if (route is null || route.UserId != account.UserId || route.TopicPurpose != TopicPurpose.Clinical)
+
+        PatientProfile? patient;
+        int effectiveThreadId;
+        if (route is not null)
+        {
+            if (route.UserId != account.UserId || route.TopicPurpose != TopicPurpose.Clinical)
+            {
+                return;
+            }
+
+            patient = await _medicalVault.GetPatientByIdAsync(account.UserId, route.PatientId, ct).ConfigureAwait(false);
+            effectiveThreadId = route.MessageThreadId;
+        }
+        else if (update.MessageThreadId == 0)
+        {
+            IReadOnlyList<PatientProfile> household = await _medicalVault
+                .ListHouseholdPatientsAsync(account.UserId, includeArchived: false, ct)
+                .ConfigureAwait(false);
+            patient = household.FirstOrDefault(static p => p.Relationship == PatientRelationship.Self);
+            effectiveThreadId = 0;
+        }
+        else
         {
             return;
         }
 
-        PatientProfile? patient = await _medicalVault.GetPatientByIdAsync(account.UserId, route.PatientId, ct).ConfigureAwait(false);
         if (patient is null)
         {
             return;
         }
 
-        PatientExecutionScope execScope = new(
+        SqlitePatientClinicalScope clinicalScope = CreateClinicalScope(
             account.UserId,
-            patient.PatientId,
-            patient.Relationship,
+            patient,
             update.ChatId,
-            route.MessageThreadId,
-            patient.DateOfBirth,
-            patient.SexAtBirth,
+            effectiveThreadId,
             locale);
-        SqlitePatientClinicalScope clinicalScope = new(execScope, _connectionFactory);
 
         string analyteArg = data["chart:".Length..];
         await RenderAndSendClinicalBiomarkerChartAsync(
             update.ChatId,
-            route.MessageThreadId,
+            effectiveThreadId,
             patient,
             clinicalScope,
             analyteArg,
@@ -1196,7 +1317,8 @@ internal sealed partial class BotUpdateDispatcher
             return;
         }
 
-        ExactClinicalAge age = ExactClinicalAge.FromBirthDate(patient.DateOfBirth, nowUtc);
+        ExactClinicalAge age = patient.GetAgeAt(DateOnly.FromDateTime(nowUtc.UtcDateTime));
+        bool confirmedPediatric = patient.IsDemographicsConfirmed && age.IsPediatric;
         string normalizedLocale = LanguageMirroringService.NormalizeLocale(locale);
         ClinicalBiomarkerChartSpecDto spec = BuildBiomarkerChartSpec(patient, age, targetLoinc, series, normalizedLocale);
 
@@ -1205,8 +1327,8 @@ internal sealed partial class BotUpdateDispatcher
             .ConfigureAwait(false);
 
         string analyteTitle = series[0].CanonicalAnalyteNameEn ?? series[0].RawAnalyteName;
-        string disclaimer = SafetyDisclaimers.GetClinicalDisclaimer(normalizedLocale, age.IsPediatric);
-        string caption = $"📈 {patient.DisplayName} · {analyteTitle} ({spec.CanonicalUnit.Value}, LOINC {targetLoinc.Value})\n{disclaimer}";
+        string disclaimer = SafetyDisclaimers.GetClinicalDisclaimer(normalizedLocale, confirmedPediatric);
+        string caption = $"{patient.DisplayName} — {analyteTitle} ({spec.CanonicalUnit.Value}, LOINC {targetLoinc.Value})\n{disclaimer}";
         if (caption.Length > 1000)
         {
             caption = caption[..1000];
@@ -1226,9 +1348,9 @@ internal sealed partial class BotUpdateDispatcher
     {
         string emptyMsg = LanguageMirroringService.NormalizeLocale(locale) switch
         {
-            LanguageMirroringService.RussianLocale => "ℹ️ Числовые лабораторные наблюдения для построения графика по выбранному показателю пока не найдены.",
-            LanguageMirroringService.CzechLocale => "ℹ️ Pro zadaný analyt zatím nejsou v trezoru uloženy žádné číselné laboratorní hodnoty.",
-            _ => "ℹ️ No quantitative laboratory observations were found for the requested analyte to render a trend chart.",
+            LanguageMirroringService.RussianLocale => "Числовые лабораторные наблюдения для построения графика по выбранному показателю пока не найдены.",
+            LanguageMirroringService.CzechLocale => "Pro zadaný analyt zatím nejsou v dokumentaci uloženy žádné číselné laboratorní hodnoty.",
+            _ => "No quantitative laboratory observations were found for the requested analyte to render a trend chart.",
         };
         return _transport.SendTextMessageAsync(chatId, threadId, emptyMsg, ct: ct);
     }
@@ -1272,12 +1394,15 @@ internal sealed partial class BotUpdateDispatcher
             bands.Add(new ClinicalReferenceBandSegmentDto(minTime.AddDays(-1), maxTime.AddDays(1), latestObs.EffectiveReferenceRangeLow, latestObs.EffectiveReferenceRangeHigh, "Ref"));
         }
 
+        string subtitle = patient.IsDemographicsConfirmed
+            ? $"{patient.DisplayName} ({age.Years.ToString(CultureInfo.InvariantCulture)}y, {age.Mode})"
+            : patient.DisplayName;
         string xAxis = string.Equals(normalizedLocale, LanguageMirroringService.RussianLocale, StringComparison.Ordinal) ? "Дата" : "Date";
         return new ClinicalBiomarkerChartSpecDto(
             LoincCode: targetLoinc,
             CanonicalUnit: canonicalUnit,
             TitleLocalized: $"{analyteTitle} — Longitudinal Trend",
-            SubtitleLocalized: $"{patient.DisplayName} ({age.Years.ToString(CultureInfo.InvariantCulture)}y · {age.Mode})",
+            SubtitleLocalized: subtitle,
             XAxisLabelLocalized: xAxis,
             YAxisLabelLocalized: $"{analyteTitle} ({canonicalUnit.Value})",
             LocaleTag: normalizedLocale,
@@ -1343,35 +1468,82 @@ internal sealed partial class BotUpdateDispatcher
     private static string FormatDocumentIngestionSummary(
         PatientProfile patient,
         ExactClinicalAge age,
+        ExtractedClinicalPdfDocument extracted,
         IReadOnlyList<LabObservationRecord> observations,
         string locale)
     {
         string normalized = LanguageMirroringService.NormalizeLocale(locale);
+        bool confirmedPediatric = patient.IsDemographicsConfirmed && age.IsPediatric;
         string header = BotLocalizedTextCatalog.FormatPatientContextHeader(normalized, patient, age, TopicPurpose.Clinical);
         StringBuilder sb = new();
         sb.AppendLine(header);
 
-        string obsCountText = observations.Count.ToString(CultureInfo.InvariantCulture);
-        string summaryLine = normalized switch
+        if (observations.Count > 0)
         {
-            LanguageMirroringService.RussianLocale => $"✅ Документ проверен (Имя + ДР подтверждены) и сохранён. Извлечено лабораторных показателей: {obsCountText}.",
-            LanguageMirroringService.CzechLocale => $"✅ Dokument byl ověřen (jméno + datum narození souhlasí) a uložen. Extrahováno laboratorních položek: {obsCountText}.",
-            _ => $"✅ Clinical document verified (Name + DOB matched) and committed. Normalized laboratory observations: {obsCountText}.",
-        };
-        sb.AppendLine(summaryLine);
-
-        foreach (LabObservationRecord obs in observations.Take(8))
+            AppendStructuredBiomarkerSummaryLines(sb, observations, normalized);
+        }
+        else
         {
-            string label = obs.CanonicalAnalyteNameEn ?? obs.RawAnalyteName;
-            string val = obs.NumericValueCanonical?.ToString("0.###", CultureInfo.InvariantCulture) ?? obs.QualitativeValue ?? "—";
-            string unit = obs.CanonicalUcumUnit?.Value ?? obs.RawUnit ?? string.Empty;
-            string flag = obs.EvaluatedAbnormalFlag == LabAbnormalityClassification.Normal ? "✓" : $"⚠️ {obs.EvaluatedAbnormalFlag}";
-            sb.AppendLine(CultureInfo.InvariantCulture, $"• {label}: {val} {unit} ({flag})");
+            sb.AppendLine(FormatNonLaboratoryDocumentSummaryLine(extracted.RedactedLines.Count, normalized));
         }
 
         sb.AppendLine();
-        sb.Append(SafetyDisclaimers.GetClinicalDisclaimer(normalized, age.IsPediatric));
+        sb.Append(SafetyDisclaimers.GetClinicalDisclaimer(normalized, confirmedPediatric));
         return sb.ToString();
+    }
+
+    private static void AppendStructuredBiomarkerSummaryLines(
+        StringBuilder sb,
+        IReadOnlyList<LabObservationRecord> observations,
+        string normalizedLocale)
+    {
+        string obsCountText = observations.Count.ToString(CultureInfo.InvariantCulture);
+        string summaryLine = normalizedLocale switch
+        {
+            LanguageMirroringService.RussianLocale => $"Клинический отчёт проверен и сохранён в зашифрованной карте. Извлечено лабораторных показателей: {obsCountText}.",
+            LanguageMirroringService.CzechLocale => $"Klinická zpráva byla ověřena a uložena v šifrované dokumentaci. Extrahováno laboratorních položek: {obsCountText}.",
+            _ => $"Clinical report verified and stored in the encrypted record. Normalized laboratory observations: {obsCountText}.",
+        };
+        sb.AppendLine(summaryLine);
+
+        foreach (LabObservationRecord obs in observations.Take(10))
+        {
+            string label = obs.CanonicalAnalyteNameEn ?? obs.RawAnalyteName;
+            string val = obs.NumericValueCanonical?.ToString("0.###", CultureInfo.InvariantCulture) ?? obs.QualitativeValue ?? "-";
+            string unit = obs.CanonicalUcumUnit?.Value ?? obs.RawUnit ?? string.Empty;
+            string unitPart = string.IsNullOrWhiteSpace(unit) ? string.Empty : $" {unit}";
+            string flag = obs.EvaluatedAbnormalFlag == LabAbnormalityClassification.Normal
+                ? "Normal"
+                : obs.EvaluatedAbnormalFlag.ToString();
+            sb.AppendLine(CultureInfo.InvariantCulture, $"- {label}: {val}{unitPart} ({flag})");
+        }
+    }
+
+    private static string FormatNonLaboratoryDocumentSummaryLine(int redactedLineCount, string normalizedLocale)
+    {
+        if (redactedLineCount > 0)
+        {
+            string lineCountText = redactedLineCount.ToString(CultureInfo.InvariantCulture);
+            return normalizedLocale switch
+            {
+                LanguageMirroringService.RussianLocale =>
+                    $"Клинический документ ({lineCountText} строк текста) сохранён в вашей зашифрованной медицинской карте. Вы можете задать любые вопросы по содержанию этого заключения.",
+                LanguageMirroringService.CzechLocale =>
+                    $"Klinický dokument ({lineCountText} řádků textu) byl uložen do vaší šifrované zdravotní dokumentace. Můžete se zeptat na libovolné podrobnosti z této zprávy.",
+                _ =>
+                    $"Clinical document text ({lineCountText} lines) has been stored in your encrypted medical record. You may ask any questions about its findings.",
+            };
+        }
+
+        return normalizedLocale switch
+        {
+            LanguageMirroringService.RussianLocale =>
+                "Клинический файл сохранён в вашей зашифрованной медицинской карте (структурированные лабораторные строки или текстовый слой не обнаружены). Вы можете задать вопрос или уточнить контекст исследования.",
+            LanguageMirroringService.CzechLocale =>
+                "Klinický soubor byl uložen do vaší šifrované zdravotní dokumentace (nebyly nalezeny strukturované laboratorní položky ani textová vrstva). Můžete položit dotaz nebo doplnit kontext vyšetření.",
+            _ =>
+                "Clinical file has been stored in your encrypted medical record (no structured laboratory rows or text lines were extracted). Feel free to ask any questions or share clinical context.",
+        };
     }
 
     private static string FormatClinicalTurnReply(
@@ -1381,6 +1553,7 @@ internal sealed partial class BotUpdateDispatcher
         string locale)
     {
         string normalized = LanguageMirroringService.NormalizeLocale(locale);
+        bool confirmedPediatric = patient.IsDemographicsConfirmed && age.IsPediatric;
         StringBuilder sb = new();
         sb.AppendLine(BotLocalizedTextCatalog.FormatPatientContextHeader(normalized, patient, age, TopicPurpose.Clinical));
 
@@ -1393,7 +1566,7 @@ internal sealed partial class BotUpdateDispatcher
         if (result.Advice.PremiseEvaluation is UserPremiseEvaluationDto premise)
         {
             sb.AppendLine();
-            sb.AppendLine(CultureInfo.InvariantCulture, $"• {premise.ExplanationLocalized}");
+            sb.AppendLine(CultureInfo.InvariantCulture, $"- {premise.ExplanationLocalized}");
         }
 
         if (result.Advice.Claims.Count > 0)
@@ -1401,7 +1574,7 @@ internal sealed partial class BotUpdateDispatcher
             sb.AppendLine();
             foreach (ClinicalClaimDto claim in result.Advice.Claims)
             {
-                sb.AppendLine(CultureInfo.InvariantCulture, $"• {claim.Statement}");
+                sb.AppendLine(CultureInfo.InvariantCulture, $"- {claim.Statement}");
             }
         }
 
@@ -1410,13 +1583,13 @@ internal sealed partial class BotUpdateDispatcher
             sb.AppendLine();
             foreach (string q in result.Advice.ClarifyingQuestions)
             {
-                sb.AppendLine(CultureInfo.InvariantCulture, $"❓ {q}");
+                sb.AppendLine(CultureInfo.InvariantCulture, $"- {q}");
             }
         }
 
         sb.AppendLine();
         string disclaimer = string.IsNullOrWhiteSpace(result.Advice.DisclaimerText)
-            ? SafetyDisclaimers.GetClinicalDisclaimer(normalized, age.IsPediatric)
+            ? SafetyDisclaimers.GetClinicalDisclaimer(normalized, confirmedPediatric)
             : result.Advice.DisclaimerText;
         sb.Append(disclaimer);
         return sb.ToString();
@@ -1425,9 +1598,9 @@ internal sealed partial class BotUpdateDispatcher
     private static string TrendChartButtonLabel(string locale) =>
         LanguageMirroringService.NormalizeLocale(locale) switch
         {
-            LanguageMirroringService.RussianLocale => "📈 Показать график динамики",
-            LanguageMirroringService.CzechLocale => "📈 Zobrazit graf vývoje",
-            _ => "📈 View Trend Chart",
+            LanguageMirroringService.RussianLocale => "График динамики",
+            LanguageMirroringService.CzechLocale => "Graf vývoje",
+            _ => "View Trend Chart",
         };
 
     private async Task EditOrSendCallbackOutcomeAsync(BotInboundUpdate update, string text, CancellationToken ct)

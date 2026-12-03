@@ -236,6 +236,8 @@ internal static partial class CliConfigurationResolver
 
         string? rawModel = GetEnvironmentValue(environment, "AIMED__INFERENCE__MODEL");
         string? rawVerifierModel = GetEnvironmentValue(environment, "AIMED__INFERENCE__VERIFIERMODEL");
+        string defaultPrimaryModel = mode == LlmInferenceMode.Copilot ? "auto" : "gpt-5.3-codex";
+        string defaultVerifierModel = mode == LlmInferenceMode.Copilot ? "auto" : "gpt-5.6-luna";
         string? primaryApiKey = FirstNonEmpty(
             GetEnvironmentValue(environment, "AIMED__INFERENCE__APIKEY"),
             GetEnvironmentValue(environment, "AIMED__INFERENCE__PROVIDERS__PRIMARY__APIKEY"));
@@ -251,10 +253,10 @@ internal static partial class CliConfigurationResolver
             Mode = mode,
             BaseUrl = NullIfBlank(GetEnvironmentValue(environment, "AIMED__INFERENCE__BASEURL")),
             AllowLoopbackHttp = allowLoopbackHttp,
-            Model = rawModel is null ? "gpt-5.3-codex" : rawModel,
+            Model = rawModel is null ? defaultPrimaryModel : rawModel,
             ExtractionVisionModel = NullIfBlank(GetEnvironmentValue(environment, "AIMED__INFERENCE__EXTRACTIONVISIONMODEL")),
             VerifierBaseUrl = verifierBaseUrl,
-            VerifierModel = rawVerifierModel is null ? "gpt-5.6-luna" : rawVerifierModel,
+            VerifierModel = rawVerifierModel is null ? defaultVerifierModel : rawVerifierModel,
             VerifierProviderType = NullIfBlank(GetEnvironmentValue(environment, "AIMED__INFERENCE__VERIFIERPROVIDERTYPE")),
             WireApi = wireApi,
             VerifierWireApi = verifierWireApi,

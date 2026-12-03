@@ -197,7 +197,7 @@ internal sealed partial class BotUpdateDispatcher : IBotUpdateDispatcher, IDispo
             Task<IAsyncDisposable> turnLeaseTask = _chatTurnGate.AcquireAsync(update.ChatId, ct).AsTask();
             return new QueuedChatTurn(
                 turnLeaseTask,
-                token => DispatchAuthorizedTurnLockedAsync(update, senderUserId, account, nowUtc, token));
+                token => ExecuteAuthorizedTurnWithErrorBoundaryAsync(update, senderUserId, account, nowUtc, token));
         }
     }
 
@@ -280,7 +280,8 @@ internal sealed partial class BotUpdateDispatcher : IBotUpdateDispatcher, IDispo
         return candidateToken;
     }
 
-    private async Task DispatchAuthorizedTurnLockedAsync(
+    [SuppressMessage("Design", "CA1031:Do not catch general exception types", Justification = "Authorized turn boundary logs redacted diagnostics and sends a calm non-PHI error message instead of leaving the user in silence.")]
+    private async Task ExecuteAuthorizedTurnWithErrorBoundaryAsync(
         BotInboundUpdate update,
         long senderUserId,
         AccountRecord latestAccountSnapshot,
@@ -297,11 +298,39 @@ internal sealed partial class BotUpdateDispatcher : IBotUpdateDispatcher, IDispo
         }
 
         string detectedLocale = ResolveTurnLocale(update, account.PreferredLanguageTag);
+        try
+        {
+            await DispatchAuthorizedTurnCoreAsync(update, senderUserId, account, detectedLocale, nowUtc, ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            LogUpdateHandlingFailure(_logger, update.UpdateId, ex.GetType().Name, _secretRedactor.RedactException(ex));
+            await TrySendAuthorizedTurnErrorReplyAsync(update, detectedLocale, ct).ConfigureAwait(false);
+        }
+    }
 
+    private async Task DispatchAuthorizedTurnCoreAsync(
+        BotInboundUpdate update,
+        long senderUserId,
+        AccountRecord account,
+        string detectedLocale,
+        DateTimeOffset nowUtc,
+        CancellationToken ct)
+    {
         if (account.Status == AccountStatus.PendingOnboarding)
         {
-            await HandlePendingOnboardingTurnAsync(update, account, detectedLocale, nowUtc, ct).ConfigureAwait(false);
-            return;
+            (AccountRecord activatedAccount, bool shouldContinueDispatch) =
+                await AutoCompletePendingOnboardingAccountAsync(update, account, detectedLocale, nowUtc, ct).ConfigureAwait(false);
+            if (!shouldContinueDispatch)
+            {
+                return;
+            }
+
+            account = activatedAccount;
         }
 
         if (!string.IsNullOrWhiteSpace(update.CallbackData))
@@ -322,12 +351,53 @@ internal sealed partial class BotUpdateDispatcher : IBotUpdateDispatcher, IDispo
 
         if (activeRoute is null || activeRoute.UserId != account.UserId)
         {
-            await HandleUnmappedThreadFallbackAsync(update, account, detectedLocale, trimmedText, nowUtc, ct).ConfigureAwait(false);
+            await HandleUnmappedThreadFallbackAsync(update, senderUserId, account, detectedLocale, trimmedText, nowUtc, ct).ConfigureAwait(false);
             return;
         }
 
         await DispatchRoutedTopicTurnAsync(update, senderUserId, account, activeRoute, detectedLocale, trimmedText, nowUtc, ct)
             .ConfigureAwait(false);
+    }
+
+    [SuppressMessage("Design", "CA1031:Do not catch general exception types", Justification = "Best-effort user error notification must never throw if Telegram transport is transiently unavailable.")]
+    private async Task TrySendAuthorizedTurnErrorReplyAsync(
+        BotInboundUpdate update,
+        string locale,
+        CancellationToken ct)
+    {
+        try
+        {
+            if (!string.IsNullOrWhiteSpace(update.CallbackQueryId))
+            {
+                await _transport.AnswerCallbackQueryAsync(update.CallbackQueryId, ct: ct).ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch
+        {
+            // Ignore best-effort callback acknowledgement failure.
+        }
+
+        try
+        {
+            _ = await _transport.SendTextMessageAsync(
+                chatId: update.ChatId,
+                messageThreadId: update.MessageThreadId,
+                text: BotLocalizedTextCatalog.TurnProcessingErrorMessage(locale),
+                protectContent: true,
+                ct: ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch
+        {
+            // Ignore secondary transport failure after primary error has already been logged.
+        }
     }
 
     private async Task<bool> TryDispatchGlobalCommandOrWizardAsync(
@@ -432,6 +502,10 @@ internal sealed partial class BotUpdateDispatcher : IBotUpdateDispatcher, IDispo
         DateTimeOffset nowUtc,
         CancellationToken ct)
     {
+        await MedicalVaultSchemaMigrator
+            .ProvisionAndMigrateUserVaultAsync(account.UserId, _connectionFactory, _timeProvider, ct)
+            .ConfigureAwait(false);
+
         string data = update.CallbackData!;
 
         if (data.StartsWith("dep:", StringComparison.Ordinal))
@@ -458,8 +532,7 @@ internal sealed partial class BotUpdateDispatcher : IBotUpdateDispatcher, IDispo
             return;
         }
 
-        if (data.StartsWith("tgoal:", StringComparison.Ordinal)
-            || data.StartsWith("wset:", StringComparison.Ordinal)
+        if (data.StartsWith("wset:", StringComparison.Ordinal)
             || data.StartsWith("tprg:", StringComparison.Ordinal))
         {
             await HandleTrainerCallbackAsync(update, account, detectedLocale, data, nowUtc, ct).ConfigureAwait(false);
@@ -479,12 +552,74 @@ internal sealed partial class BotUpdateDispatcher : IBotUpdateDispatcher, IDispo
 
         string message = LanguageMirroringService.NormalizeLocale(locale) switch
         {
-            LanguageMirroringService.RussianLocale => "✓ Активный пошаговый диалог отменён.",
-            LanguageMirroringService.CzechLocale => "✓ Aktivní průvodce byl zrušen.",
-            _ => "✓ Active interactive prompt cancelled.",
+            LanguageMirroringService.RussianLocale => "Активный запрос отменён.",
+            LanguageMirroringService.CzechLocale => "Aktivní dotaz byl zrušen.",
+            _ => "Active prompt cancelled.",
         };
 
         _ = await _transport.SendTextMessageAsync(update.ChatId, update.MessageThreadId, message, ct: ct).ConfigureAwait(false);
+    }
+
+    private async Task<TypingIndicatorLease> StartTypingPulseAsync(
+        long chatId,
+        int messageThreadId,
+        CancellationToken ct)
+    {
+        await _transport.SendChatActionAsync(chatId, messageThreadId, ct).ConfigureAwait(false);
+        return new TypingIndicatorLease(_transport, _timeProvider, chatId, messageThreadId, ct);
+    }
+
+    private sealed class TypingIndicatorLease : IAsyncDisposable
+    {
+        private static readonly TimeSpan _pulseInterval = TimeSpan.FromSeconds(4);
+        private readonly CancellationTokenSource _pulseCts;
+        private readonly Task _pulseLoopTask;
+
+        public TypingIndicatorLease(
+            ITelegramBotTransport transport,
+            TimeProvider timeProvider,
+            long chatId,
+            int messageThreadId,
+            CancellationToken outerCt)
+        {
+            _pulseCts = CancellationTokenSource.CreateLinkedTokenSource(outerCt);
+            _pulseLoopTask = RunPulseLoopAsync(transport, timeProvider, chatId, messageThreadId, _pulseCts.Token);
+        }
+
+        [SuppressMessage("Usage", "VSTHRD003:Avoid awaiting foreign Tasks", Justification = "Awaits owned background typing pulse task after signalling cancellation.")]
+        public async ValueTask DisposeAsync()
+        {
+            await _pulseCts.CancelAsync().ConfigureAwait(false);
+            try
+            {
+                await _pulseLoopTask.ConfigureAwait(false);
+            }
+            finally
+            {
+                _pulseCts.Dispose();
+            }
+        }
+
+        private static async Task RunPulseLoopAsync(
+            ITelegramBotTransport transport,
+            TimeProvider timeProvider,
+            long chatId,
+            int messageThreadId,
+            CancellationToken pulseToken)
+        {
+            try
+            {
+                while (!pulseToken.IsCancellationRequested)
+                {
+                    await Task.Delay(_pulseInterval, timeProvider, pulseToken).ConfigureAwait(false);
+                    await transport.SendChatActionAsync(chatId, messageThreadId, pulseToken).ConfigureAwait(false);
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                // Expected when the turn completes and cancels the typing pulse lease.
+            }
+        }
     }
 
     private string ResolveTurnLocale(BotInboundUpdate update, string accountPreferredLocale)

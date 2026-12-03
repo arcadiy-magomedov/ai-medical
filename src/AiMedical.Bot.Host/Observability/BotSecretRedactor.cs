@@ -35,6 +35,9 @@ internal sealed partial class BotSecretRedactor
         AddCandidate(collected, inferenceOptions?.ApiKey);
         AddCandidate(collected, inferenceOptions?.VerifierApiKey);
         AddCandidate(collected, Environment.GetEnvironmentVariable("AIMED__MASTERKEYBASE64"));
+        AddCandidate(collected, Environment.GetEnvironmentVariable("COPILOT_GITHUB_TOKEN"));
+        AddCandidate(collected, Environment.GetEnvironmentVariable("GH_TOKEN"));
+        AddCandidate(collected, Environment.GetEnvironmentVariable("GITHUB_TOKEN"));
 
         if (additionalSecrets is not null)
         {
@@ -82,6 +85,7 @@ internal sealed partial class BotSecretRedactor
         scrubbed = BearerHeaderRegex().Replace(scrubbed, "Bearer [REDACTED]");
         scrubbed = NonBearerAuthorizationHeaderRegex().Replace(scrubbed, "${key}=[REDACTED]");
         scrubbed = ApiKeyHeaderQueryRegex().Replace(scrubbed, "${key}=[REDACTED]");
+        scrubbed = GitHubPatRegex().Replace(scrubbed, "[REDACTED]");
         scrubbed = StartCommandInviteRegex().Replace(scrubbed, "/start [REDACTED_INVITE]");
 
         return scrubbed;
@@ -129,8 +133,11 @@ internal sealed partial class BotSecretRedactor
         }
     }
 
-    [GeneratedRegex(@"\b(?<key>AIMED__MASTERKEYBASE64|AIMED__INFERENCE__APIKEY|AIMED__INFERENCE__VERIFIERAPIKEY|TELEGRAM__BOTTOKEN)\b[""']?\s*[:=]\s*[""']?(?!\[REDACTED\])[^\s,&;""'\r\n]+[""']?", RegexOptions.CultureInvariant | RegexOptions.IgnoreCase | RegexOptions.ExplicitCapture, matchTimeoutMilliseconds: 1000)]
+    [GeneratedRegex(@"\b(?<key>AIMED__MASTERKEYBASE64|AIMED__INFERENCE__APIKEY|AIMED__INFERENCE__VERIFIERAPIKEY|TELEGRAM__BOTTOKEN|COPILOT_GITHUB_TOKEN|GH_TOKEN|GITHUB_TOKEN)\b[""']?\s*[:=]\s*[""']?(?!\[REDACTED\])[^\s,&;""'\r\n]+[""']?", RegexOptions.CultureInvariant | RegexOptions.IgnoreCase | RegexOptions.ExplicitCapture, matchTimeoutMilliseconds: 1000)]
     private static partial Regex SecretEnvAssignmentRegex();
+
+    [GeneratedRegex(@"\b(?:(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b", RegexOptions.CultureInvariant, matchTimeoutMilliseconds: 1000)]
+    private static partial Regex GitHubPatRegex();
 
     [GeneratedRegex(@"\bPRAGMA\s+(?:[A-Za-z0-9_]+\.)?(?<pragma>rekey|hexkey|key)\s*=\s*(?:""x'[0-9A-Fa-f]+'""|'x''[0-9A-Fa-f]+'''|x'[0-9A-Fa-f]+'|""[^""]*""|'[^']*'|[^\s;\r\n]+)", RegexOptions.CultureInvariant | RegexOptions.IgnoreCase | RegexOptions.ExplicitCapture, matchTimeoutMilliseconds: 1000)]
     private static partial Regex SqlCipherPragmaKeyRegex();

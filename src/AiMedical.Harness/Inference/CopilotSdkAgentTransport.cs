@@ -1,7 +1,10 @@
+using System.Collections.Concurrent;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using AiMedical.Domain.Configuration;
 using AiMedical.Harness.Abstractions;
 using Microsoft.Copilot;
+using Microsoft.Extensions.AI;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 
@@ -29,6 +32,7 @@ public sealed partial class CopilotSdkAgentTransport : ICopilotAgentTransport
     private readonly CopilotHarnessOptions _options;
     private readonly SessionInferenceOptionsFactory _optionsFactory;
     private readonly ILogger<CopilotSdkAgentTransport> _logger;
+    private readonly ConcurrentDictionary<string, byte> _unavailableCopilotModels = new(StringComparer.OrdinalIgnoreCase);
     private readonly Lock _stateGate = new();
     private readonly SemaphoreSlim _lifecycleLock = new(1, 1);
     private CopilotClient? _client;
@@ -67,11 +71,102 @@ public sealed partial class CopilotSdkAgentTransport : ICopilotAgentTransport
         try
         {
             CopilotClient client = await EnsureClientStartedAsync(ct).ConfigureAwait(false);
-            CreateSessionOptions sessionOptions = _optionsFactory.CreateSessionOptions(_options, request, ct);
             TimeSpan effectiveTimeout = request.Timeout ?? _options.SpecialistTimeout;
-
             LogTurnDispatch(_logger, request.Role, request.ModelSlot, request.AllowedTools.Count);
 
+            return await ExecuteTurnWithModelFallbackAsync<TResponse>(client, request, effectiveTimeout, ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            ReleaseLifecycleLease();
+        }
+    }
+
+    /// <summary>
+    /// Strips optional Markdown code fences (<c>```json ... ```</c>) and surrounding prose from raw JSON assistant content.
+    /// </summary>
+    /// <param name="rawContent">Raw assistant text returned by an untyped turn.</param>
+    /// <returns>Cleaned JSON text ready for <see cref="JsonSerializer"/>.</returns>
+    internal static string StripMarkdownJsonFences(string? rawContent)
+    {
+        if (string.IsNullOrWhiteSpace(rawContent))
+        {
+            return string.Empty;
+        }
+
+        ReadOnlySpan<char> span = rawContent.AsSpan().Trim();
+        if (span.StartsWith("```", StringComparison.Ordinal))
+        {
+            int firstNewline = span.IndexOf('\n');
+            if (firstNewline >= 0)
+            {
+                span = span[(firstNewline + 1)..];
+            }
+            else
+            {
+                span = span[3..];
+            }
+
+            span = span.TrimEnd();
+            if (span.EndsWith("```", StringComparison.Ordinal))
+            {
+                span = span[..^3];
+            }
+
+            span = span.Trim();
+        }
+
+        return span.ToString();
+    }
+
+    private async Task<TResponse> ExecuteTurnWithModelFallbackAsync<TResponse>(
+        CopilotClient client,
+        AgentTurnRequest request,
+        TimeSpan effectiveTimeout,
+        CancellationToken ct)
+        where TResponse : class
+    {
+        string? configuredModel = SessionInferenceOptionsFactory.ResolveActiveModelIdentifier(_options.Inference, request.ModelSlot);
+        bool useDefaultCopilotModel = _options.Inference.Mode == LlmInferenceMode.Copilot
+            && (string.IsNullOrWhiteSpace(configuredModel) || _unavailableCopilotModels.ContainsKey(configuredModel));
+
+        try
+        {
+            return await ExecuteTurnWithSchemaFallbackAsync<TResponse>(
+                client,
+                request,
+                forceNullModel: useDefaultCopilotModel,
+                effectiveTimeout,
+                ct).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (
+            !useDefaultCopilotModel
+            && _options.Inference.Mode == LlmInferenceMode.Copilot
+            && IsCopilotModelUnavailableException(ex, configuredModel))
+        {
+            _ = _unavailableCopilotModels.TryAdd(configuredModel!, 0);
+            LogCopilotModelFallback(_logger, request.Role, configuredModel!);
+            return await ExecuteTurnWithSchemaFallbackAsync<TResponse>(
+                client,
+                request with { SessionId = null },
+                forceNullModel: true,
+                effectiveTimeout,
+                ct).ConfigureAwait(false);
+        }
+    }
+
+    private async Task<TResponse> ExecuteTurnWithSchemaFallbackAsync<TResponse>(
+        CopilotClient client,
+        AgentTurnRequest request,
+        bool forceNullModel,
+        TimeSpan effectiveTimeout,
+        CancellationToken ct)
+        where TResponse : class
+    {
+        CreateSessionOptions sessionOptions = CreateAttemptSessionOptions(request, forceNullModel, ct);
+
+        try
+        {
             CopilotSession session = await client.CreateSessionAsync(sessionOptions, ct).ConfigureAwait(false);
             await using (session.ConfigureAwait(false))
             {
@@ -92,9 +187,168 @@ public sealed partial class CopilotSdkAgentTransport : ICopilotAgentTransport
                 return response;
             }
         }
-        finally
+        catch (Exception ex) when (ShouldFallbackToRawJsonPrompt(ex, sessionOptions.Model))
         {
-            ReleaseLifecycleLease();
+            LogRawJsonSchemaFallback(_logger, request.Role, typeof(TResponse).Name);
+            return await ExecuteRawJsonFallbackSessionAsync<TResponse>(
+                client,
+                request with { SessionId = null },
+                forceNullModel,
+                effectiveTimeout,
+                ct).ConfigureAwait(false);
+        }
+    }
+
+    private async Task<TResponse> ExecuteRawJsonFallbackSessionAsync<TResponse>(
+        CopilotClient client,
+        AgentTurnRequest request,
+        bool forceNullModel,
+        TimeSpan effectiveTimeout,
+        CancellationToken ct)
+        where TResponse : class
+    {
+        CreateSessionOptions fallbackOptions = CreateAttemptSessionOptions(request, forceNullModel, ct);
+        JsonElement schemaElement = AIJsonUtilities.CreateJsonSchema(typeof(TResponse), serializerOptions: _wireSerializerOptions);
+        string fallbackPrompt = BuildRawJsonFallbackPrompt(request.ScrubbedUserPrompt, schemaElement);
+
+        CopilotSession fallbackSession = await client.CreateSessionAsync(fallbackOptions, ct).ConfigureAwait(false);
+        await using (fallbackSession.ConfigureAwait(false))
+        {
+            AssistantMessageEvent? assistantEvent = await fallbackSession
+                .SendAndWaitAsync(new MessageOptions { Prompt = fallbackPrompt }, effectiveTimeout, ct)
+                .ConfigureAwait(false);
+
+            string cleanedJson = StripMarkdownJsonFences(assistantEvent?.Data?.Content);
+            if (string.IsNullOrWhiteSpace(cleanedJson))
+            {
+                throw new InvalidOperationException(
+                    $"CopilotSession fallback returned empty content for role '{request.Role}' ({typeof(TResponse).Name}).");
+            }
+
+            TResponse? parsed = DeserializeWithBraceSliceFallback<TResponse>(cleanedJson);
+            if (parsed is null)
+            {
+                throw new InvalidOperationException(
+                    $"CopilotSession fallback deserialized null for role '{request.Role}' ({typeof(TResponse).Name}).");
+            }
+
+            return parsed;
+        }
+    }
+
+    private CreateSessionOptions CreateAttemptSessionOptions(
+        AgentTurnRequest request,
+        bool forceNullModel,
+        CancellationToken ct)
+    {
+        CreateSessionOptions sessionOptions = _optionsFactory.CreateSessionOptions(_options, request, ct);
+        if (forceNullModel)
+        {
+            sessionOptions.Model = null;
+        }
+
+        return sessionOptions;
+    }
+
+    private bool ShouldFallbackToRawJsonPrompt(Exception ex, string? activeModel)
+    {
+        if (ex is OperationCanceledException)
+        {
+            return false;
+        }
+
+        if (_options.Inference.Mode == LlmInferenceMode.Copilot && IsCopilotModelUnavailableException(ex, activeModel))
+        {
+            return false;
+        }
+
+        if (ex is JsonException or InvalidOperationException)
+        {
+            return true;
+        }
+
+        return ex is RemoteRpcException rpcEx && MentionsSchemaOrFormatRejection(rpcEx);
+    }
+
+    private static bool MentionsSchemaOrFormatRejection(Exception ex)
+    {
+        for (Exception? current = ex; current is not null; current = current.InnerException)
+        {
+            string msg = current.Message ?? string.Empty;
+            if (msg.Contains("response_format", StringComparison.OrdinalIgnoreCase)
+                || msg.Contains("json_schema", StringComparison.OrdinalIgnoreCase)
+                || msg.Contains("ResponseSchema", StringComparison.OrdinalIgnoreCase)
+                || msg.Contains("schema", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool IsCopilotModelUnavailableException(Exception ex, string? configuredModel)
+    {
+        if (string.IsNullOrWhiteSpace(configuredModel) || ex is OperationCanceledException)
+        {
+            return false;
+        }
+
+        for (Exception? current = ex; current is not null; current = current.InnerException)
+        {
+            string msg = current.Message ?? string.Empty;
+            bool mentionsModel = msg.Contains("model", StringComparison.OrdinalIgnoreCase)
+                || msg.Contains(configuredModel, StringComparison.OrdinalIgnoreCase);
+            if (!mentionsModel)
+            {
+                continue;
+            }
+
+            if (msg.Contains("not available", StringComparison.OrdinalIgnoreCase)
+                || msg.Contains("unavailable", StringComparison.OrdinalIgnoreCase)
+                || msg.Contains("not supported", StringComparison.OrdinalIgnoreCase)
+                || msg.Contains("unsupported", StringComparison.OrdinalIgnoreCase)
+                || msg.Contains("not found", StringComparison.OrdinalIgnoreCase)
+                || msg.Contains("unknown", StringComparison.OrdinalIgnoreCase)
+                || msg.Contains("invalid", StringComparison.OrdinalIgnoreCase)
+                || msg.Contains("does not exist", StringComparison.OrdinalIgnoreCase)
+                || msg.Contains("not enabled", StringComparison.OrdinalIgnoreCase)
+                || msg.Contains("no access", StringComparison.OrdinalIgnoreCase)
+                || msg.Contains("unauthorized", StringComparison.OrdinalIgnoreCase)
+                || msg.Contains("forbidden", StringComparison.OrdinalIgnoreCase)
+                || msg.Contains("plan", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static string BuildRawJsonFallbackPrompt(string scrubbedUserPrompt, JsonElement schemaElement) =>
+        $"{scrubbedUserPrompt}\n\n" +
+        "OUTPUT FORMAT REQUIREMENT: Return ONLY a single valid JSON object conforming strictly to the JSON Schema below. " +
+        "Do NOT wrap the JSON in markdown code fences and do NOT emit any text before or after the JSON object.\n" +
+        $"JSON_SCHEMA:\n{schemaElement.GetRawText()}";
+
+    private static TResponse? DeserializeWithBraceSliceFallback<TResponse>(string cleanedJson)
+        where TResponse : class
+    {
+        try
+        {
+            return JsonSerializer.Deserialize<TResponse>(cleanedJson, _wireSerializerOptions);
+        }
+        catch (JsonException)
+        {
+            int firstBrace = cleanedJson.IndexOf('{', StringComparison.Ordinal);
+            int lastBrace = cleanedJson.LastIndexOf('}');
+            if (firstBrace >= 0 && lastBrace > firstBrace)
+            {
+                string sliced = cleanedJson[firstBrace..(lastBrace + 1)];
+                return JsonSerializer.Deserialize<TResponse>(sliced, _wireSerializerOptions);
+            }
+
+            throw;
         }
     }
 
@@ -166,7 +420,7 @@ public sealed partial class CopilotSdkAgentTransport : ICopilotAgentTransport
                 }
             }
 
-            Directory.CreateDirectory(_options.EmptyJailDirectory);
+            EnsureJailDirectoryExists(_options.EmptyJailDirectory);
             CopilotClientOptions clientOptions = SessionInferenceOptionsFactory.CreateClientOptions(_options);
             CopilotClient? created = new(clientOptions);
             try
@@ -200,6 +454,14 @@ public sealed partial class CopilotSdkAgentTransport : ICopilotAgentTransport
         finally
         {
             _lifecycleLock.Release();
+        }
+    }
+
+    private static void EnsureJailDirectoryExists(string emptyJailDirectory)
+    {
+        if (!Directory.Exists(emptyJailDirectory))
+        {
+            _ = Directory.CreateDirectory(emptyJailDirectory);
         }
     }
 
@@ -240,6 +502,24 @@ public sealed partial class CopilotSdkAgentTransport : ICopilotAgentTransport
         AgentRoleKind role,
         AgentModelSlot slot,
         int allowedToolCount);
+
+    [LoggerMessage(
+        EventId = 4102,
+        Level = LogLevel.Warning,
+        Message = "Configured Copilot model '{ConfiguredModel}' was rejected for role {Role}; retrying with account default model (Model = null).")]
+    private static partial void LogCopilotModelFallback(
+        ILogger logger,
+        AgentRoleKind role,
+        string configuredModel);
+
+    [LoggerMessage(
+        EventId = 4103,
+        Level = LogLevel.Information,
+        Message = "Structured ResponseSchema turn failed for role {Role} ({ResponseType}); retrying in fresh session with explicit JSON schema prompt.")]
+    private static partial void LogRawJsonSchemaFallback(
+        ILogger logger,
+        AgentRoleKind role,
+        string responseType);
 }
 
 #pragma warning restore MCPSDK001

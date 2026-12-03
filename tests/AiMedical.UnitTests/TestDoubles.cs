@@ -1,7 +1,11 @@
 using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using System.Diagnostics.CodeAnalysis;
+using System.Globalization;
+using System.IO.Compression;
 using System.Net;
+using System.Text;
+using AiMedical.Bot.Host.Observability;
 using AiMedical.Bot.Host.Routing;
 using AiMedical.Bot.Host.Transport;
 using AiMedical.Domain.Clinical;
@@ -45,7 +49,9 @@ internal static class TestDoubles
             TimeProvider timeProvider,
             FakeTelegramBotTransport? transport = null,
             StaticBiomedicalEvidenceProvider? evidenceProvider = null,
-            ScriptedCopilotAgentTransport? agentTransport = null)
+            ScriptedCopilotAgentTransport? agentTransport = null,
+            BotSecretRedactor? secretRedactor = null,
+            ILogger<BotUpdateDispatcher>? logger = null)
         {
             Transport = transport ?? new FakeTelegramBotTransport();
             ControlRepo = new SqliteControlPlaneRepository(connectionFactory);
@@ -65,7 +71,9 @@ internal static class TestDoubles
                 BlobStore,
                 clinicalOrchestrator,
                 trainerOrchestrator,
-                timeProvider);
+                timeProvider,
+                secretRedactor: secretRedactor,
+                logger: logger);
         }
 
         public FakeTelegramBotTransport Transport { get; }
@@ -335,6 +343,7 @@ internal static class TestDoubles
         private readonly ConcurrentQueue<string> _answeredCallbackIds = new();
         private readonly ConcurrentQueue<(long ChatId, int MessageId)> _deletedMessages = new();
         private readonly ConcurrentQueue<(long ChatId, int MessageId)> _pinnedMessages = new();
+        private readonly ConcurrentQueue<(long ChatId, int MessageThreadId)> _sentChatActions = new();
         private int _nextMessageId = 1000;
         private int _nextForumThreadId = 100;
 
@@ -358,8 +367,14 @@ internal static class TestDoubles
 
         public IReadOnlyList<string> AnsweredCallbackIds => _answeredCallbackIds.ToArray();
 
+        public IReadOnlyList<(long ChatId, int MessageId)> DeletedMessages => _deletedMessages.ToArray();
+
+        public IReadOnlyList<(long ChatId, int MessageId)> PinnedMessages => _pinnedMessages.ToArray();
+
+        public IReadOnlyList<(long ChatId, int MessageThreadId)> SentChatActions => _sentChatActions.ToArray();
+
         public int TotalOutboundInteractions =>
-            _sentTexts.Count + _editedTexts.Count + _createdTopics.Count + _sentPhotos.Count + _answeredCallbackIds.Count;
+            _sentTexts.Count + _editedTexts.Count + _createdTopics.Count + _sentPhotos.Count + _answeredCallbackIds.Count + _sentChatActions.Count;
 
         public void RegisterDownloadableFile(string fileId, ReadOnlyMemory<byte> content) =>
             _filesById[fileId] = content.ToArray();
@@ -489,6 +504,13 @@ internal static class TestDoubles
         {
             ct.ThrowIfCancellationRequested();
             _pinnedMessages.Enqueue((chatId, messageId));
+            return Task.CompletedTask;
+        }
+
+        public Task SendChatActionAsync(long chatId, int messageThreadId, CancellationToken ct = default)
+        {
+            ct.ThrowIfCancellationRequested();
+            _sentChatActions.Enqueue((chatId, messageThreadId));
             return Task.CompletedTask;
         }
     }
@@ -621,7 +643,8 @@ internal static class TestDoubles
                     : System.Text.Json.JsonSerializer.Deserialize<TResult>(element.GetRawText(), tool.JsonSerializerOptions);
             }
 
-            return (TResult)raw;
+            System.Text.Json.JsonElement serialized = System.Text.Json.JsonSerializer.SerializeToElement(raw, tool.JsonSerializerOptions);
+            return System.Text.Json.JsonSerializer.Deserialize<TResult>(serialized.GetRawText(), tool.JsonSerializerOptions);
         }
 
         public static ScriptedCopilotAgentTransport CreateDefaultGroundedTransport(
@@ -687,24 +710,65 @@ internal static class TestDoubles
                 DisclaimerText: SafetyDisclaimers.GetClinicalDisclaimer(locale, isPediatric));
         }
 
+        private static readonly string[] _defaultEquipmentAllowlist = ["barbell_rack", "dumbbells"];
+
         private static async Task<PersonalTrainerAgentDraftDto> BuildDefaultTrainerDraftViaToolsAsync(
             AgentTurnRequest req,
             string locale,
             TimeProvider timeProvider,
             CancellationToken ct)
         {
+            string userMessage = ExtractTrainerUserMessageLine(req.ScrubbedUserPrompt);
             TrainingGoalDto? goal = await InvokeAllowedToolAsync<TrainingGoalDto>(req, "get_active_training_goal", null, ct).ConfigureAwait(false);
-            TrainingDiaryAnalysisDto diary = (await InvokeAllowedToolAsync<TrainingDiaryAnalysisDto>(
-                req,
-                "get_training_diary_analysis",
-                new Dictionary<string, object?>(StringComparer.Ordinal) { ["lookbackDays"] = 28 },
-                ct).ConfigureAwait(false))!;
             ReadOnlyMedicalTrainingProfileDto medical = (await InvokeAllowedToolAsync<ReadOnlyMedicalTrainingProfileDto>(
                 req,
                 "get_readonly_medical_training_profile",
                 null,
                 ct).ConfigureAwait(false))!;
+            bool isYouth = medical.IsPediatricYouthAthlete;
 
+            if (IsConversationalGoalRequest(userMessage))
+            {
+                goal = await InvokeAllowedToolAsync<TrainingGoalDto>(
+                    req,
+                    "set_training_goal",
+                    new Dictionary<string, object?>(StringComparer.Ordinal)
+                    {
+                        ["goalType"] = TrainingGoalType.Hypertrophy,
+                        ["targetSummary"] = userMessage,
+                        ["daysPerWeek"] = 4,
+                        ["sessionMinutes"] = 60,
+                        ["availableEquipment"] = _defaultEquipmentAllowlist,
+                        ["targetWeightKg"] = null,
+                    },
+                    ct).ConfigureAwait(false);
+
+                if (!RequestsRoutinePrescription(userMessage))
+                {
+                    return new PersonalTrainerAgentDraftDto(
+                        TargetLocale: locale,
+                        CoachingMessageLocalized: LocalizedGoalSavedMessage(locale),
+                        ProposedRoutine: null,
+                        DisclaimerText: SafetyDisclaimers.GetPersonalTrainerDisclaimer(locale, isYouth));
+                }
+            }
+
+            TrainingDiaryAnalysisDto diary = (await InvokeAllowedToolAsync<TrainingDiaryAnalysisDto>(
+                req,
+                "get_training_diary_analysis",
+                new Dictionary<string, object?>(StringComparer.Ordinal) { ["lookbackDays"] = 28 },
+                ct).ConfigureAwait(false))!;
+
+            return BuildRoutineTrainerDraft(locale, timeProvider, goal, medical, diary);
+        }
+
+        private static PersonalTrainerAgentDraftDto BuildRoutineTrainerDraft(
+            string locale,
+            TimeProvider timeProvider,
+            TrainingGoalDto? goal,
+            ReadOnlyMedicalTrainingProfileDto medical,
+            TrainingDiaryAnalysisDto diary)
+        {
             bool isYouth = medical.IsPediatricYouthAthlete;
             DateTimeOffset nowUtc = timeProvider.GetUtcNow();
             Guid routineId = UuidV7.NewUuidV7(nowUtc);
@@ -750,6 +814,46 @@ internal static class TestDoubles
                 ProposedRoutine: proposal,
                 DisclaimerText: SafetyDisclaimers.GetPersonalTrainerDisclaimer(locale, isYouth));
         }
+
+        private static string ExtractTrainerUserMessageLine(string scrubbedPrompt)
+        {
+            const string marker = "UserMessage: ";
+            int idx = scrubbedPrompt.IndexOf(marker, StringComparison.Ordinal);
+            if (idx < 0)
+            {
+                return scrubbedPrompt.Trim();
+            }
+
+            string tail = scrubbedPrompt[(idx + marker.Length)..];
+            int nl = tail.IndexOf('\n', StringComparison.Ordinal);
+            return (nl >= 0 ? tail[..nl] : tail).Trim();
+        }
+
+        private static bool IsConversationalGoalRequest(string userMessage) =>
+            userMessage.Contains("training goal", StringComparison.OrdinalIgnoreCase)
+            || userMessage.Contains("my goal is", StringComparison.OrdinalIgnoreCase)
+            || userMessage.Contains("цель тренировок", StringComparison.OrdinalIgnoreCase)
+            || userMessage.Contains("моя цель", StringComparison.OrdinalIgnoreCase)
+            || userMessage.Contains("tréninkový cíl", StringComparison.OrdinalIgnoreCase)
+            || userMessage.Contains("můj cíl", StringComparison.OrdinalIgnoreCase);
+
+        private static bool RequestsRoutinePrescription(string userMessage) =>
+            userMessage.Contains("routine", StringComparison.OrdinalIgnoreCase)
+            || userMessage.Contains("программ", StringComparison.OrdinalIgnoreCase)
+            || userMessage.Contains("план", StringComparison.OrdinalIgnoreCase)
+            || userMessage.Contains("rozpis", StringComparison.OrdinalIgnoreCase)
+            || userMessage.Contains("tréninkový blok", StringComparison.OrdinalIgnoreCase);
+
+        private static string LocalizedGoalSavedMessage(string locale) =>
+            locale switch
+            {
+                LanguageMirroringService.RussianLocale =>
+                    "Цель тренировок сохранена: гипертрофия, 4 тренировки в неделю по 60 минут (штанга и гантели). Готов записывать подходы или составить программу.",
+                LanguageMirroringService.CzechLocale =>
+                    "Tréninkový cíl byl uložen: hypertrofie, 4 tréninky týdně po 60 minutách (osa a jednoručky). Můžete zapisovat série nebo požádat o rozpis.",
+                _ =>
+                    "Training goal saved: hypertrophy, 4 sessions per week at 60 minutes using barbell rack and dumbbells. Ready to log workouts or build your routine.",
+            };
 
         private static string LocalizedQuestion(string locale) =>
             locale switch
@@ -861,5 +965,173 @@ internal static class TestDoubles
                 public void Dispose() => slot.Value = Parent;
             }
         }
+    }
+
+    internal static class EmojiToneGuard
+    {
+        public static void AssertZeroEmojis(string? text, string context)
+        {
+            if (string.IsNullOrEmpty(text))
+            {
+                return;
+            }
+
+            foreach (char ch in text)
+            {
+                Assert.False(
+                    char.IsSurrogate(ch),
+                    $"ADR-012 Zero-Emoji violation in {context}: UTF-16 surrogate code unit U+{(int)ch:X4} detected in '{text}'.");
+            }
+
+            foreach (Rune rune in text.EnumerateRunes())
+            {
+                bool isEmojiOrDingbat = rune.Value is (>= 0x1F000 and <= 0x1FAFF)
+                    or (>= 0x2600 and <= 0x27BF)
+                    or (>= 0x2300 and <= 0x23FF)
+                    or 0xFE0E
+                    or 0xFE0F
+                    or 0x200D
+                    or 0x20E3;
+
+                Assert.False(
+                    isEmojiOrDingbat,
+                    $"ADR-012 Zero-Emoji violation in {context}: Unicode symbol U+{rune.Value:X4} detected in '{text}'.");
+            }
+        }
+
+        public static void AssertAllTransportOutputsEmojiFree(FakeTelegramBotTransport transport)
+        {
+            ArgumentNullException.ThrowIfNull(transport);
+
+            foreach ((long _, int threadId, string title) in transport.CreatedForumTopics)
+            {
+                AssertZeroEmojis(title, $"ForumTopic[#{threadId}].Title");
+            }
+
+            foreach (SentBotTextRecord msg in transport.SentTexts)
+            {
+                AssertZeroEmojis(msg.Text, $"SentText[id={msg.MessageId}, thread={msg.MessageThreadId}]");
+                AssertButtonsEmojiFree(msg.InlineKeyboard, $"SentText[id={msg.MessageId}].InlineKeyboard");
+            }
+
+            foreach (SentBotTextRecord edited in transport.EditedTexts)
+            {
+                AssertZeroEmojis(edited.Text, $"EditedText[id={edited.MessageId}]");
+                AssertButtonsEmojiFree(edited.InlineKeyboard, $"EditedText[id={edited.MessageId}].InlineKeyboard");
+            }
+
+            foreach (SentBotPhotoRecord photo in transport.SentPhotos)
+            {
+                AssertZeroEmojis(photo.Caption, $"SentPhoto[id={photo.MessageId}, file={photo.FileName}].Caption");
+                AssertButtonsEmojiFree(photo.InlineKeyboard, $"SentPhoto[id={photo.MessageId}].InlineKeyboard");
+            }
+        }
+
+        private static void AssertButtonsEmojiFree(
+            IReadOnlyList<IReadOnlyList<BotInlineButton>>? keyboard,
+            string context)
+        {
+            if (keyboard is null)
+            {
+                return;
+            }
+
+            foreach (BotInlineButton button in keyboard.SelectMany(static row => row))
+            {
+                AssertZeroEmojis(button.Text, $"{context}[cb={button.CallbackData}]");
+            }
+        }
+    }
+
+    internal static class SyntheticHospitalPdfBuilder
+    {
+        public static string BuildRuntimeMod11CzechBirthNumber(int twoDigitYear, int monthCode, int dayCode, int threeDigitBase)
+        {
+            string sixPrefix = string.Create(CultureInfo.InvariantCulture, $"{twoDigitYear:D2}{monthCode:D2}{dayCode:D2}");
+            string threeSerial = string.Create(CultureInfo.InvariantCulture, $"{threeDigitBase:D3}");
+            long nineDigitPrefix = long.Parse(sixPrefix + threeSerial, CultureInfo.InvariantCulture);
+            long rem = nineDigitPrefix % 11L;
+            int checkDigit = rem == 10L ? 0 : (int)rem;
+            string fourSuffix = string.Create(CultureInfo.InvariantCulture, $"{threeSerial}{checkDigit}");
+            return string.Concat(sixPrefix, "/", fourSuffix);
+        }
+
+        public static byte[] BuildNestedDecodeParmsFlatePdfBytes(
+            IReadOnlyList<string> logicalLines,
+            bool decodeParmsBeforeFilter)
+        {
+            ArgumentNullException.ThrowIfNull(logicalLines);
+
+            byte[] predictorEncoded = EncodePngPredictor12ContentRows(logicalLines);
+            byte[] compressed = CompressWithZLib(predictorEncoded);
+            string dictHeader = decodeParmsBeforeFilter
+                ? string.Create(CultureInfo.InvariantCulture, $"1 0 obj\n<< /DecodeParms << /Columns 4 /Predictor 12 >> /Length {compressed.Length} /Filter /FlateDecode >>\nstream\n")
+                : string.Create(CultureInfo.InvariantCulture, $"1 0 obj\n<< /Length {compressed.Length} /Filter /FlateDecode /DecodeParms << /Columns 4 /Predictor 12 >> >>\nstream\n");
+
+            byte[] prefix = Encoding.Latin1.GetBytes("%PDF-1.7\n" + dictHeader);
+            byte[] suffix = "\nendstream\nendobj\n%%EOF\n"u8.ToArray();
+
+            using var fullPdf = new MemoryStream(prefix.Length + compressed.Length + suffix.Length);
+            fullPdf.Write(prefix);
+            fullPdf.Write(compressed);
+            fullPdf.Write(suffix);
+            return fullPdf.ToArray();
+        }
+
+        private static byte[] EncodePngPredictor12ContentRows(IReadOnlyList<string> logicalLines)
+        {
+            var contentBuilder = new StringBuilder(1024);
+            contentBuilder.Append("BT\n/F1 10 Tf\n");
+            int y = 760;
+            foreach (string line in logicalLines)
+            {
+                contentBuilder.Append(CultureInfo.InvariantCulture, $"1 0 0 1 36 {y} Tm (");
+                contentBuilder.Append(EscapePdfLiteralString(line));
+                contentBuilder.Append(") Tj\n");
+                y -= 16;
+            }
+
+            contentBuilder.Append("ET\n");
+            byte[] rawUtf8Content = [0xEF, 0xBB, 0xBF, .. Encoding.UTF8.GetBytes(contentBuilder.ToString())];
+            int paddedLen = ((rawUtf8Content.Length + 3) / 4) * 4;
+            byte[] padded = new byte[paddedLen];
+            Array.Fill(padded, (byte)' ');
+            rawUtf8Content.CopyTo(padded, 0);
+
+            const int columns = 4;
+            int rows = padded.Length / columns;
+            byte[] predictorEncoded = new byte[rows * (columns + 1)];
+            byte[] prevRow = new byte[columns];
+            for (int r = 0; r < rows; r++)
+            {
+                int dst = r * (columns + 1);
+                int src = r * columns;
+                predictorEncoded[dst] = 2;
+                for (int c = 0; c < columns; c++)
+                {
+                    predictorEncoded[dst + 1 + c] = (byte)(padded[src + c] - prevRow[c]);
+                    prevRow[c] = padded[src + c];
+                }
+            }
+
+            return predictorEncoded;
+        }
+
+        private static byte[] CompressWithZLib(byte[] payload)
+        {
+            using var ms = new MemoryStream();
+            using (var zlib = new ZLibStream(ms, CompressionLevel.SmallestSize, leaveOpen: true))
+            {
+                zlib.Write(payload, 0, payload.Length);
+            }
+
+            return ms.ToArray();
+        }
+
+        private static string EscapePdfLiteralString(string text) =>
+            text
+                .Replace("\\", "\\\\", StringComparison.Ordinal)
+                .Replace("(", "\\(", StringComparison.Ordinal)
+                .Replace(")", "\\)", StringComparison.Ordinal);
     }
 }

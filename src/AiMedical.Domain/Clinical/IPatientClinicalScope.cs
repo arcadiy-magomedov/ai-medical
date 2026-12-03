@@ -21,6 +21,52 @@ public interface IPatientClinicalScope
     Task<PatientProfile> GetPatientProfileAsync(CancellationToken ct);
 
     /// <summary>
+    /// Updates demographic and baseline history fields (<c>DateOfBirth</c>, <c>SexAtBirth</c>, <c>IsDemographicsConfirmed</c>,
+    /// <c>KnownAllergies</c>, and <c>ChronicConditions</c>) strictly for the bound patient (ADR-012).
+    /// Confirmed <c>DateOfBirth</c> values remain immutable once <see cref="PatientProfile.IsDemographicsConfirmed"/> is <see langword="true"/>.
+    /// </summary>
+    /// <param name="dateOfBirth">Optional calendar date of birth to store when demographics are not yet confirmed.</param>
+    /// <param name="sexAtBirth">Optional biological sex at birth to store.</param>
+    /// <param name="knownAllergies">Optional updated list of documented allergies when non-null.</param>
+    /// <param name="chronicConditions">Optional updated list of documented chronic conditions when non-null.</param>
+    /// <param name="ct">Cancellation token.</param>
+    /// <returns>The updated <see cref="PatientProfile"/>.</returns>
+    Task<PatientProfile> UpdatePatientDemographicsAsync(
+        DateOnly? dateOfBirth,
+        SexAtBirth? sexAtBirth,
+        IReadOnlyList<string>? knownAllergies,
+        IReadOnlyList<string>? chronicConditions,
+        CancellationToken ct = default) =>
+        UpdatePatientDemographicsAsync(
+            dateOfBirth,
+            confirmDateOfBirth: dateOfBirth.HasValue,
+            sexAtBirth,
+            knownAllergies,
+            chronicConditions,
+            ct);
+
+    /// <summary>
+    /// Updates demographic and baseline history fields (<c>DateOfBirth</c>, <c>SexAtBirth</c>, <c>IsDemographicsConfirmed</c>,
+    /// <c>KnownAllergies</c>, and <c>ChronicConditions</c>) strictly for the bound patient (ADR-012).
+    /// Confirmed <c>DateOfBirth</c> values remain immutable once <see cref="PatientProfile.IsDemographicsConfirmed"/> is <see langword="true"/>,
+    /// and approximate ages leave <see cref="PatientProfile.IsDemographicsConfirmed"/> set to <see langword="false"/>.
+    /// </summary>
+    /// <param name="dateOfBirth">Optional calendar date of birth to store when demographics are not yet confirmed.</param>
+    /// <param name="confirmDateOfBirth">When <see langword="true"/> and <paramref name="dateOfBirth"/> is provided, marks <see cref="PatientProfile.IsDemographicsConfirmed"/> as <see langword="true"/>.</param>
+    /// <param name="sexAtBirth">Optional biological sex at birth to store.</param>
+    /// <param name="knownAllergies">Optional updated list of documented allergies when non-null.</param>
+    /// <param name="chronicConditions">Optional updated list of documented chronic conditions when non-null.</param>
+    /// <param name="ct">Cancellation token.</param>
+    /// <returns>The updated <see cref="PatientProfile"/>.</returns>
+    Task<PatientProfile> UpdatePatientDemographicsAsync(
+        DateOnly? dateOfBirth,
+        bool confirmDateOfBirth,
+        SexAtBirth? sexAtBirth,
+        IReadOnlyList<string>? knownAllergies,
+        IReadOnlyList<string>? chronicConditions,
+        CancellationToken ct = default);
+
+    /// <summary>
     /// Queries longitudinal laboratory observations strictly for the bound patient.
     /// </summary>
     /// <param name="loincFilter">Optional LOINC filter for a single analyte series.</param>

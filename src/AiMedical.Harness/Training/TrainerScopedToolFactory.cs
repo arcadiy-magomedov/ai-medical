@@ -204,15 +204,15 @@ public static class TrainerScopedToolFactory
 
     private static AIFunction CreateSetTrainingGoalTool(TrainerScopedToolContext ctx) =>
         AIFunctionFactory.Create(
-            async (TrainingGoalType goalType, string targetSummary, int daysPerWeek, int sessionMinutes, string[] availableEquipment, decimal? targetWeightKg, CancellationToken ct) =>
+            async (TrainingGoalType goalType, string targetSummary, int daysPerWeek, int sessionMinutes, string[]? availableEquipment, decimal? targetWeightKg, CancellationToken ct) =>
             {
                 IReadOnlySet<string> blocklist = ctx.ResolvePatientNameBlocklist();
                 var req = new SetTrainingGoalRequestDto(
                     GoalType: goalType,
                     TargetSummary: ctx.PiiScrubber.Scrub(targetSummary, blocklist),
                     TargetWeightKg: targetWeightKg,
-                    DaysPerWeek: Math.Clamp(daysPerWeek, 1, 7),
-                    SessionMinutes: Math.Clamp(sessionMinutes, 15, 240),
+                    DaysPerWeek: Math.Clamp(daysPerWeek <= 0 ? 3 : daysPerWeek, 1, 7),
+                    SessionMinutes: Math.Clamp(sessionMinutes <= 0 ? 60 : sessionMinutes, 15, 240),
                     AvailableEquipment: ScrubStringList(availableEquipment, ctx.PiiScrubber, blocklist),
                     RequestedAtUtc: ctx.TimeProvider.GetUtcNow());
 
@@ -222,7 +222,7 @@ public static class TrainerScopedToolFactory
                 return scrubbedSaved;
             },
             name: "set_training_goal",
-            description: "Creates or updates the bound athlete's active training goal.");
+            description: "Creates or updates the bound athlete's active training goal (goalType, targetSummary, daysPerWeek, sessionMinutes, availableEquipment, optional targetWeightKg) from natural conversation.");
 
     private static AIFunction CreateLogWorkoutFeedbackTool(TrainerScopedToolContext ctx) =>
         AIFunctionFactory.Create(

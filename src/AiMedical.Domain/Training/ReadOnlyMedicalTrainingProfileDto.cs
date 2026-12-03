@@ -17,6 +17,7 @@ namespace AiMedical.Domain.Training;
 /// <param name="RelevantLabs">Recent exercise-relevant biomarkers.</param>
 /// <param name="ActiveMedicationWarnings">Active/washout medication and supplement exercise warnings.</param>
 /// <param name="CanonicalSnapshotJson">Canonical JSON serialization persisted into <c>training_routines.medical_constraints_snapshot_json</c>.</param>
+/// <param name="IsDemographicsConfirmed">Whether the bound patient's age and biological sex have been confirmed.</param>
 public sealed record ReadOnlyMedicalTrainingProfileDto(
     Guid SnapshotId,
     DateTimeOffset CapturedAtUtc,
@@ -29,4 +30,5 @@ public sealed record ReadOnlyMedicalTrainingProfileDto(
     IReadOnlyList<ChronicConditionConstraintDto> ChronicConditions,
     IReadOnlyList<ExerciseRelevantLabMarkerDto> RelevantLabs,
     IReadOnlyList<MedicationExerciseWarningDto> ActiveMedicationWarnings,
-    string CanonicalSnapshotJson);
+    string CanonicalSnapshotJson,
+    bool IsDemographicsConfirmed = true);

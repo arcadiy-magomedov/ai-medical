@@ -178,9 +178,21 @@ public sealed class EmbeddedLoincRxNormCatalog : ILoincRxNormCatalog
 
     private static (string StrippedLabel, SpecimenMatrix? MatrixHint) StripMatrixPrefix(string raw)
     {
-        string trimmed = raw.Trim();
+        string current = raw.Trim();
+        SpecimenMatrix? detectedMatrix = null;
+
         ReadOnlySpan<(string Prefix, SpecimenMatrix Matrix)> prefixes =
         [
+            ("P-P-", SpecimenMatrix.SerumOrPlasma),
+            ("P_P_", SpecimenMatrix.SerumOrPlasma),
+            ("fS-", SpecimenMatrix.SerumOrPlasma),
+            ("fS_", SpecimenMatrix.SerumOrPlasma),
+            ("fP-", SpecimenMatrix.SerumOrPlasma),
+            ("fP_", SpecimenMatrix.SerumOrPlasma),
+            ("dU-", SpecimenMatrix.Urine24Hour),
+            ("dU_", SpecimenMatrix.Urine24Hour),
+            ("vB-", SpecimenMatrix.VenousBlood),
+            ("kB-", SpecimenMatrix.CapillaryBlood),
             ("S_", SpecimenMatrix.SerumOrPlasma),
             ("P_", SpecimenMatrix.SerumOrPlasma),
             ("B_", SpecimenMatrix.WholeBlood),
@@ -199,15 +211,27 @@ public sealed class EmbeddedLoincRxNormCatalog : ILoincRxNormCatalog
             ("Stolice - ", SpecimenMatrix.Stool),
         ];
 
-        foreach ((string prefix, SpecimenMatrix matrix) in prefixes)
+        for (int pass = 0; pass < 2; pass++)
         {
-            if (trimmed.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) && trimmed.Length > prefix.Length)
+            bool matchedPass = false;
+            foreach ((string prefix, SpecimenMatrix matrix) in prefixes)
             {
-                return (trimmed[prefix.Length..].Trim(), matrix);
+                if (current.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) && current.Length > prefix.Length)
+                {
+                    current = current[prefix.Length..].Trim();
+                    detectedMatrix ??= matrix;
+                    matchedPass = true;
+                    break;
+                }
+            }
+
+            if (!matchedPass)
+            {
+                break;
             }
         }
 
-        return (trimmed, null);
+        return (current, detectedMatrix);
     }
 
     private static string StripTrailingParenthetical(string text)
@@ -406,23 +430,23 @@ public sealed class EmbeddedLoincRxNormCatalog : ILoincRxNormCatalog
     private static AnalyteDefinition[] BuildMetabolicAndRenalAnalytes() =>
     [
         new(new LoincCode("2345-7"), "Glucose", SpecimenMatrix.SerumOrPlasma, new UcumUnit("mmol/L"), 180.16m,
-            [En("Glucose"), En("Serum glucose"), En("Blood glucose"), Cs("Glukóza"), Cs("Glukoza"), Ru("Глюкоза"), Ru("Глюкоза крови")]),
+            [En("Glucose"), En("GLU"), En("Serum glucose"), En("Blood glucose"), Cs("Glukóza"), Cs("Glukoza"), Cs("GLU"), Cs("P-GLU"), Cs("P-P-GLU"), Cs("Glykémie"), Ru("Глюкоза"), Ru("Глюкоза крови")]),
         new(new LoincCode("1558-6"), "Fasting Glucose", SpecimenMatrix.SerumOrPlasma, new UcumUnit("mmol/L"), 180.16m,
             [En("Fasting glucose"), En("Glucose fasting"), Cs("Glukóza nalačno"), Cs("Glykémie nalačno"), Ru("Глюкоза натощак")]),
         new(new LoincCode("4548-4"), "Hemoglobin A1c", SpecimenMatrix.WholeBlood, new UcumUnit("mmol/mol"), null,
-            [En("HbA1c"), En("Hemoglobin A1c"), En("Glycated hemoglobin"), Cs("Glykovaný hemoglobin"), Cs("HbA1c IFCC"), Ru("Гликированный гемоглобин"), Ru("HbA1c")]),
+            [En("HbA1c"), En("HBA1C"), En("Hemoglobin A1c"), En("Glycated hemoglobin"), Cs("Glykovaný hemoglobin"), Cs("HbA1c"), Cs("B-HbA1c"), Cs("HbA1c IFCC"), Ru("Гликированный гемоглобин"), Ru("HbA1c")]),
         new(new LoincCode("1986-9"), "C-Peptide", SpecimenMatrix.SerumOrPlasma, new UcumUnit("pmol/L"), 3020.29m,
             [En("C-peptide"), En("C peptide"), Cs("C-peptid"), Ru("С-пептид"), Ru("C-пептид")]),
         new(new LoincCode("20448-7"), "Fasting Insulin", SpecimenMatrix.SerumOrPlasma, new UcumUnit("uIU/mL"), null,
             [En("Fasting insulin"), En("Insulin"), Cs("Inzulín"), Cs("Inzulin nalačno"), Ru("Инсулин"), Ru("Инсулин натощак")]),
         new(new LoincCode("2160-0"), "Creatinine", SpecimenMatrix.SerumOrPlasma, new UcumUnit("umol/L"), 113.12m,
-            [En("Creatinine"), En("Serum creatinine"), Cs("Kreatinin"), Ru("Креатинин")]),
+            [En("Creatinine"), En("CREA"), En("Serum creatinine"), Cs("Kreatinin"), Cs("CREA"), Cs("KREA"), Cs("Kreat"), Ru("Креатинин")]),
         new(new LoincCode("62238-1"), "Estimated GFR (CKD-EPI)", SpecimenMatrix.SerumOrPlasma, new UcumUnit("mL/min/{1.73_m2}"), null,
-            [En("eGFR"), En("Estimated GFR"), En("GFR CKD-EPI"), Cs("eGFR"), Cs("Odhad GF"), Cs("GF dle CKD-EPI"), Ru("СКФ"), Ru("Расчетная СКФ"), Ru("СКФ CKD-EPI")]),
+            [En("eGFR"), En("CKDEPI"), En("CKD-EPI"), En("Estimated GFR"), En("GFR CKD-EPI"), Cs("eGFR"), Cs("CKDEPI"), Cs("CKD-EPI"), Cs("KSE"), Cs("GF-KSE"), Cs("eGFR-KSE"), Cs("Odhad GF"), Cs("GF dle CKD-EPI"), Ru("СКФ"), Ru("Расчетная СКФ"), Ru("СКФ CKD-EPI")]),
         new(new LoincCode("22664-7"), "Urea", SpecimenMatrix.SerumOrPlasma, new UcumUnit("mmol/L"), 60.06m,
-            [En("Urea"), En("Blood urea"), En("BUN"), Cs("Urea"), Cs("Močovina"), Ru("Мочевина")]),
+            [En("Urea"), En("UREA"), En("Blood urea"), En("BUN"), Cs("Urea"), Cs("UREA"), Cs("Močovina"), Ru("Мочевина")]),
         new(new LoincCode("14933-6"), "Uric Acid", SpecimenMatrix.SerumOrPlasma, new UcumUnit("umol/L"), 168.11m,
-            [En("Uric acid"), En("Urate"), Cs("Kyselina močová"), Ru("Мочевая кислота")]),
+            [En("Uric acid"), En("Urate"), Cs("Kyselina močová"), Cs("KM"), Ru("Мочевая кислота")]),
         new(new LoincCode("2951-2"), "Sodium", SpecimenMatrix.SerumOrPlasma, new UcumUnit("mmol/L"), 22.99m,
             [En("Sodium"), En("Na"), En("Na+"), Cs("Sodík"), Cs("Na"), Ru("Натрий"), Ru("Na")]),
         new(new LoincCode("2823-3"), "Potassium", SpecimenMatrix.SerumOrPlasma, new UcumUnit("mmol/L"), 39.10m,
@@ -434,7 +458,7 @@ public sealed class EmbeddedLoincRxNormCatalog : ILoincRxNormCatalog
     private static AnalyteDefinition[] BuildHepaticLipidEndocrineAnalytes() =>
     [
         new(new LoincCode("1975-2"), "Total Bilirubin", SpecimenMatrix.SerumOrPlasma, new UcumUnit("umol/L"), 584.66m,
-            [En("Total bilirubin"), En("Bilirubin total"), En("Bilirubin"), Cs("Bilirubin celkový"), Cs("Bilirubin"), Ru("Билирубин общий"), Ru("Общий билирубин")]),
+            [En("Total bilirubin"), En("Bilirubin total"), En("Bilirubin"), En("BIL"), En("TBIL"), Cs("Bilirubin celkový"), Cs("Bilirubin"), Cs("BIL"), Cs("BILI"), Ru("Билирубин общий"), Ru("Общий билирубин")]),
         new(new LoincCode("1742-6"), "Alanine Aminotransferase (ALT)", SpecimenMatrix.SerumOrPlasma, new UcumUnit("U/L"), null,
             [En("ALT"), En("Alanine aminotransferase"), En("SGPT"), Cs("ALT"), Cs("Alaninaminotransferáza"), Ru("АЛТ"), Ru("Аланинаминотрансфераза")]),
         new(new LoincCode("1920-8"), "Aspartate Aminotransferase (AST)", SpecimenMatrix.SerumOrPlasma, new UcumUnit("U/L"), null,
@@ -444,7 +468,7 @@ public sealed class EmbeddedLoincRxNormCatalog : ILoincRxNormCatalog
         new(new LoincCode("6768-6"), "Alkaline Phosphatase (ALP)", SpecimenMatrix.SerumOrPlasma, new UcumUnit("U/L"), null,
             [En("ALP"), En("Alkaline phosphatase"), Cs("ALP"), Cs("Alkalická fosfatáza"), Ru("Щелочная фосфатаза"), Ru("ЩФ")]),
         new(new LoincCode("2093-3"), "Total Cholesterol", SpecimenMatrix.SerumOrPlasma, new UcumUnit("mmol/L"), 386.65m,
-            [En("Total cholesterol"), En("Cholesterol"), Cs("Cholesterol celkový"), Cs("Cholesterol"), Ru("Холестерин общий"), Ru("Общий холестерин"), Ru("Холестерин")]),
+            [En("Total cholesterol"), En("Cholesterol"), En("CHOL"), Cs("Cholesterol celkový"), Cs("Cholesterol"), Cs("CHOL"), Cs("TCHOL"), Ru("Холестерин общий"), Ru("Общий холестерин"), Ru("Холестерин")]),
         new(new LoincCode("13457-7"), "LDL Cholesterol", SpecimenMatrix.SerumOrPlasma, new UcumUnit("mmol/L"), 386.65m,
             [En("LDL cholesterol"), En("LDL-C"), En("LDL"), Cs("LDL cholesterol"), Cs("LDL-cholesterol"), Cs("LDL"), Ru("Холестерин ЛПНП"), Ru("ЛПНП")]),
         new(new LoincCode("2085-9"), "HDL Cholesterol", SpecimenMatrix.SerumOrPlasma, new UcumUnit("mmol/L"), 386.65m,
@@ -452,11 +476,11 @@ public sealed class EmbeddedLoincRxNormCatalog : ILoincRxNormCatalog
         new(new LoincCode("43396-1"), "Non-HDL Cholesterol", SpecimenMatrix.SerumOrPlasma, new UcumUnit("mmol/L"), 386.65m,
             [En("Non-HDL cholesterol"), En("Non-HDL-C"), En("Non-HDL"), Cs("Non-HDL cholesterol"), Cs("non-HDL"), Ru("Не-ЛПВП холестерин"), Ru("Холестерин не-ЛПВП")]),
         new(new LoincCode("2571-8"), "Triglycerides", SpecimenMatrix.SerumOrPlasma, new UcumUnit("mmol/L"), 885.70m,
-            [En("Triglycerides"), En("TG"), Cs("Triacylglyceroly"), Cs("Triglyceridy"), Cs("TAG"), Ru("Триглицериды")]),
+            [En("Triglycerides"), En("TG"), En("TAG"), En("TRIG"), Cs("Triacylglyceroly"), Cs("Triglyceridy"), Cs("TAG"), Cs("TG"), Ru("Триглицериды")]),
         new(new LoincCode("10835-7"), "Lipoprotein(a)", SpecimenMatrix.SerumOrPlasma, new UcumUnit("nmol/L"), null,
-            [En("Lipoprotein(a)"), En("Lp(a)"), En("Lipoprotein (a)"), Cs("Lipoprotein (a)"), Cs("Lp(a)"), Ru("Липопротеин (а)"), Ru("Липопротеин (a)"), Ru("Лп(а)")]),
+            [En("Lipoprotein(a)"), En("Lp(a)"), En("LPA"), En("Lipoprotein (a)"), Cs("Lipoprotein (a)"), Cs("Lp(a)"), Cs("LPA"), Ru("Липопротеин (а)"), Ru("Липопротеин (a)"), Ru("Лп(а)")]),
         new(new LoincCode("1989-3"), "25-Hydroxyvitamin D", SpecimenMatrix.SerumOrPlasma, new UcumUnit("nmol/L"), 400.64m,
-            [En("Vitamin D"), En("25-OH Vitamin D"), En("25-hydroxyvitamin D"), En("25(OH)D"), Cs("Vitamin D"), Cs("25-OH vitamin D"), Cs("Kalcidiol"), Ru("Витамин D"), Ru("25-ОН витамин D"), Ru("25(OH)D")]),
+            [En("Vitamin D"), En("VITD"), En("VIT D"), En("VIT-D"), En("25-OH Vitamin D"), En("25-hydroxyvitamin D"), En("25(OH)D"), Cs("Vitamin D"), Cs("VITD"), Cs("VIT D"), Cs("25-OH vitamin D"), Cs("25-OH-D"), Cs("D25"), Cs("Kalcidiol"), Ru("Витамин D"), Ru("25-ОН витамин D"), Ru("25(OH)D")]),
         new(new LoincCode("1988-5"), "C-Reactive Protein (CRP)", SpecimenMatrix.SerumOrPlasma, new UcumUnit("mg/L"), null,
             [En("CRP"), En("C-reactive protein"), Cs("CRP"), Cs("C-reaktivní protein"), Ru("СРБ"), Ru("С-реактивный белок")]),
         new(new LoincCode("3016-3"), "Thyroid Stimulating Hormone (TSH)", SpecimenMatrix.SerumOrPlasma, new UcumUnit("mIU/L"), null,
@@ -472,23 +496,23 @@ public sealed class EmbeddedLoincRxNormCatalog : ILoincRxNormCatalog
     private static AnalyteDefinition[] BuildHematologyUrineStoolAnalytes() =>
     [
         new(new LoincCode("6690-2"), "Leukocytes (WBC)", SpecimenMatrix.WholeBlood, new UcumUnit("10*9/L"), null,
-            [En("WBC"), En("White blood cells"), En("Leukocytes"), Cs("Leukocyty"), Cs("WBC"), Ru("Лейкоциты")]),
+            [En("WBC"), En("White blood cells"), En("Leukocytes"), Cs("Leukocyty"), Cs("WBC"), Cs("LEU"), Ru("Лейкоциты")]),
         new(new LoincCode("789-8"), "Erythrocytes (RBC)", SpecimenMatrix.WholeBlood, new UcumUnit("10*12/L"), null,
-            [En("RBC"), En("Red blood cells"), En("Erythrocytes"), Cs("Erytrocyty"), Cs("RBC"), Ru("Эритроциты")]),
+            [En("RBC"), En("Red blood cells"), En("Erythrocytes"), Cs("Erytrocyty"), Cs("RBC"), Cs("ERY"), Ru("Эритроциты")]),
         new(new LoincCode("718-7"), "Hemoglobin", SpecimenMatrix.WholeBlood, new UcumUnit("g/L"), null,
-            [En("Hemoglobin"), En("HGB"), En("Hb"), Cs("Hemoglobin"), Cs("HGB"), Ru("Гемоглобин")]),
+            [En("Hemoglobin"), En("HGB"), En("Hb"), Cs("Hemoglobin"), Cs("HGB"), Cs("HB"), Cs("Hb"), Ru("Гемоглобин")]),
         new(new LoincCode("4544-3"), "Hematocrit", SpecimenMatrix.WholeBlood, new UcumUnit("%"), null,
             [En("Hematocrit"), En("HCT"), Cs("Hematokrit"), Cs("HCT"), Ru("Гематокрит")]),
         new(new LoincCode("787-2"), "Mean Corpuscular Volume (MCV)", SpecimenMatrix.WholeBlood, new UcumUnit("fL"), null,
             [En("MCV"), En("Mean corpuscular volume"), Cs("MCV"), Cs("Střední objem erytrocytu"), Ru("Средний объем эритроцита"), Ru("MCV")]),
         new(new LoincCode("777-3"), "Platelets", SpecimenMatrix.WholeBlood, new UcumUnit("10*9/L"), null,
-            [En("Platelets"), En("PLT"), En("Thrombocytes"), Cs("Trombocyty"), Cs("PLT"), Ru("Тромбоциты")]),
+            [En("Platelets"), En("PLT"), En("Thrombocytes"), Cs("Trombocyty"), Cs("PLT"), Cs("TRO"), Cs("TROMB"), Ru("Тромбоциты")]),
         new(new LoincCode("751-8"), "Neutrophils Absolute", SpecimenMatrix.WholeBlood, new UcumUnit("10*9/L"), null,
             [En("Neutrophils"), En("Absolute neutrophil count"), En("ANC"), Cs("Neutrofily"), Cs("Neutrofily abs"), Ru("Нейтрофилы"), Ru("Абсолютные нейтрофилы")]),
         new(new LoincCode("731-0"), "Lymphocytes Absolute", SpecimenMatrix.WholeBlood, new UcumUnit("10*9/L"), null,
             [En("Lymphocytes"), En("Absolute lymphocyte count"), Cs("Lymfocyty"), Cs("Lymfocyty abs"), Ru("Лимфоциты")]),
         new(new LoincCode("14959-1"), "Urine Albumin-to-Creatinine Ratio (ACR)", SpecimenMatrix.UrineSpot, new UcumUnit("mg/mmol"), null,
-            [En("Urine ACR"), En("Albumin/creatinine ratio"), En("ACR"), En("UACR"), Cs("ACR"), Cs("Poměr albumin/kreatinin v moči"), Cs("Albumin/kreatinin v moči"), Ru("Альбумин-креатининовое соотношение"), Ru("АКС мочи")]),
+            [En("Urine ACR"), En("Albumin/creatinine ratio"), En("ACR"), En("UACR"), En("U-ACR"), Cs("ACR"), Cs("U-ACR"), Cs("Poměr albumin/kreatinin v moči"), Cs("Albumin/kreatinin v moči"), Ru("Альбумин-креатининовое соотношение"), Ru("АКС мочи")]),
         new(new LoincCode("31017-7"), "Tissue Transglutaminase IgA (anti-tTG IgA)", SpecimenMatrix.SerumOrPlasma, new UcumUnit("U/mL"), null,
             [En("anti-tTG IgA"), En("Tissue transglutaminase IgA"), En("tTG-IgA"), Cs("anti-tTG IgA"), Cs("a-tTG IgA"), Cs("Protilátky proti tkáňové transglutamináze IgA"), Ru("Антитела к тканевой трансглутаминазе IgA"), Ru("анти-tTG IgA")]),
         new(new LoincCode("38445-3"), "Fecal Calprotectin", SpecimenMatrix.Stool, new UcumUnit("ug/g"), null,

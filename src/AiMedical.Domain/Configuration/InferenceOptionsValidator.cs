@@ -92,23 +92,42 @@ public static class InferenceOptionsValidator
 
     private static void ValidateModelNames(LlmInferenceOptions options, List<string> errors)
     {
-        if (string.IsNullOrWhiteSpace(options.Model))
+        bool isCopilotMode = options.Mode == LlmInferenceMode.Copilot;
+        bool modelAutoOrBlank = IsAutoOrBlankModel(options.Model);
+        bool verifierAutoOrBlank = IsAutoOrBlankModel(options.VerifierModel);
+
+        if (!isCopilotMode)
         {
-            errors.Add("AIMED__INFERENCE__MODEL must not be empty.");
+            if (string.IsNullOrWhiteSpace(options.Model))
+            {
+                errors.Add("AIMED__INFERENCE__MODEL must not be empty.");
+            }
+            else if (modelAutoOrBlank)
+            {
+                errors.Add("AIMED__INFERENCE__MODEL cannot be 'auto' when Mode is not 'copilot'.");
+            }
+
+            if (string.IsNullOrWhiteSpace(options.VerifierModel))
+            {
+                errors.Add("AIMED__INFERENCE__VERIFIERMODEL must not be empty.");
+            }
+            else if (verifierAutoOrBlank)
+            {
+                errors.Add("AIMED__INFERENCE__VERIFIERMODEL cannot be 'auto' when Mode is not 'copilot'.");
+            }
         }
 
-        if (string.IsNullOrWhiteSpace(options.VerifierModel))
-        {
-            errors.Add("AIMED__INFERENCE__VERIFIERMODEL must not be empty.");
-        }
-
-        if (!string.IsNullOrWhiteSpace(options.Model)
-            && !string.IsNullOrWhiteSpace(options.VerifierModel)
+        if (!modelAutoOrBlank
+            && !verifierAutoOrBlank
             && string.Equals(options.Model.Trim(), options.VerifierModel.Trim(), StringComparison.OrdinalIgnoreCase))
         {
             errors.Add("Primary Model and VerifierModel must be distinct so OnAgentStop verification never self-grades with identical model weights.");
         }
     }
+
+    private static bool IsAutoOrBlankModel(string? model) =>
+        string.IsNullOrWhiteSpace(model)
+        || string.Equals(model.Trim(), "auto", StringComparison.OrdinalIgnoreCase);
 
     private static InferenceValidationResult ValidateCopilotMode(LlmInferenceOptions options, List<string> errors)
     {

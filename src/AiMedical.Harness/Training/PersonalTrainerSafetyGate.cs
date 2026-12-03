@@ -467,7 +467,8 @@ public sealed partial class PersonalTrainerSafetyGate
             SystemInstructions:
                 "You are the independent Cross-Model Personal Trainer Safety Verifier (OnAgentStop). " +
                 "Verify prerequisite diary/medical tool calls, decimal diary metric consistency, orthopedic injury protection, " +
-                "medication/lab precautions, youth (<18y) 8..15 rep & RPE<=8.0/RIR>=2 submaximal rules, exertional red-flag stops, and locale purity.",
+                "medication/lab precautions, youth (<18y) 8..15 rep & RPE<=8.0/RIR>=2 submaximal rules, exertional red-flag stops, and locale purity. " +
+                SafetyDisclaimers.ProfessionalPlainTextToneRule,
             ScrubbedUserPrompt: _piiScrubber.Scrub(sb.ToString(), knownPatientNames),
             AllowedTools: [],
             TargetLocale: expectedLocale,

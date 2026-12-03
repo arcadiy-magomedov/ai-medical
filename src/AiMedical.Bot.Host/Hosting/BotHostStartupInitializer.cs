@@ -1,4 +1,5 @@
 using AiMedical.Bot.Host.Configuration;
+using AiMedical.Domain.Primitives;
 using AiMedical.Storage.Migrations;
 using AiMedical.Storage.Security;
 using Microsoft.Data.Sqlite;
@@ -51,7 +52,9 @@ internal sealed class BotHostStartupInitializer
 
         VaultKeyManager.EnsureSecureDirectoryExists(_connectionFactory.KeyManager.DataRoot);
         VaultKeyManager.EnsureSecureDirectoryExists(Path.Combine(_connectionFactory.KeyManager.DataRoot, "users"));
-        VaultKeyManager.EnsureSecureDirectoryExists(options.EmptyJailDirectory);
+        VaultKeyManager.EnsureSecureDirectoryExists(Path.Combine(_connectionFactory.KeyManager.DataRoot, "runtime"));
+        VaultKeyManager.EnsureSecureDirectoryExists(options.CopilotStateDirectory);
+        EnsureReadOnlyEmptyJailDirectoryExists(options.EmptyJailDirectory);
 
         await ControlPlaneSchemaMigrator
             .MigrateAsync(_connectionFactory, _timeProvider, ct)
@@ -66,5 +69,62 @@ internal sealed class BotHostStartupInitializer
                 .MigrateGroundingCacheAsync(groundingConnection, _timeProvider, ct)
                 .ConfigureAwait(false);
         }
+
+        await MigrateExistingUserVaultsAsync(ct).ConfigureAwait(false);
+    }
+
+    private async Task MigrateExistingUserVaultsAsync(CancellationToken ct)
+    {
+        string usersRoot = Path.Combine(_connectionFactory.KeyManager.DataRoot, "users");
+        if (!Directory.Exists(usersRoot))
+        {
+            return;
+        }
+
+        foreach (string userDir in Directory.EnumerateDirectories(usersRoot))
+        {
+            string folderName = Path.GetFileName(userDir);
+            if (!UuidV7.TryParseCanonicalUuidV7(folderName, out Guid userId))
+            {
+                continue;
+            }
+
+            string medicalDbPath = Path.Combine(userDir, "medical.db");
+            if (!File.Exists(medicalDbPath))
+            {
+                continue;
+            }
+
+            _connectionFactory.KeyManager.ProvisionUserVaultDirectories(userId);
+            SqliteConnection userConnection = await _connectionFactory
+                .OpenMedicalVaultConnectionAsync(userId, ct)
+                .ConfigureAwait(false);
+            await using (userConnection.ConfigureAwait(false))
+            {
+                await MedicalVaultSchemaMigrator
+                    .MigrateAsync(userConnection, _timeProvider, ct)
+                    .ConfigureAwait(false);
+            }
+        }
+    }
+
+    private static void EnsureReadOnlyEmptyJailDirectoryExists(string emptyJailDirectory)
+    {
+        if (OperatingSystem.IsLinux() || OperatingSystem.IsMacOS())
+        {
+            const UnixFileMode readOnlyOwnerDirMode = UnixFileMode.UserRead | UnixFileMode.UserExecute;
+            if (!Directory.Exists(emptyJailDirectory))
+            {
+                Directory.CreateDirectory(emptyJailDirectory, readOnlyOwnerDirMode);
+            }
+            else
+            {
+                File.SetUnixFileMode(emptyJailDirectory, readOnlyOwnerDirMode);
+            }
+
+            return;
+        }
+
+        VaultKeyManager.EnsureSecureDirectoryExists(emptyJailDirectory);
     }
 }

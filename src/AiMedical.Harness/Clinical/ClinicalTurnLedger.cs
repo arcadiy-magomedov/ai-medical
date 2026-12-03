@@ -1,18 +1,29 @@
 using System.Collections.Concurrent;
+using System.Globalization;
+using System.Text.RegularExpressions;
 using AiMedical.ClinicalEngine.Calculators;
 using AiMedical.ClinicalEngine.ReferenceRanges;
 using AiMedical.Domain.Clinical;
+using AiMedical.Domain.Primitives;
+using AiMedical.Harness.Security;
 
 namespace AiMedical.Harness.Clinical;
 
 /// <summary>
 /// Thread-safe per-turn provenance and record ledger tracking every <see cref="LabObservationRecord"/>,
-/// deterministic <c>AiMedical.ClinicalEngine</c> calculation provenance ID, <see cref="EvidenceChunk"/>,
-/// regimen, anthropometric measurement, and interference alert retrieved during a clinical turn.
+/// verified <see cref="ClinicalDocumentRecord"/>, deterministic <c>AiMedical.ClinicalEngine</c> calculation provenance ID,
+/// <see cref="EvidenceChunk"/>, regimen, anthropometric measurement, and interference alert retrieved during a clinical turn.
 /// </summary>
 public sealed class ClinicalTurnLedger
 {
+    /// <summary>
+    /// Maximum scrubbed character length emitted per clinical document excerpt in prompt context.
+    /// </summary>
+    public const int MaxDocumentExcerptChars = 4000;
+
+    private readonly Lock _profileLock = new();
     private readonly ConcurrentDictionary<Guid, LabObservationRecord> _observations = new();
+    private readonly ConcurrentDictionary<Guid, ClinicalDocumentRecord> _documents = new();
     private readonly ConcurrentDictionary<string, string> _calculations = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<Guid, EvidenceChunk> _evidenceChunks = new();
     private readonly ConcurrentDictionary<Guid, MedicationRegimenRecord> _medications = new();
@@ -20,11 +31,31 @@ public sealed class ClinicalTurnLedger
     private readonly ConcurrentDictionary<Guid, SymptomEpisodeRecord> _symptoms = new();
     private readonly ConcurrentBag<LabInterferenceAlert> _interferenceAlerts = [];
     private readonly ConcurrentBag<PanicThresholdEvaluation> _panicEvaluations = [];
+    private PatientProfile? _latestPatientProfile;
+
+    /// <summary>
+    /// Gets the latest in-turn <see cref="PatientProfile"/> snapshot (including conversational demographic updates), if recorded.
+    /// </summary>
+    public PatientProfile? LatestPatientProfile
+    {
+        get
+        {
+            lock (_profileLock)
+            {
+                return _latestPatientProfile;
+            }
+        }
+    }
 
     /// <summary>
     /// Gets all laboratory observations loaded during the turn keyed by <see cref="LabObservationRecord.ObservationId"/>.
     /// </summary>
     public IReadOnlyDictionary<Guid, LabObservationRecord> ObservationsById => _observations;
+
+    /// <summary>
+    /// Gets all verified clinical documents loaded during the turn keyed by <see cref="ClinicalDocumentRecord.DocumentId"/>.
+    /// </summary>
+    public IReadOnlyDictionary<Guid, ClinicalDocumentRecord> DocumentsById => _documents;
 
     /// <summary>
     /// Gets all deterministic <c>AiMedical.ClinicalEngine</c> calculation provenance IDs computed during the turn mapped to their summary description.
@@ -60,6 +91,114 @@ public sealed class ClinicalTurnLedger
     /// Gets all critical panic threshold evaluations triggered during the turn.
     /// </summary>
     public IReadOnlyCollection<PanicThresholdEvaluation> PanicEvaluations => _panicEvaluations;
+
+    /// <summary>
+    /// Formats the deterministic provenance identifier for a verified <see cref="ClinicalDocumentRecord"/> (<c>doc-&lt;uuid&gt;</c>).
+    /// </summary>
+    /// <param name="documentId">Document UUIDv7 identifier.</param>
+    /// <returns>The canonical <c>doc-&lt;uuid&gt;</c> provenance string.</returns>
+    public static string FormatDocumentProvenanceId(Guid documentId) =>
+        $"doc-{UuidV7.FormatCanonical(documentId)}";
+
+    /// <summary>
+    /// Scrubs and caps a clinical document's <see cref="ClinicalDocumentRecord.ExtractedRedactedText"/> for safe prompt inclusion.
+    /// </summary>
+    /// <param name="extractedRedactedText">Stored extracted text (may be <see langword="null"/>).</param>
+    /// <param name="piiScrubber">Pre-inference PII scrubber.</param>
+    /// <param name="knownPatientNames">Optional patient display/legal names and aliases to scrub.</param>
+    /// <param name="maxChars">Maximum character length before truncation.</param>
+    /// <param name="extractedHeaderDob">Optional extracted header birth date to scrub if present verbatim in the document text.</param>
+    /// <returns>A PII-scrubbed, length-bounded excerpt string.</returns>
+    public static string FormatScrubbedDocumentExcerpt(
+        string? extractedRedactedText,
+        LlmPromptPiiScrubber piiScrubber,
+        IEnumerable<string>? knownPatientNames,
+        int maxChars = MaxDocumentExcerptChars,
+        DateOnly? extractedHeaderDob = null)
+    {
+        ArgumentNullException.ThrowIfNull(piiScrubber);
+        if (string.IsNullOrWhiteSpace(extractedRedactedText))
+        {
+            return string.Empty;
+        }
+
+        string scrubbed = piiScrubber.Scrub(extractedRedactedText, knownPatientNames);
+        if (extractedHeaderDob is DateOnly dob)
+        {
+            scrubbed = ScrubKnownBirthDateTokens(scrubbed, dob);
+        }
+
+        scrubbed = scrubbed.Trim();
+        int boundedLimit = Math.Max(128, maxChars);
+        if (scrubbed.Length <= boundedLimit)
+        {
+            return scrubbed;
+        }
+
+        return string.Concat(scrubbed.AsSpan(0, boundedLimit), "...[truncated]");
+    }
+
+    private static string ScrubKnownBirthDateTokens(string text, DateOnly dob)
+    {
+        string[] representations =
+        [
+            dob.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
+            dob.ToString("dd.MM.yyyy", CultureInfo.InvariantCulture),
+            dob.ToString("d.M.yyyy", CultureInfo.InvariantCulture),
+            dob.ToString("dd.M.yyyy", CultureInfo.InvariantCulture),
+            dob.ToString("d.MM.yyyy", CultureInfo.InvariantCulture),
+            dob.ToString("d. M. yyyy", CultureInfo.InvariantCulture),
+            dob.ToString("dd. MM. yyyy", CultureInfo.InvariantCulture),
+            dob.ToString("MM/dd/yyyy", CultureInfo.InvariantCulture),
+            dob.ToString("dd/MM/yyyy", CultureInfo.InvariantCulture),
+        ];
+
+        string working = text;
+        foreach (string token in representations.Distinct(StringComparer.Ordinal))
+        {
+            string pattern = $@"(?<!\d){Regex.Escape(token)}(?!\d)";
+            working = Regex.Replace(working, pattern, LlmPromptPiiScrubber.RedactedDobToken, RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(250));
+        }
+
+        return working;
+    }
+
+    /// <summary>
+    /// Records the latest <see cref="PatientProfile"/> snapshot observed or updated during the turn.
+    /// </summary>
+    /// <param name="profile">Bound patient profile.</param>
+    public void RecordPatientProfile(PatientProfile profile)
+    {
+        ArgumentNullException.ThrowIfNull(profile);
+        lock (_profileLock)
+        {
+            _latestPatientProfile = profile;
+        }
+    }
+
+    /// <summary>
+    /// Registers verified <see cref="ClinicalDocumentRecord"/> entries and their deterministic <c>doc-&lt;uuid&gt;</c> provenance IDs in the turn ledger.
+    /// </summary>
+    /// <param name="documents">Clinical document records retrieved for the pinned patient.</param>
+    public void RecordDocuments(IEnumerable<ClinicalDocumentRecord> documents)
+    {
+        ArgumentNullException.ThrowIfNull(documents);
+        foreach (ClinicalDocumentRecord doc in documents)
+        {
+            if (doc.VerificationState != DocumentVerificationState.Verified)
+            {
+                continue;
+            }
+
+            _documents[doc.DocumentId] = doc;
+            DateTimeOffset effectiveDate = doc.SpecimenOrExamAtUtc ?? doc.ReportedAtUtc ?? doc.IngestedAtUtc;
+            RecordCalculation(
+                FormatDocumentProvenanceId(doc.DocumentId),
+                string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"VerifiedClinicalDocument({doc.DocumentKind}, {doc.LanguageTag}, {effectiveDate:yyyy-MM-dd})"));
+        }
+    }
 
     /// <summary>
     /// Registers one or more <see cref="LabObservationRecord"/> entries in the turn ledger.

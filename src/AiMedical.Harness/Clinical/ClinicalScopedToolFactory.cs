@@ -6,6 +6,7 @@ using AiMedical.Domain.Clinical;
 using AiMedical.Domain.Ports;
 using AiMedical.Domain.Primitives;
 using AiMedical.Harness.Abstractions;
+using AiMedical.Harness.Security;
 using Microsoft.Extensions.AI;
 
 namespace AiMedical.Harness.Clinical;
@@ -32,7 +33,7 @@ public static class ClinicalScopedToolFactory
 
         return role switch
         {
-            AgentRoleKind.ClinicalTriageRouter => CreateVaultReadTools(context),
+            AgentRoleKind.ClinicalTriageRouter => [.. CreateTriageVaultReadTools(context), CreateUpdatePatientDemographicsTool(context)],
             AgentRoleKind.ClinicalLabAnalyst => [.. CreateVaultReadTools(context), .. CreateCalculatorTools(context)],
             AgentRoleKind.SpecialistEndocrinology
                 or AgentRoleKind.SpecialistGastroenterology
@@ -44,10 +45,20 @@ public static class ClinicalScopedToolFactory
         };
     }
 
+    private static List<AIFunction> CreateTriageVaultReadTools(ClinicalScopedToolContext ctx) =>
+    [
+        CreatePatientSnapshotTool(ctx),
+        CreateLabObservationsTool(ctx),
+        CreateMedicationsTool(ctx),
+        CreateAnthropometricsTool(ctx),
+        CreateSymptomEpisodesTool(ctx),
+    ];
+
     private static List<AIFunction> CreateVaultReadTools(ClinicalScopedToolContext ctx) =>
     [
         CreatePatientSnapshotTool(ctx),
         CreateLabObservationsTool(ctx),
+        CreateClinicalDocumentExcerptsTool(ctx),
         CreateMedicationsTool(ctx),
         CreateAnthropometricsTool(ctx),
         CreateSymptomEpisodesTool(ctx),
@@ -58,6 +69,7 @@ public static class ClinicalScopedToolFactory
             async (CancellationToken ct) =>
             {
                 PatientProfile profile = await ctx.Scope.GetPatientProfileAsync(ct).ConfigureAwait(false);
+                ctx.Ledger.RecordPatientProfile(profile);
                 ExactClinicalAge age = profile.GetCurrentAge(ctx.TimeProvider);
                 return new
                 {
@@ -67,13 +79,107 @@ public static class ClinicalScopedToolFactory
                     Stratum = age.Stratum.ToString(),
                     ClinicalMode = age.Mode.ToString(),
                     age.IsPediatric,
+                    profile.IsDemographicsConfirmed,
                     SexAtBirth = profile.SexAtBirth.ToString(),
                     Allergies = profile.KnownAllergies.Select(a => ctx.PiiScrubber.Scrub(a, ctx.KnownPatientNames)).ToArray(),
                     ChronicConditions = profile.ChronicConditions.Select(c => ctx.PiiScrubber.Scrub(c, ctx.KnownPatientNames)).ToArray(),
                 };
             },
             name: "get_patient_clinical_snapshot",
-            description: "Returns the pseudonymized demographic, age/pediatric stratum, allergy, and chronic-condition snapshot for the bound patient.");
+            description: "Returns the pseudonymized demographic, confirmation status, age/pediatric stratum, allergy, and chronic-condition snapshot for the bound patient.");
+
+    private static AIFunction CreateClinicalDocumentExcerptsTool(ClinicalScopedToolContext ctx) =>
+        AIFunctionFactory.Create(
+            async (int maxResults, CancellationToken ct) =>
+            {
+                int boundedMax = Math.Clamp(maxResults <= 0 ? 10 : maxResults, 1, 25);
+                IReadOnlyList<ClinicalDocumentRecord> docs = await ctx.Scope
+                    .GetClinicalDocumentsAsync(boundedMax, ct)
+                    .ConfigureAwait(false);
+                List<ClinicalDocumentRecord> verified = docs
+                    .Where(static d => d.VerificationState == DocumentVerificationState.Verified)
+                    .ToList();
+                ctx.Ledger.RecordDocuments(verified);
+
+                IReadOnlySet<string> docKnownNames = LlmPromptPiiScrubber.ExpandKnownPatientNames(
+                    ctx.KnownPatientNames,
+                    verified.Where(static d => !string.IsNullOrWhiteSpace(d.ExtractedHeaderName)).Select(static d => d.ExtractedHeaderName!));
+
+                return verified.Select(d => new
+                {
+                    DocumentId = UuidV7.FormatCanonical(d.DocumentId),
+                    DocumentProvenanceId = ClinicalTurnLedger.FormatDocumentProvenanceId(d.DocumentId),
+                    DocumentKind = d.DocumentKind.ToString(),
+                    d.LanguageTag,
+                    SourceFacility = string.IsNullOrWhiteSpace(d.SourceFacilityName)
+                        ? null
+                        : ctx.PiiScrubber.Scrub(d.SourceFacilityName, docKnownNames),
+                    d.SpecimenOrExamAtUtc,
+                    d.ReportedAtUtc,
+                    d.IngestedAtUtc,
+                    ExtractedRedactedText = ClinicalTurnLedger.FormatScrubbedDocumentExcerpt(
+                        d.ExtractedRedactedText,
+                        ctx.PiiScrubber,
+                        docKnownNames,
+                        extractedHeaderDob: d.ExtractedHeaderDob),
+                }).ToArray();
+            },
+            name: "get_clinical_document_excerpts",
+            description: "Returns scrubbed extracted text excerpts and metadata of verified clinical documents (lab reports, consultation notes, glucose summaries) stored for the bound patient.");
+
+    private static AIFunction CreateUpdatePatientDemographicsTool(ClinicalScopedToolContext ctx) =>
+        AIFunctionFactory.Create(
+            async (
+                string? dateOfBirthIso,
+                int? approximateAgeYears,
+                string? sexAtBirth,
+                string[]? knownAllergies,
+                string[]? chronicConditions,
+                CancellationToken ct) =>
+            {
+                PatientProfile existingProfile = await ctx.Scope.GetPatientProfileAsync(ct).ConfigureAwait(false);
+                DateOnly todayUtc = DateOnly.FromDateTime(ctx.TimeProvider.GetUtcNow().UtcDateTime);
+                (DateOnly? resolvedDob, bool isExactBirthDate) = existingProfile.IsDemographicsConfirmed
+                    ? (null, false)
+                    : ResolveDemographicBirthDate(dateOfBirthIso, approximateAgeYears, todayUtc);
+                SexAtBirth? resolvedSex = TryParseSexAtBirth(sexAtBirth);
+                IReadOnlyList<string>? scrubbedAllergies = ScrubOptionalList(knownAllergies, ctx);
+                IReadOnlyList<string>? scrubbedConditions = ScrubOptionalList(chronicConditions, ctx);
+
+                PatientProfile updated = await ctx.Scope
+                    .UpdatePatientDemographicsAsync(
+                        resolvedDob,
+                        confirmDateOfBirth: isExactBirthDate,
+                        resolvedSex,
+                        scrubbedAllergies,
+                        scrubbedConditions,
+                        ct)
+                    .ConfigureAwait(false);
+                ctx.Ledger.RecordPatientProfile(updated);
+
+                ExactClinicalAge updatedAge = updated.GetCurrentAge(ctx.TimeProvider);
+                string provId = $"demographics-{UuidV7.FormatCanonical(UuidV7.NewUuidV7(updated.UpdatedAtUtc))}";
+                ctx.Ledger.RecordCalculation(
+                    provId,
+                    string.Create(
+                        CultureInfo.InvariantCulture,
+                        $"UpdatedPatientDemographics(Age={updatedAge.Years}y {updatedAge.Months}m, Sex={updated.SexAtBirth}, Mode={updatedAge.Mode}, Confirmed={updated.IsDemographicsConfirmed})"));
+
+                return new
+                {
+                    AgeYears = updatedAge.Years,
+                    AgeMonths = updatedAge.Months,
+                    ClinicalMode = updatedAge.Mode.ToString(),
+                    updatedAge.IsPediatric,
+                    SexAtBirth = updated.SexAtBirth.ToString(),
+                    updated.IsDemographicsConfirmed,
+                    Allergies = updated.KnownAllergies.Select(a => ctx.PiiScrubber.Scrub(a, ctx.KnownPatientNames)).ToArray(),
+                    ChronicConditions = updated.ChronicConditions.Select(c => ctx.PiiScrubber.Scrub(c, ctx.KnownPatientNames)).ToArray(),
+                    CalculationProvenanceId = provId,
+                };
+            },
+            name: "update_patient_demographics",
+            description: "Updates the bound patient's date of birth (ISO YYYY-MM-DD or approximateAgeYears), biological sex at birth (male/female/intersex), allergies, or chronic conditions when shared naturally in conversation.");
 
     private static AIFunction CreateLabObservationsTool(ClinicalScopedToolContext ctx) =>
         AIFunctionFactory.Create(
@@ -206,7 +312,7 @@ public static class ClinicalScopedToolFactory
                     value,
                     unit,
                     age,
-                    ctx.Scope.ExecutionScope.SexAtBirth,
+                    ResolveSexAtBirth(ctx),
                     labLow,
                     labHigh);
                 ctx.Ledger.RecordCalculation(
@@ -226,7 +332,7 @@ public static class ClinicalScopedToolFactory
                     serumCreatinine,
                     unit,
                     age,
-                    ctx.Scope.ExecutionScope.SexAtBirth,
+                    ResolveSexAtBirth(ctx),
                     standingHeightCm);
                 ctx.Ledger.RecordCalculation(
                     outcome.CalculationProvenanceId,
@@ -255,7 +361,7 @@ public static class ClinicalScopedToolFactory
                     weightKg,
                     heightCm,
                     age,
-                    ctx.Scope.ExecutionScope.SexAtBirth);
+                    ResolveSexAtBirth(ctx));
                 ctx.Ledger.RecordCalculation(
                     zScore.CalculationProvenanceId,
                     string.Create(CultureInfo.InvariantCulture, $"PediatricBmiZScore({FormatInvariant(zScore.Value?.ZScore)})"));
@@ -435,7 +541,79 @@ public static class ClinicalScopedToolFactory
         value.HasValue ? value.Value.ToString(CultureInfo.InvariantCulture) : string.Empty;
 
     private static ExactClinicalAge ResolveCurrentAge(ClinicalScopedToolContext ctx) =>
-        ExactClinicalAge.FromBirthDate(ctx.Scope.ExecutionScope.DateOfBirth, ctx.TimeProvider.GetUtcNow());
+        ctx.Ledger.LatestPatientProfile is PatientProfile latest
+            ? latest.GetCurrentAge(ctx.TimeProvider)
+            : ExactClinicalAge.FromBirthDate(ctx.Scope.ExecutionScope.DateOfBirth, ctx.TimeProvider.GetUtcNow());
+
+    private static SexAtBirth ResolveSexAtBirth(ClinicalScopedToolContext ctx) =>
+        ctx.Ledger.LatestPatientProfile?.SexAtBirth ?? ctx.Scope.ExecutionScope.SexAtBirth;
+
+    private static readonly string[] _exactBirthDateFormats =
+    [
+        "yyyy-MM-dd",
+        "dd.MM.yyyy",
+        "d.M.yyyy",
+        "dd.M.yyyy",
+        "d.MM.yyyy",
+        "MM/dd/yyyy",
+    ];
+
+    private static (DateOnly? BirthDate, bool IsExactBirthDate) ResolveDemographicBirthDate(
+        string? dateOfBirthIso,
+        int? approximateAgeYears,
+        DateOnly todayUtc)
+    {
+        if (!string.IsNullOrWhiteSpace(dateOfBirthIso)
+            && DateOnly.TryParseExact(
+                dateOfBirthIso.Trim(),
+                _exactBirthDateFormats,
+                CultureInfo.InvariantCulture,
+                DateTimeStyles.None,
+                out DateOnly parsed)
+            && parsed <= todayUtc
+            && parsed >= todayUtc.AddYears(-130))
+        {
+            return (parsed, IsExactBirthDate: true);
+        }
+
+        if (approximateAgeYears is >= 0 and <= 130)
+        {
+            return (todayUtc.AddYears(-approximateAgeYears.Value), IsExactBirthDate: false);
+        }
+
+        return (null, IsExactBirthDate: false);
+    }
+
+    private static SexAtBirth? TryParseSexAtBirth(string? rawSex)
+    {
+        if (string.IsNullOrWhiteSpace(rawSex))
+        {
+            return null;
+        }
+
+        string normalized = rawSex.Trim().ToUpperInvariant();
+        return normalized switch
+        {
+            "MALE" or "M" or "MAN" or "BOY" or "МУЖСКОЙ" or "МУЖЧИНА" or "МУЖ" or "МАЛЬЧИК" or "MUŽ" or "MUZ" or "MUŽSKÉ" or "CHLAPEC" => SexAtBirth.Male,
+            "FEMALE" or "F" or "WOMAN" or "GIRL" or "ЖЕНСКИЙ" or "ЖЕНЩИНА" or "ЖЕН" or "ДЕВОЧКА" or "ŽENA" or "ZENA" or "ŽENSKÉ" or "DÍVKA" => SexAtBirth.Female,
+            "INTERSEX" => SexAtBirth.Intersex,
+            _ => Enum.TryParse<SexAtBirth>(rawSex.Trim(), ignoreCase: true, out SexAtBirth parsed) ? parsed : null,
+        };
+    }
+
+    private static List<string>? ScrubOptionalList(string[]? rawItems, ClinicalScopedToolContext ctx)
+    {
+        if (rawItems is null)
+        {
+            return null;
+        }
+
+        return rawItems
+            .Where(static item => !string.IsNullOrWhiteSpace(item))
+            .Select(item => ctx.PiiScrubber.Scrub(item.Trim(), ctx.KnownPatientNames))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+    }
 
     private static List<LoincCode> ParseLoincList(string[]? rawCodes) =>
         rawCodes is null

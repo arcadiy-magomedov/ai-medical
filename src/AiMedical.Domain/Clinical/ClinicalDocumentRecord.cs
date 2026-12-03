@@ -25,6 +25,7 @@ namespace AiMedical.Domain.Clinical;
 /// <param name="ExtractedHeaderName">Extracted patient header name (used locally for identity check).</param>
 /// <param name="ExtractedHeaderDob">Extracted patient header date of birth (national IDs are never persisted).</param>
 /// <param name="IngestedAtUtc">UTC ingestion timestamp.</param>
+/// <param name="ExtractedRedactedText">Optional national-ID-redacted full text extracted from the document for clinical specialist review (ADR-012).</param>
 public sealed record ClinicalDocumentRecord(
     Guid DocumentId,
     Guid PatientId,
@@ -45,4 +46,5 @@ public sealed record ClinicalDocumentRecord(
     DocumentIdentityMatchMode? IdentityMatchMode,
     string? ExtractedHeaderName,
     DateOnly? ExtractedHeaderDob,
-    DateTimeOffset IngestedAtUtc);
+    DateTimeOffset IngestedAtUtc,
+    string? ExtractedRedactedText = null);

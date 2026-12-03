@@ -17,9 +17,10 @@ public sealed record PatientExecutionScope
     /// <param name="relationship">Patient's household relationship (<c>Self</c> uses a dedicated Generalist topic <c>&gt; 0</c> or legacy <c>0</c>; dependants require <c>&gt; 0</c>).</param>
     /// <param name="telegramChatId">Allowlisted positive private Telegram chat ID.</param>
     /// <param name="messageThreadId">Normalized Telegram message thread ID.</param>
-    /// <param name="dateOfBirth">Patient's verified calendar date of birth.</param>
+    /// <param name="dateOfBirth">Patient's verified (or temporary placeholder) calendar date of birth.</param>
     /// <param name="sexAtBirth">Patient's biological sex recorded at birth.</param>
     /// <param name="detectedTurnLanguage">Per-turn BCP-47 user language tag for ADR-005 same-language mirroring.</param>
+    /// <param name="isDemographicsConfirmed">Whether <paramref name="dateOfBirth"/> and <paramref name="sexAtBirth"/> have been confirmed.</param>
     public PatientExecutionScope(
         Guid userId,
         Guid patientId,
@@ -28,7 +29,8 @@ public sealed record PatientExecutionScope
         int messageThreadId,
         DateOnly dateOfBirth,
         SexAtBirth sexAtBirth,
-        string detectedTurnLanguage)
+        string detectedTurnLanguage,
+        bool isDemographicsConfirmed = true)
     {
         if (userId == Guid.Empty)
         {
@@ -53,6 +55,7 @@ public sealed record PatientExecutionScope
         DateOfBirth = dateOfBirth;
         SexAtBirth = sexAtBirth;
         DetectedTurnLanguage = detectedTurnLanguage.Trim();
+        IsDemographicsConfirmed = isDemographicsConfirmed;
     }
 
     /// <summary>
@@ -101,10 +104,17 @@ public sealed record PatientExecutionScope
     public string DetectedTurnLanguage { get; }
 
     /// <summary>
+    /// Gets a value indicating whether <see cref="DateOfBirth"/> and <see cref="SexAtBirth"/> have been confirmed.
+    /// </summary>
+    public bool IsDemographicsConfirmed { get; }
+
+    /// <summary>
     /// Computes the patient's <see cref="ExactClinicalAge"/> on a specific specimen or measurement date.
     /// </summary>
     /// <param name="observationDate">The specimen collection or measurement date.</param>
     /// <returns>The exact chronological age and pediatric/adult mode on <paramref name="observationDate"/>.</returns>
     public ExactClinicalAge ResolveAgeAt(DateOnly observationDate) =>
-        ExactClinicalAge.FromBirthDate(DateOfBirth, observationDate);
+        !IsDemographicsConfirmed && observationDate < DateOfBirth
+            ? new ExactClinicalAge(30, 0, 0, 10957, PediatricStratum.Adult)
+            : ExactClinicalAge.FromBirthDate(DateOfBirth, observationDate);
 }

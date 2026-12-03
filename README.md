@@ -4,7 +4,7 @@ Private Telegram medical and personal-trainer bot that runs on your own machine 
 
 - **Private Telegram medical & personal-trainer bot:** Analyzes lab PDFs/images, tracks clinical history, and coaches strength workouts via `/trainer` in your language.
 - **Per-user encrypted SQLite vaults:** Stores each account's records and documents in an isolated SQLCipher database and encrypted blob vault under `--data-root`.
-- **Dedicated specialist & dependant Forum Topics:** Automatically provisions separate Telegram Forum Topics on onboarding — **🩺 Generalist** (primary doctor) and **🏋️ Personal Trainer** — plus dedicated threads for household children/dependants (`/dependant add`) and `/topics` to refresh or migrate existing accounts.
+- **Dedicated specialist & dependant Forum Topics:** Automatically provisions separate Telegram Forum Topics on onboarding — **General Physician** and **Personal Trainer** — plus dedicated threads for household children/dependants (`/dependant add`) and `/topics` to refresh or migrate existing accounts.
 - **Grounded clinical & workout-diary guidance:** Combines deterministic clinical/training math and medical reference citations with logged workout sets, routines, and progress charts.
 
 ## Setup
@@ -26,6 +26,8 @@ COPILOT_TELEMETRY_DISABLED=true
 
 # LLM backend: copilot (default) | openai_compatible | azure_foundry
 AIMED__INFERENCE__MODE=copilot
+# Required on headless Linux servers when AIMED__INFERENCE__MODE=copilot (no interactive login):
+# COPILOT_GITHUB_TOKEN=
 
 # Optional — OpenAI-compatible or Azure AI Foundry settings:
 # AIMED__INFERENCE__BASEURL=https://your-endpoint.example/v1
@@ -36,7 +38,7 @@ AIMED__INFERENCE__MODE=copilot
 # AIMED__INFERENCE__APIKEY=TEST_REDACTED_API_KEY_PLACEHOLDER
 ```
 
-For Azure AI Foundry with Microsoft Entra ID, set `AIMED__INFERENCE__MODE=azure_foundry` and `AIMED__INFERENCE__AUTH=entra_id` (plus `AZURE_TOKEN_CREDENTIALS=dev` locally or `prod` for Managed Identity).
+On a headless Linux server (`aimed-svc`), either set `COPILOT_GITHUB_TOKEN` when using `AIMED__INFERENCE__MODE=copilot`, or configure `AIMED__INFERENCE__MODE=openai_compatible` / `azure_foundry`. For Azure AI Foundry with Microsoft Entra ID, set `AIMED__INFERENCE__MODE=azure_foundry` and `AIMED__INFERENCE__AUTH=entra_id` (plus `AZURE_TOKEN_CREDENTIALS=dev` locally or `prod` for Managed Identity).
 
 ### Onboard a User (`aimed` CLI)
 

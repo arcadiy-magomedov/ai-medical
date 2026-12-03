@@ -203,6 +203,7 @@ internal static class CliProvisioningCommands
         VaultKeyManager.EnsureSecureDirectoryExists(Path.Combine(canonicalDataRoot, "keys"));
         string runtimeDir = Path.Combine(canonicalDataRoot, "runtime");
         VaultKeyManager.EnsureSecureDirectoryExists(runtimeDir);
+        VaultKeyManager.EnsureSecureDirectoryExists(Path.Combine(runtimeDir, "copilot-state"));
 
         string emptyJailDir = Path.Combine(runtimeDir, "empty-jail");
         if (OperatingSystem.IsLinux() || OperatingSystem.IsMacOS())

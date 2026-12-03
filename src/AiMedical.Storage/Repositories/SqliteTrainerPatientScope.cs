@@ -237,7 +237,7 @@ public sealed partial class SqliteTrainerPatientScope : ITrainerPatientScope
         LogWorkoutSessionRequestDto request,
         DateTimeOffset createdAtUtc)
     {
-        ExactClinicalAge ageAtSession = ExactClinicalAge.FromBirthDate(ExecutionScope.DateOfBirth, request.PerformedAtUtc);
+        ExactClinicalAge ageAtSession = ExecutionScope.ResolveAgeAt(DateOnly.FromDateTime(request.PerformedAtUtc.UtcDateTime));
         List<WorkoutSetRecordDto> computedSets = new(request.Sets.Count);
         decimal totalTonnage = 0m;
 
@@ -365,7 +365,7 @@ public sealed partial class SqliteTrainerPatientScope : ITrainerPatientScope
             {
                 SqliteTransaction sqliteTx = (SqliteTransaction)transaction;
                 (Guid sessionId, DateTimeOffset performedAtUtc, WorkoutSetRecordDto existingSet) = await LoadExistingSetForUpdateAsync(connection, sqliteTx, canonicalSetId, ct).ConfigureAwait(false);
-                ExactClinicalAge sessionAge = ExactClinicalAge.FromBirthDate(ExecutionScope.DateOfBirth, performedAtUtc);
+                ExactClinicalAge sessionAge = ExecutionScope.ResolveAgeAt(DateOnly.FromDateTime(performedAtUtc.UtcDateTime));
                 WorkoutSetRecordDto updatedSetDto = MergeWorkoutSetUpdates(existingSet, request, sessionAge);
 
                 await ExecuteWorkoutSetUpdateSqlAsync(connection, sqliteTx, canonicalSetId, updatedSetDto, ct).ConfigureAwait(false);
@@ -415,7 +415,7 @@ public sealed partial class SqliteTrainerPatientScope : ITrainerPatientScope
 
             Guid sessionId = SqliteValueCodec.ReadGuid(reader, 0);
             DateTimeOffset performedAtUtc = SqliteValueCodec.ParseUtc(reader.GetString(1));
-            ExactClinicalAge ageAtSession = ExactClinicalAge.FromBirthDate(ExecutionScope.DateOfBirth, performedAtUtc);
+            ExactClinicalAge ageAtSession = ExecutionScope.ResolveAgeAt(DateOnly.FromDateTime(performedAtUtc.UtcDateTime));
             return (sessionId, performedAtUtc, MapWorkoutSet(reader, startOrdinal: 2, ageAtSession));
         }
     }
@@ -565,7 +565,7 @@ public sealed partial class SqliteTrainerPatientScope : ITrainerPatientScope
                 patient.LegalFullName,
                 patient.VerifiedNameAliases);
 
-            ExactClinicalAge currentAge = ExactClinicalAge.FromBirthDate(patient.DateOfBirth, nowUtc);
+            ExactClinicalAge currentAge = patient.GetAgeAt(DateOnly.FromDateTime(nowUtc.UtcDateTime));
             TrainingGoalDto? activeGoal = await ReadActiveTrainingGoalInternalAsync(connection, transaction: null, ct).ConfigureAwait(false);
             PediatricTrainingGuardrailsDto? pediatricGuardrails = currentAge.IsPediatric
                 ? BuildPediatricGuardrails(currentAge.Years, activeGoal?.GoalType)
@@ -582,7 +582,7 @@ public sealed partial class SqliteTrainerPatientScope : ITrainerPatientScope
                 snapshotId,
                 nowUtc,
                 currentAge,
-                patient.SexAtBirth,
+                patient,
                 chronicConstraints,
                 orthopedicConstraints,
                 anthropometrics,
@@ -602,7 +602,8 @@ public sealed partial class SqliteTrainerPatientScope : ITrainerPatientScope
                 ChronicConditions: chronicConstraints,
                 RelevantLabs: relevantLabs,
                 ActiveMedicationWarnings: medicationWarnings,
-                CanonicalSnapshotJson: canonicalJson);
+                CanonicalSnapshotJson: canonicalJson,
+                IsDemographicsConfirmed: patient.IsDemographicsConfirmed);
         }
     }
 
@@ -628,7 +629,7 @@ public sealed partial class SqliteTrainerPatientScope : ITrainerPatientScope
         Guid snapshotId,
         DateTimeOffset nowUtc,
         ExactClinicalAge currentAge,
-        SexAtBirth sexAtBirth,
+        PatientProfile patient,
         List<ChronicConditionConstraintDto> chronicConstraints,
         List<OrthopedicConstraintDto> orthopedicConstraints,
         AnthropometricTrainingSummaryDto anthropometrics,
@@ -640,9 +641,10 @@ public sealed partial class SqliteTrainerPatientScope : ITrainerPatientScope
         {
             snapshot_id = UuidV7.FormatCanonical(snapshotId),
             captured_at_utc = SqliteValueCodec.FormatUtc(nowUtc),
+            demographics_confirmed = patient.IsDemographicsConfirmed,
             clinical_mode = SqliteValueCodec.ToWireEnum(currentAge.Mode),
             age_completed_years = currentAge.Years,
-            sex_at_birth = SqliteValueCodec.ToWireEnum(sexAtBirth),
+            sex_at_birth = SqliteValueCodec.ToWireEnum(patient.SexAtBirth),
             pediatric_guardrails_active = currentAge.IsPediatric,
             chronic_conditions = chronicConstraints
                 .Select(c => SanitizeClinicalSafetyLabel(c.ConditionCodeOrLabel, civilNameScrubbers, "chronic_condition"))

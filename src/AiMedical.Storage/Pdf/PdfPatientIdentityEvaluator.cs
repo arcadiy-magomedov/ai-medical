@@ -86,14 +86,69 @@ public static class PdfPatientIdentityEvaluator
             ? ComputeBestPatientNameSimilarity(normalizedExtractedName, activePatient)
             : null;
 
+        bool isSingleSelfHousehold = activePatient.Relationship == PatientRelationship.Self
+            && !householdPatients.Any(p => !p.IsArchived && p.PatientId != activePatient.PatientId);
+
         if (extractedHeaderDateOfBirth is DateOnly docDob)
         {
+            if (!activePatient.IsDemographicsConfirmed)
+            {
+                return EvaluateUnconfirmedPatientDobBranch(activePatient, householdPatients, normalizedExtractedName, docDob, activeNameScore, isSingleSelfHousehold);
+            }
+
             return docDob == activePatient.DateOfBirth
-                ? EvaluateMatchingDobBranch(activePatient, householdPatients, normalizedExtractedName, docDob, activeNameScore)
+                ? EvaluateMatchingDobBranch(activePatient, householdPatients, normalizedExtractedName, docDob, activeNameScore, isSingleSelfHousehold)
                 : EvaluateConflictingDobBranch(activePatient, householdPatients, normalizedExtractedName, docDob, activeNameScore);
         }
 
-        return EvaluateMissingDobBranch(activePatient, householdPatients, normalizedExtractedName, activeNameScore);
+        return EvaluateMissingDobBranch(activePatient, householdPatients, normalizedExtractedName, activeNameScore, isSingleSelfHousehold);
+    }
+
+    private static DocumentIdentityCheckResult EvaluateUnconfirmedPatientDobBranch(
+        PatientProfile activePatient,
+        IReadOnlyList<PatientProfile> householdPatients,
+        string? normalizedExtractedName,
+        DateOnly docDob,
+        decimal? activeNameScore,
+        bool isSingleSelfHousehold)
+    {
+        PatientProfile? matchedHouseholdMember = FindMatchingHouseholdMember(
+            activePatient.PatientId,
+            householdPatients,
+            normalizedExtractedName,
+            docDob);
+
+        if (matchedHouseholdMember is not null)
+        {
+            return DocumentIdentityCheckResult.CreateHouseholdMemberMismatch(
+                activePatientId: activePatient.PatientId,
+                activePatientDateOfBirth: activePatient.DateOfBirth,
+                suggestedHouseholdPatientId: matchedHouseholdMember.PatientId,
+                extractedHeaderName: normalizedExtractedName,
+                extractedHeaderDateOfBirth: docDob,
+                nameSimilarityScore: activeNameScore,
+                isActivePatientDemographicsConfirmed: false);
+        }
+
+        if (!isSingleSelfHousehold
+            && normalizedExtractedName is not null
+            && (activeNameScore ?? 0m) < DocumentIdentityCheckResult.VerifiedNameSimilarityThreshold)
+        {
+            return DocumentIdentityCheckResult.CreateUnknownPersonDobMismatch(
+                activePatientId: activePatient.PatientId,
+                activePatientDateOfBirth: activePatient.DateOfBirth,
+                extractedHeaderName: normalizedExtractedName,
+                conflictingDateOfBirth: docDob,
+                nameSimilarityScore: activeNameScore,
+                isActivePatientDemographicsConfirmed: false);
+        }
+
+        return DocumentIdentityCheckResult.CreateVerifiedUnconfirmedPatientAdoption(
+            activePatientId: activePatient.PatientId,
+            placeholderDateOfBirth: activePatient.DateOfBirth,
+            extractedHeaderName: normalizedExtractedName,
+            extractedDateOfBirth: docDob,
+            nameSimilarityScore: activeNameScore);
     }
 
     private static DocumentIdentityCheckResult EvaluateMatchingDobBranch(
@@ -101,7 +156,8 @@ public static class PdfPatientIdentityEvaluator
         IReadOnlyList<PatientProfile> householdPatients,
         string? normalizedExtractedName,
         DateOnly docDob,
-        decimal? activeNameScore)
+        decimal? activeNameScore,
+        bool isSingleSelfHousehold)
     {
         if (normalizedExtractedName is not null
             && activeNameScore is decimal score
@@ -128,6 +184,17 @@ public static class PdfPatientIdentityEvaluator
                 extractedHeaderName: normalizedExtractedName,
                 extractedHeaderDateOfBirth: docDob,
                 nameSimilarityScore: activeNameScore);
+        }
+
+        if (isSingleSelfHousehold)
+        {
+            return DocumentIdentityCheckResult.CreateVerifiedSinglePatientHouseholdMatch(
+                activePatientId: activePatient.PatientId,
+                activePatientDateOfBirth: docDob,
+                extractedHeaderName: normalizedExtractedName,
+                extractedDateOfBirth: docDob,
+                nameSimilarityScore: activeNameScore,
+                isActivePatientDemographicsConfirmed: true);
         }
 
         return DocumentIdentityCheckResult.CreateSameDobNameVariant(
@@ -173,7 +240,8 @@ public static class PdfPatientIdentityEvaluator
         PatientProfile activePatient,
         IReadOnlyList<PatientProfile> householdPatients,
         string? normalizedExtractedName,
-        decimal? activeNameScore)
+        decimal? activeNameScore,
+        bool isSingleSelfHousehold)
     {
         if (normalizedExtractedName is not null && (activeNameScore ?? 0m) < 0.75m)
         {
@@ -190,8 +258,20 @@ public static class PdfPatientIdentityEvaluator
                     suggestedHouseholdPatientId: nameMatchedMember.PatientId,
                     extractedHeaderName: normalizedExtractedName,
                     extractedHeaderDateOfBirth: null,
-                    nameSimilarityScore: activeNameScore);
+                    nameSimilarityScore: activeNameScore,
+                    isActivePatientDemographicsConfirmed: activePatient.IsDemographicsConfirmed);
             }
+        }
+
+        if (isSingleSelfHousehold)
+        {
+            return DocumentIdentityCheckResult.CreateVerifiedSinglePatientHouseholdMatch(
+                activePatientId: activePatient.PatientId,
+                activePatientDateOfBirth: activePatient.DateOfBirth,
+                extractedHeaderName: normalizedExtractedName,
+                extractedDateOfBirth: null,
+                nameSimilarityScore: activeNameScore,
+                isActivePatientDemographicsConfirmed: activePatient.IsDemographicsConfirmed);
         }
 
         if (normalizedExtractedName is null)
@@ -216,7 +296,8 @@ public static class PdfPatientIdentityEvaluator
                 DocumentResolutionAction.RouteToMatchingDependantTopic,
                 DocumentResolutionAction.CreateNewDependantProfile,
                 DocumentResolutionAction.DiscardUpload,
-            ]);
+            ],
+            isActivePatientDemographicsConfirmed: activePatient.IsDemographicsConfirmed);
     }
 
     /// <summary>
@@ -344,7 +425,9 @@ public static class PdfPatientIdentityEvaluator
         string? extractedName,
         DateOnly targetDob)
     {
-        List<PatientProfile> dobMatches = others.Where(p => p.DateOfBirth == targetDob).ToList();
+        List<PatientProfile> dobMatches = others
+            .Where(p => p.IsDemographicsConfirmed && p.DateOfBirth == targetDob)
+            .ToList();
         if (dobMatches.Count == 0)
         {
             return null;

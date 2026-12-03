@@ -162,4 +162,17 @@ internal interface ITelegramBotTransport
         long chatId,
         int messageId,
         CancellationToken ct = default);
+
+    /// <summary>
+    /// Sends a transient chat action indicator (such as <c>typing</c>) to <paramref name="chatId"/> and <paramref name="messageThreadId"/>.
+    /// </summary>
+    /// <param name="chatId">Target private Telegram chat ID.</param>
+    /// <param name="messageThreadId">Target thread ID (<c>0</c> for General; <c>&gt; 0</c> for Forum Topics).</param>
+    /// <param name="ct">Cancellation token.</param>
+    /// <returns>A task representing the best-effort chat action operation.</returns>
+    Task SendChatActionAsync(
+        long chatId,
+        int messageThreadId,
+        CancellationToken ct = default) =>
+        Task.CompletedTask;
 }

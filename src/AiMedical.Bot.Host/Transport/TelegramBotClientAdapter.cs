@@ -309,6 +309,32 @@ internal sealed class TelegramBotClientAdapter : ITelegramBotTransport
         }
     }
 
+    /// <inheritdoc />
+    [SuppressMessage("Design", "CA1031:Do not catch general exception types", Justification = "Best-effort typing indicator must never abort an in-progress clinical or trainer turn.")]
+    public async Task SendChatActionAsync(
+        long chatId,
+        int messageThreadId,
+        CancellationToken ct = default)
+    {
+        int? threadArg = NormalizeThreadArgument(messageThreadId);
+        try
+        {
+            await _botClient.SendChatAction(
+                new ChatId(chatId),
+                ChatAction.Typing,
+                messageThreadId: threadArg,
+                cancellationToken: ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch
+        {
+            // Intentionally ignored so transient chat-action errors never disrupt message or vault delivery.
+        }
+    }
+
     /// <summary>
     /// Maps a <c>Telegram.Bot</c> <see cref="Update"/> into a transport-agnostic <see cref="BotInboundUpdate"/>,
     /// returning <see langword="null"/> for unsupported update kinds.

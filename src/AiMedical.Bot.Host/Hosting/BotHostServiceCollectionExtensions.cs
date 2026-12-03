@@ -73,7 +73,13 @@ internal static class BotHostServiceCollectionExtensions
         BotSecretRedactor redactor = new(
             telegramOptions,
             inferenceOptions,
-            [Environment.GetEnvironmentVariable("AIMED__MASTERKEYBASE64")]);
+            [
+                Environment.GetEnvironmentVariable("AIMED__MASTERKEYBASE64"),
+                hostOptions.GitHubToken,
+                Environment.GetEnvironmentVariable("COPILOT_GITHUB_TOKEN"),
+                Environment.GetEnvironmentVariable("GH_TOKEN"),
+                Environment.GetEnvironmentVariable("GITHUB_TOKEN"),
+            ]);
         services.TryAddSingleton(redactor);
         services.UseRedactingLoggerProviders();
 
@@ -198,6 +204,11 @@ internal static class BotHostServiceCollectionExtensions
         services.TryAddSingleton(_ => new CopilotHarnessOptions
         {
             EmptyJailDirectory = hostOptions.EmptyJailDirectory,
+            RuntimeStateDirectory = hostOptions.CopilotStateDirectory,
+            GitHubToken = hostOptions.GitHubToken
+                ?? Environment.GetEnvironmentVariable("COPILOT_GITHUB_TOKEN")
+                ?? Environment.GetEnvironmentVariable("GH_TOKEN")
+                ?? Environment.GetEnvironmentVariable("GITHUB_TOKEN"),
             Inference = inferenceOptions,
         });
 

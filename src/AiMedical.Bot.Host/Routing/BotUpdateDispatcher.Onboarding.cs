@@ -1,3 +1,4 @@
+using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
 using System.Text;
 using AiMedical.Bot.Host.Transport;
@@ -13,6 +14,9 @@ namespace AiMedical.Bot.Host.Routing;
 
 internal sealed partial class BotUpdateDispatcher
 {
+    private static readonly DateOnly _unconfirmedSelfPlaceholderDob = new(1980, 1, 1);
+
+    [SuppressMessage("Design", "CA1031:Do not catch general exception types", Justification = "Post-redemption error boundary logs redacted diagnostics and sends a calm error message instead of leaving a newly bound user in silence.")]
     private async Task RedeemStartTokenAndBeginOnboardingAsync(
         BotInboundUpdate update,
         long senderUserId,
@@ -43,220 +47,93 @@ internal sealed partial class BotUpdateDispatcher
         }
 
         AccountRecord account = redemption.Account;
-        await MedicalVaultSchemaMigrator
-            .ProvisionAndMigrateUserVaultAsync(account.UserId, _connectionFactory, _timeProvider, ct)
-            .ConfigureAwait(false);
-
         string initialLocale = LanguageMirroringService.NormalizeLocale(
             update.SenderLanguageCode ?? account.PreferredLanguageTag);
-        OnboardingWizardState wizard = _stateStore.GetOrCreateOnboarding(account.UserId, update.ChatId, initialLocale);
-        wizard.PreferredLocale = initialLocale;
 
-        await SendOnboardingDobPromptAsync(update.ChatId, account.DisplayName, wizard.PreferredLocale, ct).ConfigureAwait(false);
+        try
+        {
+            _ = await ActivateAndProvisionSelfPersonasAsync(
+                update.ChatId,
+                account,
+                initialLocale,
+                sendRootDirectoryMessage: true,
+                nowUtc,
+                ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            LogUpdateHandlingFailure(_logger, update.UpdateId, ex.GetType().Name, _secretRedactor.RedactException(ex));
+            await TrySendAuthorizedTurnErrorReplyAsync(update, initialLocale, ct).ConfigureAwait(false);
+        }
     }
 
-    private async Task HandlePendingOnboardingTurnAsync(
+    private async Task<(AccountRecord ActivatedAccount, bool ShouldContinueDispatch)> AutoCompletePendingOnboardingAccountAsync(
         BotInboundUpdate update,
         AccountRecord account,
         string detectedLocale,
         DateTimeOffset nowUtc,
         CancellationToken ct)
     {
-        await MedicalVaultSchemaMigrator
-            .ProvisionAndMigrateUserVaultAsync(account.UserId, _connectionFactory, _timeProvider, ct)
-            .ConfigureAwait(false);
-
-        OnboardingWizardState wizard = _stateStore.GetOrCreateOnboarding(account.UserId, update.ChatId, detectedLocale);
-
-        if (!string.IsNullOrWhiteSpace(update.CallbackData))
-        {
-            await HandleOnboardingCallbackAsync(update, account, wizard, nowUtc, ct).ConfigureAwait(false);
-            return;
-        }
-
         string trimmedText = update.Text?.Trim() ?? string.Empty;
-        if (update.DocumentAttachment is not null || string.IsNullOrWhiteSpace(trimmedText))
-        {
-            await PromptCurrentOnboardingStepAsync(update.ChatId, account, wizard, ct).ConfigureAwait(false);
-            return;
-        }
-
-        if (StartsWithCommand(trimmedText, "/start"))
-        {
-            await HandleRepeatedStartDuringOnboardingAsync(update, account, wizard, trimmedText, ct).ConfigureAwait(false);
-            return;
-        }
-
-        if (!trimmedText.StartsWith('/'))
-        {
-            wizard.PreferredLocale = _languageMirroring.DetectUserTurnLocale(trimmedText, wizard.PreferredLocale);
-        }
-
-        await AdvanceOnboardingStepFromTextAsync(update.ChatId, account, wizard, trimmedText, nowUtc, ct).ConfigureAwait(false);
-    }
-
-    private async Task HandleRepeatedStartDuringOnboardingAsync(
-        BotInboundUpdate update,
-        AccountRecord account,
-        OnboardingWizardState wizard,
-        string trimmedText,
-        CancellationToken ct)
-    {
         if (update.MessageId is int msgId && TryExtractStartToken(trimmedText, out _))
         {
             await _transport.DeleteMessageIfPossibleAsync(update.ChatId, msgId, ct).ConfigureAwait(false);
         }
 
-        _ = await PromptCurrentOnboardingStepAsync(update.ChatId, account, wizard, ct).ConfigureAwait(false);
-    }
-
-    private async Task AdvanceOnboardingStepFromTextAsync(
-        long chatId,
-        AccountRecord account,
-        OnboardingWizardState wizard,
-        string trimmedText,
-        DateTimeOffset nowUtc,
-        CancellationToken ct)
-    {
-        if (!wizard.DateOfBirth.HasValue)
-        {
-            if (!TryParseValidBirthDate(trimmedText, nowUtc, out DateOnly parsedDob))
-            {
-                _ = await _transport.SendTextMessageAsync(
-                    chatId,
-                    messageThreadId: 0,
-                    text: BotLocalizedTextCatalog.OnboardingInvalidDob(wizard.PreferredLocale),
-                    forceReply: true,
-                    ct: ct).ConfigureAwait(false);
-                return;
-            }
-
-            wizard.DateOfBirth = parsedDob;
-            _ = await SendOnboardingSexPromptAsync(chatId, wizard.PreferredLocale, parsedDob, ct).ConfigureAwait(false);
-            return;
-        }
-
-        if (TryParseSexAtBirthInput(trimmedText, out SexAtBirth parsedSex))
-        {
-            wizard.SexAtBirth = parsedSex;
-            await CompleteOnboardingAndActivateAccountAsync(chatId, account, wizard, nowUtc, ct).ConfigureAwait(false);
-            return;
-        }
-
-        _ = await SendOnboardingSexPromptAsync(chatId, wizard.PreferredLocale, wizard.DateOfBirth.Value, ct).ConfigureAwait(false);
-    }
-
-    private async Task HandleOnboardingCallbackAsync(
-        BotInboundUpdate update,
-        AccountRecord account,
-        OnboardingWizardState wizard,
-        DateTimeOffset nowUtc,
-        CancellationToken ct)
-    {
-        string data = update.CallbackData!;
-        if (!string.IsNullOrWhiteSpace(update.CallbackQueryId))
+        bool isLegacyOnboardingCallback = !string.IsNullOrWhiteSpace(update.CallbackData)
+            && update.CallbackData.StartsWith("onb:", StringComparison.Ordinal);
+        if (isLegacyOnboardingCallback && !string.IsNullOrWhiteSpace(update.CallbackQueryId))
         {
             await _transport.AnswerCallbackQueryAsync(update.CallbackQueryId, ct: ct).ConfigureAwait(false);
         }
 
-        if (data.StartsWith("onb:lang:", StringComparison.Ordinal))
-        {
-            string selectedLang = LanguageMirroringService.NormalizeLocale(data["onb:lang:".Length..]);
-            wizard.PreferredLocale = selectedLang;
-            await PromptCurrentOnboardingStepAsync(update.ChatId, account, wizard, ct).ConfigureAwait(false);
-            return;
-        }
+        bool isStartOrTopicsOnly = update.DocumentAttachment is null
+            && (string.IsNullOrWhiteSpace(trimmedText)
+                || StartsWithCommand(trimmedText, "/start")
+                || IsCommandMatch(trimmedText, "/topics"));
+        bool shouldContinueDispatch = !isLegacyOnboardingCallback
+            && (update.DocumentAttachment is not null
+                || !string.IsNullOrWhiteSpace(update.CallbackData)
+                || !isStartOrTopicsOnly);
 
-        if (data.StartsWith("onb:sex:", StringComparison.Ordinal) && wizard.DateOfBirth.HasValue)
-        {
-            string sexCode = data["onb:sex:".Length..];
-            if (TryParseSexAtBirthInput(sexCode, out SexAtBirth parsedSex))
-            {
-                wizard.SexAtBirth = parsedSex;
-                await CompleteOnboardingAndActivateAccountAsync(update.ChatId, account, wizard, nowUtc, ct).ConfigureAwait(false);
-            }
-        }
+        AccountRecord activated = await ActivateAndProvisionSelfPersonasAsync(
+            update.ChatId,
+            account,
+            detectedLocale,
+            sendRootDirectoryMessage: !shouldContinueDispatch,
+            nowUtc,
+            ct).ConfigureAwait(false);
+
+        return (activated, shouldContinueDispatch);
     }
 
-    private Task<int> PromptCurrentOnboardingStepAsync(
+    private async Task<AccountRecord> ActivateAndProvisionSelfPersonasAsync(
         long chatId,
         AccountRecord account,
-        OnboardingWizardState wizard,
-        CancellationToken ct) =>
-        wizard.DateOfBirth.HasValue
-            ? SendOnboardingSexPromptAsync(chatId, wizard.PreferredLocale, wizard.DateOfBirth.Value, ct)
-            : SendOnboardingDobPromptAsync(chatId, account.DisplayName, wizard.PreferredLocale, ct);
-
-    private Task<int> SendOnboardingDobPromptAsync(
-        long chatId,
-        string displayName,
         string locale,
-        CancellationToken ct)
-    {
-        IReadOnlyList<IReadOnlyList<BotInlineButton>> languageKeyboard =
-        [
-            [
-                new BotInlineButton("🇬🇧 English", "onb:lang:en"),
-                new BotInlineButton("🇷🇺 Русский", "onb:lang:ru"),
-                new BotInlineButton("🇨🇿 Čeština", "onb:lang:cs"),
-            ],
-        ];
-
-        return _transport.SendTextMessageAsync(
-            chatId: chatId,
-            messageThreadId: 0,
-            text: BotLocalizedTextCatalog.OnboardingPromptDob(locale, displayName),
-            inlineKeyboard: languageKeyboard,
-            forceReply: false,
-            protectContent: true,
-            ct: ct);
-    }
-
-    private Task<int> SendOnboardingSexPromptAsync(
-        long chatId,
-        string locale,
-        DateOnly dob,
-        CancellationToken ct)
-    {
-        (string femaleLabel, string maleLabel, string intersexLabel) = BotLocalizedTextCatalog.SexButtonLabels(locale);
-        IReadOnlyList<IReadOnlyList<BotInlineButton>> sexKeyboard =
-        [
-            [new BotInlineButton(femaleLabel, "onb:sex:f")],
-            [new BotInlineButton(maleLabel, "onb:sex:m")],
-            [new BotInlineButton(intersexLabel, "onb:sex:i")],
-        ];
-
-        return _transport.SendTextMessageAsync(
-            chatId: chatId,
-            messageThreadId: 0,
-            text: BotLocalizedTextCatalog.OnboardingPromptSexAtBirth(locale, dob),
-            inlineKeyboard: sexKeyboard,
-            forceReply: false,
-            protectContent: true,
-            ct: ct);
-    }
-
-    private async Task CompleteOnboardingAndActivateAccountAsync(
-        long chatId,
-        AccountRecord account,
-        OnboardingWizardState wizard,
+        bool sendRootDirectoryMessage,
         DateTimeOffset nowUtc,
         CancellationToken ct)
     {
-        DateOnly dob = wizard.DateOfBirth ?? throw new InvalidOperationException("Onboarding requires DateOfBirth before completion.");
-        SexAtBirth sex = wizard.SexAtBirth ?? throw new InvalidOperationException("Onboarding requires SexAtBirth before completion.");
-        string normalizedLocale = LanguageMirroringService.NormalizeLocale(wizard.PreferredLocale);
+        string normalizedLocale = LanguageMirroringService.NormalizeLocale(locale);
+        await MedicalVaultSchemaMigrator
+            .ProvisionAndMigrateUserVaultAsync(account.UserId, _connectionFactory, _timeProvider, ct)
+            .ConfigureAwait(false);
 
-        PatientProfile persistedSelf = await CreateAndPersistSelfProfileAsync(account, dob, sex, nowUtc, ct).ConfigureAwait(false);
+        PatientProfile persistedSelf = await EnsureOrCreateUnconfirmedSelfProfileAsync(account, nowUtc, ct)
+            .ConfigureAwait(false);
 
-        string generalistTitle = SpecialistPersonaRegistry.FormatSelfTopicTitle(TopicPurpose.Clinical, persistedSelf);
-        int generalistThreadId = await _transport.CreateForumTopicAsync(chatId, generalistTitle, ct).ConfigureAwait(false);
-        if (generalistThreadId <= 0)
-        {
-            throw new InvalidOperationException("CreateForumTopicAsync must return a positive MessageThreadId (> 0) for the Generalist Forum Topic.");
-        }
+        (int generalistThreadId, string generalistTitle, bool createdNewGeneralist) = await EnsureOrCreateGeneralistForumTopicIdAsync(
+            chatId,
+            account.UserId,
+            persistedSelf,
+            ct).ConfigureAwait(false);
 
-        _ = await _controlPlane.ActivateAccountOnboardingAsync(
+        (AccountRecord activatedAccount, _) = await _controlPlane.ActivateAccountOnboardingAsync(
             new ActivateAccountOnboardingRequest(
                 UserId: account.UserId,
                 SelfPatientId: persistedSelf.PatientId,
@@ -267,48 +144,83 @@ internal sealed partial class BotUpdateDispatcher
                 ClinicalMessageThreadId: generalistThreadId),
             ct).ConfigureAwait(false);
 
-        _stateStore.ClearOnboarding(account.UserId, chatId);
-
-        ExactClinicalAge age = persistedSelf.GetCurrentAge(_timeProvider);
-        await SendAndPinGeneralistWelcomeAsync(chatId, generalistThreadId, persistedSelf, age, normalizedLocale, ct)
-            .ConfigureAwait(false);
+        if (createdNewGeneralist)
+        {
+            ExactClinicalAge age = persistedSelf.GetCurrentAge(_timeProvider);
+            await SendAndPinGeneralistWelcomeAsync(chatId, generalistThreadId, persistedSelf, age, normalizedLocale, ct)
+                .ConfigureAwait(false);
+        }
 
         List<(string Title, int ThreadId)> provisionedTopics = [(generalistTitle, generalistThreadId)];
         await ProvisionSecondaryOnboardingSpecialistTopicsAsync(
-            chatId, account.UserId, persistedSelf, normalizedLocale, nowUtc, provisionedTopics, ct)
-            .ConfigureAwait(false);
+            chatId,
+            account.UserId,
+            persistedSelf,
+            normalizedLocale,
+            nowUtc,
+            provisionedTopics,
+            ct).ConfigureAwait(false);
 
-        _ = await _transport.SendTextMessageAsync(
-            chatId: chatId,
-            messageThreadId: 0,
-            text: BotLocalizedTextCatalog.SpecialistTopicsReadyMessage(normalizedLocale, provisionedTopics),
-            protectContent: true,
-            ct: ct).ConfigureAwait(false);
+        if (sendRootDirectoryMessage)
+        {
+            _ = await _transport.SendTextMessageAsync(
+                chatId: chatId,
+                messageThreadId: 0,
+                text: BotLocalizedTextCatalog.SpecialistTopicsReadyMessage(normalizedLocale, provisionedTopics),
+                protectContent: true,
+                ct: ct).ConfigureAwait(false);
+        }
+
+        return activatedAccount;
     }
 
-    private Task<PatientProfile> CreateAndPersistSelfProfileAsync(
+    private async Task<(int ThreadId, string Title, bool CreatedNew)> EnsureOrCreateGeneralistForumTopicIdAsync(
+        long chatId,
+        Guid userId,
+        PatientProfile selfProfile,
+        CancellationToken ct)
+    {
+        TopicPatientRouteRecord? existingClinical = await _controlPlane
+            .GetTopicRouteByPatientAndPurposeAsync(userId, selfProfile.PatientId, TopicPurpose.Clinical, ct)
+            .ConfigureAwait(false);
+
+        string generalistTitle = SpecialistPersonaRegistry.FormatSelfTopicTitle(TopicPurpose.Clinical, selfProfile);
+        if (existingClinical is { RouteStatus: TopicRouteStatus.Active, MessageThreadId: > 0 })
+        {
+            return (existingClinical.MessageThreadId, generalistTitle, false);
+        }
+
+        int generalistThreadId = await _transport.CreateForumTopicAsync(chatId, generalistTitle, ct).ConfigureAwait(false);
+        if (generalistThreadId <= 0)
+        {
+            throw new InvalidOperationException("CreateForumTopicAsync must return a positive MessageThreadId (> 0) for the General Physician Forum Topic.");
+        }
+
+        return (generalistThreadId, generalistTitle, true);
+    }
+
+    private async Task<PatientProfile> EnsureOrCreateUnconfirmedSelfProfileAsync(
         AccountRecord account,
-        DateOnly dateOfBirth,
-        SexAtBirth sexAtBirth,
         DateTimeOffset nowUtc,
         CancellationToken ct)
     {
-        PatientProfile selfProfile = new(
-            PatientId: UuidV7.NewUuidV7(nowUtc),
-            Relationship: PatientRelationship.Self,
-            DisplayName: account.DisplayName,
-            LegalFullName: account.DisplayName,
-            VerifiedNameAliases: [],
-            SexAtBirth: sexAtBirth,
-            DateOfBirth: dateOfBirth,
-            GestationalAgeAtBirthWeeks: null,
-            KnownAllergies: [],
-            ChronicConditions: [],
-            IsArchived: false,
-            CreatedAtUtc: nowUtc,
-            UpdatedAtUtc: nowUtc);
+        IReadOnlyList<PatientProfile> existingPatients = await _medicalVault
+            .ListHouseholdPatientsAsync(account.UserId, includeArchived: false, ct)
+            .ConfigureAwait(false);
+        PatientProfile? existingSelf = existingPatients.FirstOrDefault(static p => p.Relationship == PatientRelationship.Self);
+        if (existingSelf is not null)
+        {
+            return existingSelf;
+        }
 
-        return _medicalVault.UpsertPatientProfileAsync(account.UserId, selfProfile, ct);
+        PatientProfile selfProfile = PatientProfile.CreateUnconfirmedSelf(
+            patientId: UuidV7.NewUuidV7(nowUtc),
+            displayName: account.DisplayName,
+            nowUtc: nowUtc,
+            defaultSexAtBirth: SexAtBirth.Male,
+            placeholderDateOfBirth: _unconfirmedSelfPlaceholderDob);
+
+        return await _medicalVault.UpsertPatientProfileAsync(account.UserId, selfProfile, ct).ConfigureAwait(false);
     }
 
     private async Task SendAndPinGeneralistWelcomeAsync(
@@ -380,37 +292,11 @@ internal sealed partial class BotUpdateDispatcher
         DateTimeOffset nowUtc,
         CancellationToken ct)
     {
-        await MedicalVaultSchemaMigrator
-            .ProvisionAndMigrateUserVaultAsync(account.UserId, _connectionFactory, _timeProvider, ct)
-            .ConfigureAwait(false);
-
-        IReadOnlyList<PatientProfile> patients = await _medicalVault
-            .ListHouseholdPatientsAsync(account.UserId, includeArchived: false, ct)
-            .ConfigureAwait(false);
-        PatientProfile? selfProfile = patients.FirstOrDefault(static p => p.Relationship == PatientRelationship.Self);
-        if (selfProfile is null)
-        {
-            await HandleUnmappedTopicAsync(update, account, locale, nowUtc, ct).ConfigureAwait(false);
-            return;
-        }
-
-        List<(string Title, int ThreadId)> selfTopics = [];
-        int generalistThreadId = await EnsureDedicatedSelfGeneralistTopicAsync(
+        (PatientProfile _, List<(string Title, int ThreadId)> selfTopics) = await EnsureSelfPersonasAndLoadProfileAsync(
             update.ChatId,
-            account.UserId,
-            selfProfile,
+            account,
             locale,
             nowUtc,
-            ct).ConfigureAwait(false);
-        selfTopics.Add((SpecialistPersonaRegistry.FormatSelfTopicTitle(TopicPurpose.Clinical, selfProfile), generalistThreadId));
-
-        await ProvisionSecondaryOnboardingSpecialistTopicsAsync(
-            update.ChatId,
-            account.UserId,
-            selfProfile,
-            locale,
-            nowUtc,
-            selfTopics,
             ct).ConfigureAwait(false);
 
         _ = await _transport.SendTextMessageAsync(
@@ -419,6 +305,42 @@ internal sealed partial class BotUpdateDispatcher
             text: BotLocalizedTextCatalog.SpecialistTopicsReadyMessage(locale, selfTopics),
             protectContent: true,
             ct: ct).ConfigureAwait(false);
+    }
+
+    private async Task<(PatientProfile SelfProfile, List<(string Title, int ThreadId)> Topics)> EnsureSelfPersonasAndLoadProfileAsync(
+        long chatId,
+        AccountRecord account,
+        string locale,
+        DateTimeOffset nowUtc,
+        CancellationToken ct)
+    {
+        await MedicalVaultSchemaMigrator
+            .ProvisionAndMigrateUserVaultAsync(account.UserId, _connectionFactory, _timeProvider, ct)
+            .ConfigureAwait(false);
+
+        PatientProfile selfProfile = await EnsureOrCreateUnconfirmedSelfProfileAsync(account, nowUtc, ct)
+            .ConfigureAwait(false);
+
+        List<(string Title, int ThreadId)> selfTopics = [];
+        int generalistThreadId = await EnsureDedicatedSelfGeneralistTopicAsync(
+            chatId,
+            account.UserId,
+            selfProfile,
+            locale,
+            nowUtc,
+            ct).ConfigureAwait(false);
+        selfTopics.Add((SpecialistPersonaRegistry.FormatSelfTopicTitle(TopicPurpose.Clinical, selfProfile), generalistThreadId));
+
+        await ProvisionSecondaryOnboardingSpecialistTopicsAsync(
+            chatId,
+            account.UserId,
+            selfProfile,
+            locale,
+            nowUtc,
+            selfTopics,
+            ct).ConfigureAwait(false);
+
+        return (selfProfile, selfTopics);
     }
 
     private async Task<int> EnsureDedicatedSelfGeneralistTopicAsync(
@@ -442,7 +364,7 @@ internal sealed partial class BotUpdateDispatcher
         int generalistThreadId = await _transport.CreateForumTopicAsync(chatId, generalistTitle, ct).ConfigureAwait(false);
         if (generalistThreadId <= 0)
         {
-            throw new InvalidOperationException("CreateForumTopicAsync must return a positive MessageThreadId (> 0) for the Generalist Forum Topic.");
+            throw new InvalidOperationException("CreateForumTopicAsync must return a positive MessageThreadId (> 0) for the General Physician Forum Topic.");
         }
 
         _ = await _controlPlane.UpsertTopicRouteAsync(
@@ -466,118 +388,65 @@ internal sealed partial class BotUpdateDispatcher
 
     private async Task HandleUnmappedThreadFallbackAsync(
         BotInboundUpdate update,
+        long senderUserId,
         AccountRecord account,
         string locale,
         string trimmedText,
         DateTimeOffset nowUtc,
         CancellationToken ct)
     {
-        if (update.MessageThreadId == 0 && IsTrainerStartCommand(trimmedText))
-        {
-            await MedicalVaultSchemaMigrator
-                .ProvisionAndMigrateUserVaultAsync(account.UserId, _connectionFactory, _timeProvider, ct)
-                .ConfigureAwait(false);
-
-            IReadOnlyList<PatientProfile> patients = await _medicalVault
-                .ListHouseholdPatientsAsync(account.UserId, includeArchived: false, ct)
-                .ConfigureAwait(false);
-            PatientProfile? selfProfile = patients.FirstOrDefault(static p => p.Relationship == PatientRelationship.Self);
-            if (selfProfile is not null)
-            {
-                await HandleTrainerStartCommandAsync(update, account, selfProfile, locale, nowUtc, ct).ConfigureAwait(false);
-                return;
-            }
-        }
-
         if (update.MessageThreadId == 0)
         {
-            await HandleUnmappedRootThreadAsync(update, account, locale, nowUtc, ct).ConfigureAwait(false);
+            await HandleRootThreadClinicalFallbackAsync(update, senderUserId, account, locale, trimmedText, nowUtc, ct)
+                .ConfigureAwait(false);
             return;
         }
 
         await HandleUnmappedTopicAsync(update, account, locale, nowUtc, ct).ConfigureAwait(false);
     }
 
-    private async Task HandleUnmappedRootThreadAsync(
+    private async Task HandleRootThreadClinicalFallbackAsync(
         BotInboundUpdate update,
+        long senderUserId,
         AccountRecord account,
         string locale,
+        string trimmedText,
         DateTimeOffset nowUtc,
         CancellationToken ct)
     {
-        _ = await _controlPlane.AppendSecurityAuditEventAsync(
-            new NewSecurityAuditEvent(
-                OccurredAtUtc: nowUtc,
-                EventType: SecurityAuditEventType.UnmappedTopicBlocked,
-                Outcome: SecurityAuditOutcome.Denied,
-                ActorKind: SecurityAuditActorKind.TelegramUser,
-                UserId: account.UserId,
-                TelegramUserId: update.SenderUserId,
-                TelegramChatId: update.ChatId,
-                MessageThreadId: update.MessageThreadId),
+        (PatientProfile selfProfile, _) = await EnsureSelfPersonasAndLoadProfileAsync(
+            update.ChatId,
+            account,
+            locale,
+            nowUtc,
             ct).ConfigureAwait(false);
 
-        List<(string Title, int ThreadId)> activeTopics = await BuildActiveTopicDirectoryAsync(account.UserId, nowUtc, ct)
-            .ConfigureAwait(false);
+        if (IsTrainerStartCommand(trimmedText))
+        {
+            await HandleTrainerStartCommandAsync(update, account, selfProfile, locale, nowUtc, ct).ConfigureAwait(false);
+            return;
+        }
 
-        _ = await _transport.SendTextMessageAsync(
-            update.ChatId,
+        TopicPatientRouteRecord rootClinicalRoute = new(
+            routeId: UuidV7.NewUuidV7(nowUtc),
+            userId: account.UserId,
+            telegramChatId: update.ChatId,
             messageThreadId: 0,
-            text: BotLocalizedTextCatalog.RootThreadSpecialistHubMessage(locale, activeTopics),
-            protectContent: true,
-            ct: ct).ConfigureAwait(false);
-    }
+            patientId: selfProfile.PatientId,
+            topicPurpose: TopicPurpose.Clinical,
+            routeStatus: TopicRouteStatus.Active,
+            createdAtUtc: nowUtc,
+            updatedAtUtc: nowUtc);
 
-    private async Task<List<(string Title, int ThreadId)>> BuildActiveTopicDirectoryAsync(
-        Guid userId,
-        DateTimeOffset nowUtc,
-        CancellationToken ct)
-    {
-        await MedicalVaultSchemaMigrator
-            .ProvisionAndMigrateUserVaultAsync(userId, _connectionFactory, _timeProvider, ct)
-            .ConfigureAwait(false);
-
-        IReadOnlyList<PatientProfile> patients = await _medicalVault
-            .ListHouseholdPatientsAsync(userId, includeArchived: false, ct)
-            .ConfigureAwait(false);
-        IReadOnlyList<TopicPatientRouteRecord> routes = await _controlPlane
-            .ListTopicRoutesByUserAsync(userId, ct)
-            .ConfigureAwait(false);
-
-        Dictionary<Guid, PatientProfile> patientById = patients.ToDictionary(static p => p.PatientId);
-        List<(string Title, int ThreadId)> entries = [];
-
-        foreach (TopicPatientRouteRecord route in routes)
-        {
-            if (route.RouteStatus != TopicRouteStatus.Active || !patientById.TryGetValue(route.PatientId, out PatientProfile? patient))
-            {
-                continue;
-            }
-
-            string title = FormatRouteDirectoryTitle(patient, route.TopicPurpose, nowUtc);
-            entries.Add((title, route.MessageThreadId));
-        }
-
-        return entries;
-    }
-
-    private static string FormatRouteDirectoryTitle(
-        PatientProfile patient,
-        TopicPurpose purpose,
-        DateTimeOffset nowUtc)
-    {
-        if (purpose == TopicPurpose.PersonalTrainer)
-        {
-            return BotLocalizedTextCatalog.FormatTrainerTopicTitle(patient.DisplayName);
-        }
-
-        if (patient.Relationship == PatientRelationship.Self)
-        {
-            return SpecialistPersonaRegistry.FormatSelfTopicTitle(purpose, patient);
-        }
-
-        ExactClinicalAge age = ExactClinicalAge.FromBirthDate(patient.DateOfBirth, nowUtc);
-        return BotLocalizedTextCatalog.FormatDependantTopicTitle(patient.DisplayName, age.IsPediatric);
+        await DispatchRoutedTopicTurnAsync(
+            update,
+            senderUserId,
+            account,
+            rootClinicalRoute,
+            locale,
+            trimmedText,
+            nowUtc,
+            ct).ConfigureAwait(false);
     }
 
     private async Task HandleDependantCommandAsync(
@@ -633,20 +502,19 @@ internal sealed partial class BotUpdateDispatcher
         DependantWizardState? depWizard = _stateStore.TryGetDependantWizard(update.ChatId, update.MessageThreadId);
         if (depWizard is not null)
         {
+            await MedicalVaultSchemaMigrator
+                .ProvisionAndMigrateUserVaultAsync(account.UserId, _connectionFactory, _timeProvider, ct)
+                .ConfigureAwait(false);
             await AdvanceDependantWizardFromTextAsync(update, account, depWizard, locale, trimmedText, nowUtc, ct).ConfigureAwait(false);
-            return true;
-        }
-
-        TrainerGoalWizardState? goalWizard = _stateStore.TryGetTrainerGoalWizard(update.ChatId, update.MessageThreadId);
-        if (goalWizard is not null && goalWizard.EquipmentConfirmed)
-        {
-            await CompleteTrainerGoalWizardWithSummaryAsync(update, account, goalWizard, locale, trimmedText, nowUtc, ct).ConfigureAwait(false);
             return true;
         }
 
         PendingWorkoutMutationPrompt? workoutPrompt = _stateStore.TryGetPendingWorkoutMutation(update.ChatId, update.MessageThreadId);
         if (workoutPrompt is not null)
         {
+            await MedicalVaultSchemaMigrator
+                .ProvisionAndMigrateUserVaultAsync(account.UserId, _connectionFactory, _timeProvider, ct)
+                .ConfigureAwait(false);
             await ApplyPendingWorkoutMutationFromTextAsync(update, account, workoutPrompt, locale, trimmedText, nowUtc, ct).ConfigureAwait(false);
             return true;
         }
@@ -682,7 +550,7 @@ internal sealed partial class BotUpdateDispatcher
                 _ = await _transport.SendTextMessageAsync(
                     update.ChatId,
                     update.MessageThreadId,
-                    BotLocalizedTextCatalog.OnboardingInvalidDob(locale),
+                    BotLocalizedTextCatalog.InvalidBirthDateMessage(locale),
                     forceReply: true,
                     ct: ct).ConfigureAwait(false);
                 return;
@@ -775,9 +643,9 @@ internal sealed partial class BotUpdateDispatcher
         {
             string namePrompt = normalized switch
             {
-                LanguageMirroringService.RussianLocale => "➕ Создание профиля иждивенца — введите имя пациента:",
-                LanguageMirroringService.CzechLocale => "➕ Přidání člena domácnosti — zadejte jméno pacienta:",
-                _ => "➕ Add Dependant — please enter the patient's name:",
+                LanguageMirroringService.RussianLocale => "Добавление члена семьи — укажите имя пациента:",
+                LanguageMirroringService.CzechLocale => "Přidání člena rodiny — zadejte jméno pacienta:",
+                _ => "Add Family Member — please enter the patient's name:",
             };
 
             return _transport.SendTextMessageAsync(chatId, threadId, namePrompt, forceReply: true, ct: ct);
@@ -806,7 +674,7 @@ internal sealed partial class BotUpdateDispatcher
         return _transport.SendTextMessageAsync(
             chatId,
             threadId,
-            BotLocalizedTextCatalog.OnboardingPromptSexAtBirth(normalized, wizard.DateOfBirth.Value),
+            BotLocalizedTextCatalog.DependantSexAtBirthPrompt(normalized, wizard.DateOfBirth.Value),
             inlineKeyboard: sexButtons,
             ct: ct);
     }
@@ -852,13 +720,58 @@ internal sealed partial class BotUpdateDispatcher
                 TimestampUtc: nowUtc),
             ct).ConfigureAwait(false);
 
-        await SendNewDependantTopicNotificationsAsync(chatId, originThreadId, createdThreadId, topicTitle, persisted, age, locale, ct)
-            .ConfigureAwait(false);
+        (int? trainerThreadId, string? trainerTitle) = age.IsPediatric
+            ? ((int?)null, (string?)null)
+            : await ProvisionAdultDependantTrainerTopicAsync(chatId, account.UserId, persisted, locale, nowUtc, ct).ConfigureAwait(false);
+
+        await SendNewDependantTopicNotificationsAsync(
+            chatId,
+            originThreadId,
+            createdThreadId,
+            topicTitle,
+            trainerThreadId,
+            trainerTitle,
+            persisted,
+            age,
+            locale,
+            ct).ConfigureAwait(false);
 
         await MaybeCommitPendingQuarantineToNewDependantAsync(account, persisted, createdThreadId, pendingQuarantineToken, locale, nowUtc, ct)
             .ConfigureAwait(false);
 
         return (persisted, route);
+    }
+
+    private async Task<(int? ThreadId, string? Title)> ProvisionAdultDependantTrainerTopicAsync(
+        long chatId,
+        Guid userId,
+        PatientProfile persisted,
+        string locale,
+        DateTimeOffset nowUtc,
+        CancellationToken ct)
+    {
+        string trainerTitle = BotLocalizedTextCatalog.FormatTrainerTopicTitle(persisted.DisplayName);
+        (int createdTrainerThreadId, bool createdNewTrainer) = await EnsurePersonalTrainerTopicRouteAsync(
+            chatId,
+            userId,
+            persisted,
+            trainerTitle,
+            nowUtc,
+            ct).ConfigureAwait(false);
+
+        if (createdNewTrainer)
+        {
+            await SendAndPinTrainerWelcomeCardAsync(
+                chatId,
+                userId,
+                persisted,
+                createdTrainerThreadId,
+                pinMessage: true,
+                locale,
+                ct).ConfigureAwait(false);
+        }
+
+        return (createdTrainerThreadId, trainerTitle);
     }
 
     private Task<PatientProfile> CreateAndPersistDependantProfileAsync(
@@ -884,16 +797,20 @@ internal sealed partial class BotUpdateDispatcher
             ChronicConditions: [],
             IsArchived: false,
             CreatedAtUtc: nowUtc,
-            UpdatedAtUtc: nowUtc);
+            UpdatedAtUtc: nowUtc,
+            IsDemographicsConfirmed: true);
 
         return _medicalVault.UpsertPatientProfileAsync(userId, dependant, ct);
     }
 
+    [SuppressMessage("Major Code Smell", "S107:Methods should not have too many parameters", Justification = "Internal notification helper sending welcome banner and origin pointer for newly created dependant topics.")]
     private async Task SendNewDependantTopicNotificationsAsync(
         long chatId,
         int originThreadId,
         int createdThreadId,
         string topicTitle,
+        int? trainerThreadId,
+        string? trainerTitle,
         PatientProfile persisted,
         ExactClinicalAge age,
         string locale,
@@ -912,11 +829,14 @@ internal sealed partial class BotUpdateDispatcher
         if (originThreadId != createdThreadId)
         {
             string threadNum = createdThreadId.ToString(CultureInfo.InvariantCulture);
+            string trainerNote = trainerThreadId is int trId && !string.IsNullOrWhiteSpace(trainerTitle)
+                ? $" | \"{trainerTitle}\" (#{trId.ToString(CultureInfo.InvariantCulture)})"
+                : string.Empty;
             string pointer = LanguageMirroringService.NormalizeLocale(locale) switch
             {
-                LanguageMirroringService.RussianLocale => $"✅ Создана отдельная клиническая тема «{topicTitle}» (#{threadNum}).",
-                LanguageMirroringService.CzechLocale => $"✅ Vytvořeno samostatné klinické téma „{topicTitle}“ (#{threadNum}).",
-                _ => $"✅ Provisioned dedicated Clinical Topic \"{topicTitle}\" (#{threadNum}).",
+                LanguageMirroringService.RussianLocale => $"Создана отдельная клиническая тема \"{topicTitle}\" (#{threadNum}){trainerNote}.",
+                LanguageMirroringService.CzechLocale => $"Vytvořeno samostatné klinické téma \"{topicTitle}\" (#{threadNum}){trainerNote}.",
+                _ => $"Provisioned dedicated Clinical Topic \"{topicTitle}\" (#{threadNum}){trainerNote}.",
             };
             _ = await _transport.SendTextMessageAsync(chatId, originThreadId, pointer, ct: ct).ConfigureAwait(false);
         }
@@ -984,31 +904,40 @@ internal sealed partial class BotUpdateDispatcher
         string normalized = LanguageMirroringService.NormalizeLocale(locale);
         sb.AppendLine(normalized switch
         {
-            LanguageMirroringService.RussianLocale => "🏠 Профили пациентов домохозяйства:",
-            LanguageMirroringService.CzechLocale => "🏠 Profily pacientů v domácnosti:",
-            _ => "🏠 Household Patient Profiles:",
+            LanguageMirroringService.RussianLocale => "Профили пациентов домохозяйства:",
+            LanguageMirroringService.CzechLocale => "Profily pacientů v domácnosti:",
+            _ => "Household Patient Profiles:",
         });
 
         foreach (PatientProfile p in patients)
         {
-            ExactClinicalAge age = ExactClinicalAge.FromBirthDate(p.DateOfBirth, nowUtc);
             TopicPatientRouteRecord? clinicalRoute = routes.FirstOrDefault(
                 r => r.PatientId == p.PatientId && r.TopicPurpose == TopicPurpose.Clinical && r.RouteStatus == TopicRouteStatus.Active);
             TopicPatientRouteRecord? trainerRoute = routes.FirstOrDefault(
                 r => r.PatientId == p.PatientId && r.TopicPurpose == TopicPurpose.PersonalTrainer && r.RouteStatus == TopicRouteStatus.Active);
 
             string clinicalRef = clinicalRoute is null ? "unbound" : $"#{clinicalRoute.MessageThreadId.ToString(CultureInfo.InvariantCulture)}";
-            string trainerRef = trainerRoute is null ? "—" : $"#{trainerRoute.MessageThreadId.ToString(CultureInfo.InvariantCulture)}";
-            sb.AppendLine(
-                CultureInfo.InvariantCulture,
-                $"• {p.DisplayName} ({p.Relationship} · {age.Years}y · {age.Mode}) — Clinical: {clinicalRef} | Trainer: {trainerRef}");
+            string trainerRef = trainerRoute is null ? "none" : $"#{trainerRoute.MessageThreadId.ToString(CultureInfo.InvariantCulture)}";
+            if (!p.IsDemographicsConfirmed)
+            {
+                sb.AppendLine(
+                    CultureInfo.InvariantCulture,
+                    $"- {p.DisplayName} ({p.Relationship}, demographics pending) — Clinical: {clinicalRef} | Trainer: {trainerRef}");
+            }
+            else
+            {
+                ExactClinicalAge age = p.GetAgeAt(DateOnly.FromDateTime(nowUtc.UtcDateTime));
+                sb.AppendLine(
+                    CultureInfo.InvariantCulture,
+                    $"- {p.DisplayName} ({p.Relationship}, {age.Years}y, {age.Mode}) — Clinical: {clinicalRef} | Trainer: {trainerRef}");
+            }
         }
 
         string addLabel = normalized switch
         {
-            LanguageMirroringService.RussianLocale => "➕ Добавить иждивенца",
-            LanguageMirroringService.CzechLocale => "➕ Přidat člena domácnosti",
-            _ => "➕ Add Dependant",
+            LanguageMirroringService.RussianLocale => "Добавить члена семьи",
+            LanguageMirroringService.CzechLocale => "Přidat člena rodiny",
+            _ => "Add Family Member",
         };
 
         _ = await _transport.SendTextMessageAsync(
@@ -1029,15 +958,20 @@ internal sealed partial class BotUpdateDispatcher
         CancellationToken ct)
     {
         ExactClinicalAge age = patient.GetCurrentAge(_timeProvider);
+        bool confirmedPediatric = patient.IsDemographicsConfirmed && age.IsPediatric;
         string header = BotLocalizedTextCatalog.FormatPatientContextHeader(locale, patient, age, purpose);
         string allergies = patient.KnownAllergies.Count == 0 ? "NKDA" : string.Join(", ", patient.KnownAllergies);
         string disclaimer = purpose == TopicPurpose.PersonalTrainer
-            ? SafetyDisclaimers.GetPersonalTrainerDisclaimer(locale, age.IsPediatric)
-            : SafetyDisclaimers.GetClinicalDisclaimer(locale, age.IsPediatric);
+            ? SafetyDisclaimers.GetPersonalTrainerDisclaimer(locale, confirmedPediatric)
+            : SafetyDisclaimers.GetClinicalDisclaimer(locale, confirmedPediatric);
+
+        string demographicsLines = patient.IsDemographicsConfirmed
+            ? string.Create(CultureInfo.InvariantCulture, $"DOB: {patient.DateOfBirth:yyyy-MM-dd} ({age.Years}y)\nSex at Birth: {patient.SexAtBirth}\nMode: {age.Mode}")
+            : "Demographics: Not yet confirmed (share in chat or upload a clinical report)";
 
         string body = string.Create(
             CultureInfo.InvariantCulture,
-            $"{header}\nDOB: {patient.DateOfBirth:yyyy-MM-dd} ({age.Years}y)\nSex at Birth: {patient.SexAtBirth}\nMode: {age.Mode}\nTopic Purpose: {purpose} (thread #{threadId})\nAllergies: {allergies}\nLanguage: {account.PreferredLanguageTag}\n\n{disclaimer}");
+            $"{header}\n{demographicsLines}\nTopic Purpose: {purpose} (thread #{threadId})\nAllergies: {allergies}\nLanguage: {account.PreferredLanguageTag}\n\n{disclaimer}");
 
         _ = await _transport.SendTextMessageAsync(chatId, threadId, body, ct: ct).ConfigureAwait(false);
     }
@@ -1068,6 +1002,14 @@ internal sealed partial class BotUpdateDispatcher
             .ListHouseholdPatientsAsync(account.UserId, includeArchived: false, ct)
             .ConfigureAwait(false);
 
+        string normalized = LanguageMirroringService.NormalizeLocale(locale);
+        string addLabel = normalized switch
+        {
+            LanguageMirroringService.RussianLocale => "Добавить члена семьи",
+            LanguageMirroringService.CzechLocale => "Přidat člena rodiny",
+            _ => "Add Family Member",
+        };
+
         List<IReadOnlyList<BotInlineButton>> rows = [];
         foreach (PatientProfile candidate in household.Where(static p => p.Relationship != PatientRelationship.Self))
         {
@@ -1077,10 +1019,10 @@ internal sealed partial class BotUpdateDispatcher
                 update.MessageThreadId,
                 candidate.PatientId,
                 nowUtc);
-            rows.Add([new BotInlineButton($"🔗 {candidate.DisplayName}", $"utop:{bindToken}")]);
+            rows.Add([new BotInlineButton($"Bind to {candidate.DisplayName}", $"utop:{bindToken}")]);
         }
 
-        rows.Add([new BotInlineButton("➕ Register New Dependant", "dep:new")]);
+        rows.Add([new BotInlineButton(addLabel, "dep:new")]);
 
         _ = await _transport.SendTextMessageAsync(
             update.ChatId,

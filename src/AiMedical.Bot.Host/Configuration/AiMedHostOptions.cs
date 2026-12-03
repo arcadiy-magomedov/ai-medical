@@ -28,7 +28,17 @@ internal sealed record AiMedHostOptions
     public bool CopilotTelemetryDisabled { get; init; } = true;
 
     /// <summary>
+    /// Gets the optional headless GitHub authentication token resolved from <c>COPILOT_GITHUB_TOKEN</c>, <c>GH_TOKEN</c>, or <c>GITHUB_TOKEN</c>.
+    /// </summary>
+    public string? GitHubToken { get; init; }
+
+    /// <summary>
     /// Gets the empty read-only filesystem jail path under <see cref="DataRoot"/> used by <c>CopilotClientMode.Empty</c>.
     /// </summary>
     public string EmptyJailDirectory => Path.Combine(Path.GetFullPath(DataRoot), "runtime", "empty-jail");
+
+    /// <summary>
+    /// Gets the dedicated owner-only writable state directory under <see cref="DataRoot"/> used by the Copilot runtime.
+    /// </summary>
+    public string CopilotStateDirectory => Path.Combine(Path.GetFullPath(DataRoot), "runtime", "copilot-state");
 }

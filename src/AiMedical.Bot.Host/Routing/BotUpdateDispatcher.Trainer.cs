@@ -1,6 +1,7 @@
 using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
 using System.Text;
+using System.Text.RegularExpressions;
 using AiMedical.Bot.Host.Transport;
 using AiMedical.ClinicalEngine.Training;
 using AiMedical.Domain.Clinical;
@@ -12,6 +13,7 @@ using AiMedical.Harness.Abstractions;
 using AiMedical.Harness.Localization;
 using AiMedical.Harness.Security;
 using AiMedical.Harness.Training;
+using AiMedical.Storage.Migrations;
 using AiMedical.Storage.Repositories;
 using static AiMedical.Bot.Host.Routing.BotSessionStateStore;
 
@@ -19,16 +21,6 @@ namespace AiMedical.Bot.Host.Routing;
 
 internal sealed partial class BotUpdateDispatcher
 {
-    private static readonly string[] _canonicalEquipmentOptions =
-    [
-        "barbell_rack",
-        "dumbbells",
-        "machines_cables",
-        "kettlebells_bands",
-        "bodyweight_pullup",
-        "cardio_erg",
-    ];
-
     private async Task RefuseTrainerTopicUploadAsync(
         BotInboundUpdate update,
         AccountRecord account,
@@ -36,11 +28,6 @@ internal sealed partial class BotUpdateDispatcher
         string detectedLocale,
         CancellationToken ct)
     {
-        if (update.MessageId is int refusedUploadMessageId)
-        {
-            await _transport.DeleteMessageIfPossibleAsync(update.ChatId, refusedUploadMessageId, ct).ConfigureAwait(false);
-        }
-
         TopicPatientRouteRecord? clinicalRoute = await _controlPlane
             .GetTopicRouteByPatientAndPurposeAsync(account.UserId, trainerRoute.PatientId, TopicPurpose.Clinical, ct)
             .ConfigureAwait(false);
@@ -49,6 +36,9 @@ internal sealed partial class BotUpdateDispatcher
         string userVaultDb = _connectionFactory.KeyManager.GetUserMedicalDatabasePath(account.UserId);
         if (File.Exists(userVaultDb))
         {
+            await MedicalVaultSchemaMigrator
+                .ProvisionAndMigrateUserVaultAsync(account.UserId, _connectionFactory, _timeProvider, ct)
+                .ConfigureAwait(false);
             PatientProfile? profile = await _medicalVault
                 .GetPatientByIdAsync(account.UserId, trainerRoute.PatientId, ct)
                 .ConfigureAwait(false);
@@ -128,7 +118,7 @@ internal sealed partial class BotUpdateDispatcher
             chatId: chatId,
             messageThreadId: trainerThreadId,
             text: statusCard,
-            inlineKeyboard: [[new BotInlineButton(SetGoalButtonLabel(detectedLocale), "tgoal:start")]],
+            inlineKeyboard: null,
             protectContent: true,
             ct: ct).ConfigureAwait(false);
 
@@ -175,14 +165,6 @@ internal sealed partial class BotUpdateDispatcher
         return (trainerThreadId, true);
     }
 
-    private static string SetGoalButtonLabel(string locale) =>
-        LanguageMirroringService.NormalizeLocale(locale) switch
-        {
-            LanguageMirroringService.RussianLocale => "🎯 Задать цель тренировок (/trainer goal)",
-            LanguageMirroringService.CzechLocale => "🎯 Nastavit tréninkový cíl (/trainer goal)",
-            _ => "🎯 Set Training Goal (/trainer goal)",
-        };
-
     private Task<int> SendTrainerTopicPointerReplyAsync(
         long chatId,
         int originThreadId,
@@ -194,9 +176,9 @@ internal sealed partial class BotUpdateDispatcher
         string threadNum = trainerThreadId.ToString(CultureInfo.InvariantCulture);
         string pointer = LanguageMirroringService.NormalizeLocale(locale) switch
         {
-            LanguageMirroringService.RussianLocale => $"🏋️ Тема Персонального тренера активна: «{topicTitle}» (#{threadNum}).",
-            LanguageMirroringService.CzechLocale => $"🏋️ Téma Osobního trenéra je aktivní: „{topicTitle}“ (#{threadNum}).",
-            _ => $"🏋️ Personal Trainer Topic ready: \"{topicTitle}\" (#{threadNum}).",
+            LanguageMirroringService.RussianLocale => $"Тема Персонального тренера активна: \"{topicTitle}\" (#{threadNum}).",
+            LanguageMirroringService.CzechLocale => $"Téma Osobního trenéra je aktivní: \"{topicTitle}\" (#{threadNum}).",
+            _ => $"Personal Trainer thread ready: \"{topicTitle}\" (#{threadNum}).",
         };
         return _transport.SendTextMessageAsync(chatId, originThreadId, pointer, ct: ct);
     }
@@ -214,12 +196,13 @@ internal sealed partial class BotUpdateDispatcher
         CancellationToken ct)
     {
         ExactClinicalAge currentAge = activePatient.GetCurrentAge(_timeProvider);
+        ClinicalMode modeSnapshot = activePatient.IsDemographicsConfirmed ? currentAge.Mode : ClinicalMode.Adult;
         _ = await _medicalVault.UpsertCopilotSessionForPurposeAsync(
             account.UserId,
             activePatient.PatientId,
             TopicPurpose.PersonalTrainer,
             $"trainer:{UuidV7.FormatCanonical(activePatient.PatientId)}",
-            currentAge.Mode,
+            modeSnapshot,
             detectedLocale,
             nowUtc,
             ct).ConfigureAwait(false);
@@ -234,14 +217,14 @@ internal sealed partial class BotUpdateDispatcher
         if (StartsWithCommand(trimmedText, "/trainer"))
         {
             string subArgs = ExtractCommandArguments(trimmedText, "/trainer");
-            await DispatchTrainerSlashSubcommandAsync(update, senderUserId, account, activePatient, trainerScope, subArgs, detectedLocale, nowUtc, ct)
+            await DispatchTrainerSlashSubcommandAsync(update, senderUserId, account, activePatient, currentAge, trainerRoute, trainerScope, subArgs, detectedLocale, nowUtc, ct)
                 .ConfigureAwait(false);
             return;
         }
 
         if (!string.IsNullOrWhiteSpace(trimmedText))
         {
-            await ExecuteTrainerFreeTextTurnAsync(update, senderUserId, account, activePatient, currentAge, trainerRoute, trainerScope, trimmedText, detectedLocale, nowUtc, ct)
+            await ExecuteTrainerFreeTextTurnAsync(update, senderUserId, account, activePatient, currentAge, trainerRoute, trainerScope, trimmedText, forceOrchestratorTurn: false, detectedLocale, nowUtc, ct)
                 .ConfigureAwait(false);
         }
     }
@@ -256,36 +239,43 @@ internal sealed partial class BotUpdateDispatcher
         TopicPatientRouteRecord trainerRoute,
         SqliteTrainerPatientScope trainerScope,
         string trimmedText,
+        bool forceOrchestratorTurn,
         string detectedLocale,
         DateTimeOffset nowUtc,
         CancellationToken ct)
     {
-        IReadOnlySet<string> knownPatientNames = await ResolveKnownPatientNamesAsync(account.UserId, activePatient, ct)
-            .ConfigureAwait(false);
-
-        if (!ExertionalRedFlagDetector.Detect(trimmedText).IsTriggered && WorkoutFeedbackParser.Parse(trimmedText).IsSuccess)
+        TypingIndicatorLease typing = await StartTypingPulseAsync(update.ChatId, trainerRoute.MessageThreadId, ct).ConfigureAwait(false);
+        await using (typing.ConfigureAwait(false))
         {
-            WorkoutLogSummaryDto? logged = await _trainerOrchestrator
-                .LogWorkoutFeedbackAsync(trainerScope, trimmedText, routineId: null, knownPatientNames, ct)
+            IReadOnlySet<string> knownPatientNames = await ResolveKnownPatientNamesAsync(account.UserId, activePatient, ct)
                 .ConfigureAwait(false);
 
-            if (logged is not null)
+            if (!forceOrchestratorTurn
+                && !ExertionalRedFlagDetector.Detect(trimmedText).IsTriggered
+                && ShouldUseDeterministicWorkoutLogFastPath(trimmedText))
             {
-                await SendLoggedWorkoutConfirmationCardAsync(account, activePatient, update.ChatId, trainerRoute.MessageThreadId, logged, detectedLocale, nowUtc, ct)
+                WorkoutLogSummaryDto? logged = await _trainerOrchestrator
+                    .LogWorkoutFeedbackAsync(trainerScope, trimmedText, routineId: null, knownPatientNames, ct)
                     .ConfigureAwait(false);
-                return;
+
+                if (logged is not null)
+                {
+                    await SendLoggedWorkoutConfirmationCardAsync(account, activePatient, update.ChatId, trainerRoute.MessageThreadId, logged, detectedLocale, nowUtc, ct)
+                        .ConfigureAwait(false);
+                    return;
+                }
             }
+
+            string headerLine = BotLocalizedTextCatalog.FormatPatientContextHeader(detectedLocale, activePatient, currentAge, TopicPurpose.PersonalTrainer);
+            IElicitationBridge elicitationBridge = _elicitationCoordinator.CreateScopedBridge(_transport, update.ChatId, trainerRoute.MessageThreadId, senderUserId, headerLine);
+
+            PersonalTrainerTurnResultDto turnResult = await _trainerOrchestrator
+                .ExecuteTurnAsync(trainerScope, trimmedText, elicitationBridge, knownPatientNames, ct)
+                .ConfigureAwait(false);
+
+            await SendPersonalTrainerTurnResultAsync(account, activePatient, currentAge, update.ChatId, trainerRoute.MessageThreadId, turnResult, detectedLocale, nowUtc, ct)
+                .ConfigureAwait(false);
         }
-
-        string headerLine = BotLocalizedTextCatalog.FormatPatientContextHeader(detectedLocale, activePatient, currentAge, TopicPurpose.PersonalTrainer);
-        IElicitationBridge elicitationBridge = _elicitationCoordinator.CreateScopedBridge(_transport, update.ChatId, trainerRoute.MessageThreadId, senderUserId, headerLine);
-
-        PersonalTrainerTurnResultDto turnResult = await _trainerOrchestrator
-            .ExecuteTurnAsync(trainerScope, trimmedText, elicitationBridge, knownPatientNames, ct)
-            .ConfigureAwait(false);
-
-        await SendPersonalTrainerTurnResultAsync(account, activePatient, currentAge, update.ChatId, trainerRoute.MessageThreadId, turnResult, detectedLocale, nowUtc, ct)
-            .ConfigureAwait(false);
     }
 
     [SuppressMessage("Major Code Smell", "S107:Methods should not have too many parameters", Justification = "Internal /trainer subcommand router.")]
@@ -294,22 +284,17 @@ internal sealed partial class BotUpdateDispatcher
         long senderUserId,
         AccountRecord account,
         PatientProfile activePatient,
+        ExactClinicalAge currentAge,
+        TopicPatientRouteRecord trainerRoute,
         SqliteTrainerPatientScope trainerScope,
         string subArgs,
         string detectedLocale,
         DateTimeOffset nowUtc,
         CancellationToken ct)
     {
-        if (subArgs.StartsWith("goal", StringComparison.OrdinalIgnoreCase))
+        if (string.Equals(subArgs, "start", StringComparison.OrdinalIgnoreCase))
         {
-            await HandleTrainerGoalSubcommandAsync(update, activePatient, trainerScope, subArgs, detectedLocale, nowUtc, ct).ConfigureAwait(false);
-            return;
-        }
-
-        if (subArgs.StartsWith("routine", StringComparison.OrdinalIgnoreCase))
-        {
-            await HandleTrainerRoutineSubcommandAsync(update, senderUserId, account, activePatient, trainerScope, subArgs, detectedLocale, nowUtc, ct)
-                .ConfigureAwait(false);
+            await HandleTrainerStartCommandAsync(update, account, activePatient, detectedLocale, nowUtc, ct).ConfigureAwait(false);
             return;
         }
 
@@ -321,55 +306,59 @@ internal sealed partial class BotUpdateDispatcher
             return;
         }
 
-        await HandleTrainerStartCommandAsync(update, account, activePatient, detectedLocale, nowUtc, ct).ConfigureAwait(false);
+        string naturalPrompt = BuildNaturalTrainerSlashPrompt(subArgs, detectedLocale);
+        await ExecuteTrainerFreeTextTurnAsync(
+            update,
+            senderUserId,
+            account,
+            activePatient,
+            currentAge,
+            trainerRoute,
+            trainerScope,
+            naturalPrompt,
+            forceOrchestratorTurn: true,
+            detectedLocale,
+            nowUtc,
+            ct).ConfigureAwait(false);
     }
 
-    private async Task HandleTrainerGoalSubcommandAsync(
-        BotInboundUpdate update,
-        PatientProfile activePatient,
-        SqliteTrainerPatientScope trainerScope,
-        string subArgs,
-        string detectedLocale,
-        DateTimeOffset nowUtc,
-        CancellationToken ct)
+    private static string BuildNaturalTrainerSlashPrompt(string subArgs, string locale)
     {
-        string goalRest = subArgs.Length == 4 ? string.Empty : subArgs[4..].Trim();
-        if (TryParseInlineTrainerGoalRequest(goalRest, nowUtc, out SetTrainingGoalRequestDto? inlineReq) && inlineReq is not null)
+        if (string.IsNullOrWhiteSpace(subArgs))
         {
-            TrainingGoalDto savedGoal = await SetGoalViaOrchestratorOrScopeAsync(activePatient, trainerScope, inlineReq, ct).ConfigureAwait(false);
-            await SendTrainerGoalSavedCardAsync(update.ChatId, update.MessageThreadId, activePatient, savedGoal, detectedLocale, ct).ConfigureAwait(false);
-            return;
+            return LanguageMirroringService.NormalizeLocale(locale) switch
+            {
+                LanguageMirroringService.RussianLocale => "Проанализируй мой текущий тренировочный профиль, цели и дневник, и предложи следующие шаги.",
+                LanguageMirroringService.CzechLocale => "Zhodnoť můj aktuální tréninkový profil, cíle a deník a navrhni další postup.",
+                _ => "Review my current training profile, active goal, and training diary, and advise on the next steps.",
+            };
         }
 
-        TrainerGoalWizardState wizard = _stateStore.StartTrainerGoalWizard(update.ChatId, update.MessageThreadId);
-        await PromptTrainerGoalWizardStepAsync(update.ChatId, update.MessageThreadId, wizard, detectedLocale, messageIdToEdit: null, ct).ConfigureAwait(false);
-    }
+        if (subArgs.StartsWith("routine", StringComparison.OrdinalIgnoreCase))
+        {
+            string routineRest = subArgs.Length > 7 ? subArgs[7..].Trim() : string.Empty;
+            return string.IsNullOrWhiteSpace(routineRest)
+                ? BuildDefaultRoutinePrompt(locale)
+                : routineRest;
+        }
 
-    [SuppressMessage("Major Code Smell", "S107:Methods should not have too many parameters", Justification = "Internal /trainer routine orchestrator invoker.")]
-    private async Task HandleTrainerRoutineSubcommandAsync(
-        BotInboundUpdate update,
-        long senderUserId,
-        AccountRecord account,
-        PatientProfile activePatient,
-        SqliteTrainerPatientScope trainerScope,
-        string subArgs,
-        string detectedLocale,
-        DateTimeOffset nowUtc,
-        CancellationToken ct)
-    {
-        ExactClinicalAge currentAge = activePatient.GetCurrentAge(_timeProvider);
-        string headerLine = BotLocalizedTextCatalog.FormatPatientContextHeader(detectedLocale, activePatient, currentAge, TopicPurpose.PersonalTrainer);
-        IElicitationBridge elicitationBridge = _elicitationCoordinator.CreateScopedBridge(_transport, update.ChatId, update.MessageThreadId, senderUserId, headerLine);
-        IReadOnlySet<string> knownPatientNames = await ResolveKnownPatientNamesAsync(account.UserId, activePatient, ct)
-            .ConfigureAwait(false);
+        if (subArgs.StartsWith("goal", StringComparison.OrdinalIgnoreCase))
+        {
+            string goalRest = subArgs.Length > 4 ? subArgs[4..].Trim() : string.Empty;
+            if (!string.IsNullOrWhiteSpace(goalRest))
+            {
+                return $"Set or update my training goal: {goalRest}";
+            }
 
-        string routinePrompt = subArgs.Length > 7 ? subArgs[7..].Trim() : BuildDefaultRoutinePrompt(detectedLocale);
-        PersonalTrainerTurnResultDto routineResult = await _trainerOrchestrator
-            .ExecuteTurnAsync(trainerScope, routinePrompt, elicitationBridge, knownPatientNames, ct)
-            .ConfigureAwait(false);
+            return LanguageMirroringService.NormalizeLocale(locale) switch
+            {
+                LanguageMirroringService.RussianLocale => "Помоги сформулировать и сохранить цель тренировок, график в неделю и доступный инвентарь.",
+                LanguageMirroringService.CzechLocale => "Pomoz mi nastavit a uložit tréninkový cíl, týdenní rozvrh a dostupné vybavení.",
+                _ => "Help me define and save my training goal, weekly schedule, session duration, and available equipment.",
+            };
+        }
 
-        await SendPersonalTrainerTurnResultAsync(account, activePatient, currentAge, update.ChatId, update.MessageThreadId, routineResult, detectedLocale, nowUtc, ct)
-            .ConfigureAwait(false);
+        return subArgs;
     }
 
     private async Task HandleTrainerCallbackAsync(
@@ -399,12 +388,6 @@ internal sealed partial class BotUpdateDispatcher
             return;
         }
 
-        if (data.StartsWith("tgoal:", StringComparison.Ordinal))
-        {
-            await HandleTrainerGoalCallbackAsync(update, account, patient, route, data, locale, nowUtc, ct).ConfigureAwait(false);
-            return;
-        }
-
         if (data.StartsWith("wset:", StringComparison.Ordinal))
         {
             await HandleWorkoutSetInlineCallbackAsync(update, account, data, locale, nowUtc, ct).ConfigureAwait(false);
@@ -417,240 +400,6 @@ internal sealed partial class BotUpdateDispatcher
             await RenderAndSendTrainerProgressChartAsync(account, patient, update.ChatId, route.MessageThreadId, exerciseSlug, locale, nowUtc, ct)
                 .ConfigureAwait(false);
         }
-    }
-
-    [SuppressMessage("Major Code Smell", "S107:Methods should not have too many parameters", Justification = "Internal trainer goal callback dispatcher.")]
-    private async Task HandleTrainerGoalCallbackAsync(
-        BotInboundUpdate update,
-        AccountRecord account,
-        PatientProfile patient,
-        TopicPatientRouteRecord route,
-        string data,
-        string locale,
-        DateTimeOffset nowUtc,
-        CancellationToken ct)
-    {
-        _ = patient;
-        if (string.Equals(data, "tgoal:start", StringComparison.Ordinal))
-        {
-            TrainerGoalWizardState started = _stateStore.StartTrainerGoalWizard(update.ChatId, route.MessageThreadId);
-            await PromptTrainerGoalWizardStepAsync(update.ChatId, route.MessageThreadId, started, locale, messageIdToEdit: null, ct).ConfigureAwait(false);
-            return;
-        }
-
-        TrainerGoalWizardState? wizard = _stateStore.TryGetTrainerGoalWizard(update.ChatId, route.MessageThreadId);
-        string[] parts = data.Split(':', StringSplitOptions.RemoveEmptyEntries);
-        if (wizard is null || parts.Length < 3)
-        {
-            return;
-        }
-
-        if (string.Equals(parts[1], "defsum", StringComparison.Ordinal))
-        {
-            string defaultSummary = BotLocalizedTextCatalog.GoalDisplayLabel(locale, wizard.GoalType ?? TrainingGoalType.GeneralFitness);
-            await CompleteTrainerGoalWizardWithSummaryAsync(update, account, wizard, locale, defaultSummary, nowUtc, ct).ConfigureAwait(false);
-            return;
-        }
-
-        if (ApplyTrainerGoalStepMutation(wizard, parts[1], parts[2]))
-        {
-            await PromptTrainerGoalWizardStepAsync(update.ChatId, route.MessageThreadId, wizard, locale, update.MessageId, ct).ConfigureAwait(false);
-        }
-    }
-
-    private static bool ApplyTrainerGoalStepMutation(TrainerGoalWizardState wizard, string stepKey, string valueToken)
-    {
-        switch (stepKey)
-        {
-            case "type" when int.TryParse(valueToken, NumberStyles.None, CultureInfo.InvariantCulture, out int enumVal)
-                             && Enum.IsDefined((TrainingGoalType)enumVal):
-                wizard.GoalType = (TrainingGoalType)enumVal;
-                return true;
-
-            case "days" when int.TryParse(valueToken, NumberStyles.None, CultureInfo.InvariantCulture, out int days)
-                             && days is >= 1 and <= 7:
-                wizard.DaysPerWeek = days;
-                return true;
-
-            case "mins" when int.TryParse(valueToken, NumberStyles.None, CultureInfo.InvariantCulture, out int mins)
-                             && mins is >= 15 and <= 240:
-                wizard.SessionMinutes = mins;
-                return true;
-
-            case "eq" when int.TryParse(valueToken, NumberStyles.None, CultureInfo.InvariantCulture, out int eqIdx)
-                           && eqIdx >= 0
-                           && eqIdx < _canonicalEquipmentOptions.Length:
-                string item = _canonicalEquipmentOptions[eqIdx];
-                if (!wizard.SelectedEquipment.Remove(item))
-                {
-                    wizard.SelectedEquipment.Add(item);
-                }
-
-                return true;
-
-            case "eqok":
-                if (wizard.SelectedEquipment.Count == 0)
-                {
-                    wizard.SelectedEquipment.Add("bodyweight_pullup");
-                }
-
-                wizard.EquipmentConfirmed = true;
-                return true;
-
-            default:
-                return false;
-        }
-    }
-
-    private async Task PromptTrainerGoalWizardStepAsync(
-        long chatId,
-        int threadId,
-        TrainerGoalWizardState wizard,
-        string locale,
-        int? messageIdToEdit,
-        CancellationToken ct)
-    {
-        string normalized = LanguageMirroringService.NormalizeLocale(locale);
-        (string text, List<IReadOnlyList<BotInlineButton>> rows) = BuildTrainerGoalWizardPrompt(wizard, normalized);
-
-        if (messageIdToEdit.HasValue)
-        {
-            await _transport.EditMessageTextAsync(chatId, messageIdToEdit.Value, text, rows, ct).ConfigureAwait(false);
-            return;
-        }
-
-        _ = await _transport.SendTextMessageAsync(chatId, threadId, text, rows, protectContent: true, ct: ct).ConfigureAwait(false);
-    }
-
-    private static (string Text, List<IReadOnlyList<BotInlineButton>> Rows) BuildTrainerGoalWizardPrompt(
-        TrainerGoalWizardState wizard,
-        string normalized)
-    {
-        if (!wizard.GoalType.HasValue)
-        {
-            List<IReadOnlyList<BotInlineButton>> typeRows = Enum.GetValues<TrainingGoalType>()
-                .Select(gt => (IReadOnlyList<BotInlineButton>)[new BotInlineButton(BotLocalizedTextCatalog.GoalDisplayLabel(normalized, gt), $"tgoal:type:{((int)gt).ToString(CultureInfo.InvariantCulture)}")])
-                .ToList();
-            return ("🎯 Step 1/5 — Select primary training goal:", typeRows);
-        }
-
-        if (!wizard.DaysPerWeek.HasValue)
-        {
-            List<IReadOnlyList<BotInlineButton>> dayRows =
-            [
-                [new BotInlineButton("2d", "tgoal:days:2"), new BotInlineButton("3d", "tgoal:days:3"), new BotInlineButton("4d", "tgoal:days:4"), new BotInlineButton("5d", "tgoal:days:5"), new BotInlineButton("6d", "tgoal:days:6")],
-                [new BotInlineButton("1d", "tgoal:days:1"), new BotInlineButton("7d", "tgoal:days:7")],
-            ];
-            return ("🎯 Step 2/5 — Training days per week:", dayRows);
-        }
-
-        if (!wizard.SessionMinutes.HasValue)
-        {
-            List<IReadOnlyList<BotInlineButton>> minRows =
-            [
-                [new BotInlineButton("30 min", "tgoal:mins:30"), new BotInlineButton("45 min", "tgoal:mins:45"), new BotInlineButton("60 min", "tgoal:mins:60")],
-                [new BotInlineButton("90 min", "tgoal:mins:90"), new BotInlineButton("120 min", "tgoal:mins:120")],
-            ];
-            return ("🎯 Step 3/5 — Session duration (15–240 min):", minRows);
-        }
-
-        if (!wizard.EquipmentConfirmed)
-        {
-            List<IReadOnlyList<BotInlineButton>> eqRows = [];
-            for (int i = 0; i < _canonicalEquipmentOptions.Length; i++)
-            {
-                string eq = _canonicalEquipmentOptions[i];
-                string mark = wizard.SelectedEquipment.Contains(eq) ? "☑️" : "⬜";
-                eqRows.Add([new BotInlineButton($"{mark} {eq}", $"tgoal:eq:{i.ToString(CultureInfo.InvariantCulture)}")]);
-            }
-
-            eqRows.Add([new BotInlineButton("✔️ Confirm Equipment", "tgoal:eqok:1")]);
-            return ("🎯 Step 4/5 — Select equipment and tap Confirm:", eqRows);
-        }
-
-        return ("🎯 Step 5/5 — Reply with target summary notes or tap default:", [[new BotInlineButton("⏭ Use Default Summary", "tgoal:defsum:1")]]);
-    }
-
-    private async Task CompleteTrainerGoalWizardWithSummaryAsync(
-        BotInboundUpdate update,
-        AccountRecord account,
-        TrainerGoalWizardState wizard,
-        string locale,
-        string summaryText,
-        DateTimeOffset nowUtc,
-        CancellationToken ct)
-    {
-        TopicPatientRouteRecord? route = await _controlPlane
-            .ResolveActiveTopicRouteAsync(update.ChatId, update.MessageThreadId, ct)
-            .ConfigureAwait(false);
-        if (route is null || route.UserId != account.UserId || route.TopicPurpose != TopicPurpose.PersonalTrainer)
-        {
-            return;
-        }
-
-        PatientProfile? patient = await _medicalVault.GetPatientByIdAsync(account.UserId, route.PatientId, ct).ConfigureAwait(false);
-        if (patient is null)
-        {
-            return;
-        }
-
-        _stateStore.ClearTrainerGoalWizard(update.ChatId, update.MessageThreadId);
-
-        SqliteTrainerPatientScope trainerScope = CreateTrainerScope(
-            account.UserId,
-            patient,
-            update.ChatId,
-            route.MessageThreadId,
-            locale);
-
-        string cleanSummary = summaryText.Length > 500 ? summaryText[..500] : summaryText;
-        SetTrainingGoalRequestDto request = new(
-            GoalType: wizard.GoalType ?? TrainingGoalType.GeneralFitness,
-            TargetSummary: cleanSummary,
-            TargetWeightKg: null,
-            DaysPerWeek: wizard.DaysPerWeek ?? 3,
-            SessionMinutes: wizard.SessionMinutes ?? 60,
-            AvailableEquipment: wizard.SelectedEquipment.Count > 0 ? wizard.SelectedEquipment.OrderBy(static s => s, StringComparer.Ordinal).ToArray() : ["bodyweight_pullup"],
-            RequestedAtUtc: nowUtc);
-
-        TrainingGoalDto savedGoal = await SetGoalViaOrchestratorOrScopeAsync(patient, trainerScope, request, ct).ConfigureAwait(false);
-        await SendTrainerGoalSavedCardAsync(update.ChatId, route.MessageThreadId, patient, savedGoal, locale, ct).ConfigureAwait(false);
-    }
-
-    private async Task<TrainingGoalDto> SetGoalViaOrchestratorOrScopeAsync(
-        PatientProfile activePatient,
-        SqliteTrainerPatientScope trainerScope,
-        SetTrainingGoalRequestDto request,
-        CancellationToken ct)
-    {
-        IReadOnlySet<string> knownPatientNames = await ResolveKnownPatientNamesAsync(
-            trainerScope.ExecutionScope.UserId,
-            activePatient,
-            ct).ConfigureAwait(false);
-        TrainingGoalDto? viaOrchestrator = await _trainerOrchestrator
-            .SetTrainingGoalAsync(trainerScope, request, knownPatientNames, ct)
-            .ConfigureAwait(false);
-        return viaOrchestrator ?? await trainerScope.SetTrainingGoalAsync(request, ct).ConfigureAwait(false);
-    }
-
-    private async Task SendTrainerGoalSavedCardAsync(
-        long chatId,
-        int threadId,
-        PatientProfile patient,
-        TrainingGoalDto goal,
-        string locale,
-        CancellationToken ct)
-    {
-        ExactClinicalAge age = patient.GetCurrentAge(_timeProvider);
-        string normalized = LanguageMirroringService.NormalizeLocale(locale);
-        string disclaimer = SafetyDisclaimers.GetPersonalTrainerDisclaimer(normalized, age.IsPediatric);
-        string equipment = goal.AvailableEquipment.Count == 0 ? "bodyweight" : string.Join(", ", goal.AvailableEquipment);
-
-        string card = string.Create(
-            CultureInfo.InvariantCulture,
-            $"✅ {patient.DisplayName} · Training Goal Saved\n• Goal: {BotLocalizedTextCatalog.GoalDisplayLabel(normalized, goal.GoalType)}\n• Schedule: {goal.DaysPerWeek}d/week × {goal.SessionMinutes} min\n• Equipment: {equipment}\n• Summary: {goal.TargetSummary}\n\nNext: send /trainer routine to generate your diary-grounded routine.\n\n{disclaimer}");
-
-        _ = await _transport.SendTextMessageAsync(chatId, threadId, card, protectContent: true, ct: ct).ConfigureAwait(false);
     }
 
     [SuppressMessage("Major Code Smell", "S107:Methods should not have too many parameters", Justification = "Internal workout log confirmation card sender registering [Edit Set] and [Flag Pain] buttons.")]
@@ -693,6 +442,7 @@ internal sealed partial class BotUpdateDispatcher
         WorkoutLogSummaryDto logged,
         string normalizedLocale)
     {
+        bool confirmedPediatric = patient.IsDemographicsConfirmed && age.IsPediatric;
         StringBuilder sb = new();
         sb.AppendLine(BotLocalizedTextCatalog.FormatPatientContextHeader(normalizedLocale, patient, age, TopicPurpose.PersonalTrainer));
         if (!string.IsNullOrWhiteSpace(logged.LocalizedSummaryMessage))
@@ -701,16 +451,16 @@ internal sealed partial class BotUpdateDispatcher
         }
         else
         {
-            sb.AppendLine(CultureInfo.InvariantCulture, $"• Session Tonnage: {logged.TotalSessionTonnageKg:0.0} kg");
-            if (logged.TopConsensusE1RmKg is decimal topE1Rm && !age.IsPediatric)
+            sb.AppendLine(CultureInfo.InvariantCulture, $"- Session Tonnage: {logged.TotalSessionTonnageKg:0.0} kg");
+            if (logged.TopConsensusE1RmKg is decimal topE1Rm && !confirmedPediatric)
             {
-                sb.AppendLine(CultureInfo.InvariantCulture, $"• Est. 1RM (e1RM): {topE1Rm:0.0} kg");
+                sb.AppendLine(CultureInfo.InvariantCulture, $"- Est. 1RM (e1RM): {topE1Rm:0.0} kg");
             }
         }
 
         sb.AppendLine();
         sb.Append(string.IsNullOrWhiteSpace(logged.DisclaimerText)
-            ? SafetyDisclaimers.GetPersonalTrainerDisclaimer(normalizedLocale, age.IsPediatric)
+            ? SafetyDisclaimers.GetPersonalTrainerDisclaimer(normalizedLocale, confirmedPediatric)
             : logged.DisclaimerText);
         return sb.ToString();
     }
@@ -759,9 +509,9 @@ internal sealed partial class BotUpdateDispatcher
 
             string editPrompt = normalized switch
             {
-                LanguageMirroringService.RussianLocale => $"✏️ Редактирование подхода ({target.ExerciseDisplayName}): отправьте новые повторения и вес, например `10 82.5` или `10x82.5kg RPE 8`:",
-                LanguageMirroringService.CzechLocale => $"✏️ Úprava série ({target.ExerciseDisplayName}): zadejte nová opakování a váhu, např. `10 82.5` nebo `10x82.5kg RPE 8`:",
-                _ => $"✏️ Edit Set ({target.ExerciseDisplayName}): reply with updated reps and load (e.g., `10 82.5` or `10x82.5kg RPE 8`):",
+                LanguageMirroringService.RussianLocale => $"Изменение подхода ({target.ExerciseDisplayName}): отправьте новые повторения и вес, например `10 82.5` или `10x82.5kg RPE 8`:",
+                LanguageMirroringService.CzechLocale => $"Úprava série ({target.ExerciseDisplayName}): zadejte nová opakování a váhu, např. `10 82.5` nebo `10x82.5kg RPE 8`:",
+                _ => $"Edit Set ({target.ExerciseDisplayName}): reply with updated reps and load (e.g., `10 82.5` or `10x82.5kg RPE 8`):",
             };
             _ = await _transport.SendTextMessageAsync(update.ChatId, update.MessageThreadId, editPrompt, forceReply: true, ct: ct).ConfigureAwait(false);
             return;
@@ -776,9 +526,9 @@ internal sealed partial class BotUpdateDispatcher
 
             string painPrompt = normalized switch
             {
-                LanguageMirroringService.RussianLocale => $"⚠️ Отметка боли ({target.ExerciseDisplayName}): укажите локализацию, выраженность (1–10) и описание (например: `поясница | 5 | тянущая боль в нижней точке`):",
-                LanguageMirroringService.CzechLocale => $"⚠️ Zaznamenání bolesti ({target.ExerciseDisplayName}): uveďte místo, intenzitu (1–10) a poznámku (např. `bedra | 5 | tah ve spodní pozici`):",
-                _ => $"⚠️ Flag Pain ({target.ExerciseDisplayName}): reply with location, severity (1–10), and notes (e.g., `lower back | 5 | tight pull at bottom`):",
+                LanguageMirroringService.RussianLocale => $"Сообщение о боли ({target.ExerciseDisplayName}): укажите локализацию, выраженность (1-10) и описание (например: `поясница | 5 | тянущая боль в нижней точке`):",
+                LanguageMirroringService.CzechLocale => $"Nahlášení bolesti ({target.ExerciseDisplayName}): uveďte místo, intenzitu (1-10) a poznámku (např. `bedra | 5 | tah ve spodní pozici`):",
+                _ => $"Report Pain ({target.ExerciseDisplayName}): reply with location, severity (1-10), and notes (e.g., `lower back | 5 | tight pull at bottom`):",
             };
             _ = await _transport.SendTextMessageAsync(update.ChatId, update.MessageThreadId, painPrompt, forceReply: true, ct: ct).ConfigureAwait(false);
         }
@@ -818,7 +568,8 @@ internal sealed partial class BotUpdateDispatcher
             .ConfigureAwait(false);
         updated ??= await trainerScope.UpdateWorkoutSetAsync(updateRequest, ct).ConfigureAwait(false);
 
-        string updatedCardText = FormatUpdatedSetCardText(target.ExerciseDisplayName, patient.GetCurrentAge(_timeProvider), updated, trimmedText, locale);
+        bool confirmedPediatric = patient.IsDemographicsConfirmed && patient.GetCurrentAge(_timeProvider).IsPediatric;
+        string updatedCardText = FormatUpdatedSetCardText(target.ExerciseDisplayName, confirmedPediatric, updated, trimmedText, locale);
         if (target.ConfirmationMessageId is int cardMsgId)
         {
             await _transport.EditMessageTextAsync(update.ChatId, cardMsgId, updatedCardText, inlineKeyboard: null, ct: ct).ConfigureAwait(false);
@@ -830,25 +581,25 @@ internal sealed partial class BotUpdateDispatcher
 
     private static string FormatUpdatedSetCardText(
         string exerciseDisplayName,
-        ExactClinicalAge age,
+        bool confirmedPediatric,
         WorkoutSetUpdatedDto updated,
         string rawInput,
         string locale)
     {
         string normalized = LanguageMirroringService.NormalizeLocale(locale);
         StringBuilder sb = new();
-        sb.AppendLine(CultureInfo.InvariantCulture, $"✅ {exerciseDisplayName} — Set Updated");
-        sb.AppendLine(CultureInfo.InvariantCulture, $"• {updated.UpdatedSet.Reps} reps @ {(updated.UpdatedSet.LoadKg ?? 0m):0.0} kg | Session Tonnage: {updated.UpdatedSessionTonnageKg:0.0} kg");
+        sb.AppendLine(CultureInfo.InvariantCulture, $"{exerciseDisplayName} — Set Updated");
+        sb.AppendLine(CultureInfo.InvariantCulture, $"- {updated.UpdatedSet.Reps} reps @ {(updated.UpdatedSet.LoadKg ?? 0m):0.0} kg | Session Tonnage: {updated.UpdatedSessionTonnageKg:0.0} kg");
 
-        if (updated.UpdatedSet.EstimatedOneRepMaxKg is decimal updatedE1Rm && !age.IsPediatric)
+        if (updated.UpdatedSet.EstimatedOneRepMaxKg is decimal updatedE1Rm && !confirmedPediatric)
         {
-            sb.AppendLine(CultureInfo.InvariantCulture, $"• Recomputed e1RM: {updatedE1Rm:0.0} kg");
+            sb.AppendLine(CultureInfo.InvariantCulture, $"- Recomputed e1RM: {updatedE1Rm:0.0} kg");
         }
 
         if (updated.UpdatedSet.PainFlag)
         {
             string sevText = updated.UpdatedSet.PainSeverity?.ToString(CultureInfo.InvariantCulture) ?? "?";
-            sb.AppendLine(CultureInfo.InvariantCulture, $"• ⚠️ Pain Flagged: {updated.UpdatedSet.PainLocation ?? "unspecified"} (severity {sevText}/10)");
+            sb.AppendLine(CultureInfo.InvariantCulture, $"- Pain Flagged: {updated.UpdatedSet.PainLocation ?? "unspecified"} (severity {sevText}/10)");
         }
 
         ExertionalRedFlagDetectionResult redFlag = ExertionalRedFlagDetector.Detect(rawInput);
@@ -890,6 +641,7 @@ internal sealed partial class BotUpdateDispatcher
         string locale)
     {
         string normalized = LanguageMirroringService.NormalizeLocale(locale);
+        bool confirmedPediatric = patient.IsDemographicsConfirmed && currentAge.IsPediatric;
         StringBuilder sb = new();
         sb.AppendLine(BotLocalizedTextCatalog.FormatPatientContextHeader(normalized, patient, currentAge, TopicPurpose.PersonalTrainer));
 
@@ -899,7 +651,7 @@ internal sealed partial class BotUpdateDispatcher
             sb.AppendLine(result.VerifiedRoutineProposal?.ExertionalRedFlagEscalationMessage
                 ?? SafetyDisclaimers.GetExertionalStopBanner(normalized, result.ExertionalRedFlags.TriggerCodes));
             sb.AppendLine();
-            sb.Append(SafetyDisclaimers.GetPersonalTrainerDisclaimer(normalized, currentAge.IsPediatric));
+            sb.Append(SafetyDisclaimers.GetPersonalTrainerDisclaimer(normalized, confirmedPediatric));
             return sb.ToString();
         }
 
@@ -916,7 +668,7 @@ internal sealed partial class BotUpdateDispatcher
 
         sb.AppendLine();
         sb.Append(string.IsNullOrWhiteSpace(result.DisclaimerText)
-            ? SafetyDisclaimers.GetPersonalTrainerDisclaimer(normalized, currentAge.IsPediatric)
+            ? SafetyDisclaimers.GetPersonalTrainerDisclaimer(normalized, confirmedPediatric)
             : result.DisclaimerText);
         return sb.ToString();
     }
@@ -924,10 +676,10 @@ internal sealed partial class BotUpdateDispatcher
     private static void AppendVerifiedRoutineProposal(StringBuilder sb, TrainingRoutineProposalDto proposal)
     {
         sb.AppendLine();
-        sb.AppendLine(CultureInfo.InvariantCulture, $"📋 {proposal.Title} ({proposal.AnalyzedSessionCount} diary sessions reviewed)");
+        sb.AppendLine(CultureInfo.InvariantCulture, $"{proposal.Title} ({proposal.AnalyzedSessionCount} diary sessions reviewed)");
         foreach (string constraintNote in proposal.AppliedMedicalConstraintNotes)
         {
-            sb.AppendLine(CultureInfo.InvariantCulture, $"🛡️ {constraintNote}");
+            sb.AppendLine(CultureInfo.InvariantCulture, $"- {constraintNote}");
         }
 
         foreach (PrescribedWorkoutDayDto day in proposal.WorkoutDays)
@@ -938,7 +690,7 @@ internal sealed partial class BotUpdateDispatcher
             {
                 string loadNote = ex.TargetLoadKg is decimal kg ? string.Create(CultureInfo.InvariantCulture, $" @ {kg:0.0} kg") : string.Empty;
                 string rpeNote = ex.TargetRpe is decimal rpe ? string.Create(CultureInfo.InvariantCulture, $" (RPE {rpe:0.0})") : string.Empty;
-                sb.AppendLine(CultureInfo.InvariantCulture, $"• {ex.LocalizedDisplayName}: {ex.Sets} × {ex.TargetRepsMin}–{ex.TargetRepsMax}{loadNote}{rpeNote}");
+                sb.AppendLine(CultureInfo.InvariantCulture, $"- {ex.LocalizedDisplayName}: {ex.Sets} x {ex.TargetRepsMin}-{ex.TargetRepsMax}{loadNote}{rpeNote}");
             }
         }
     }
@@ -954,42 +706,47 @@ internal sealed partial class BotUpdateDispatcher
         DateTimeOffset nowUtc,
         CancellationToken ct)
     {
-        (TrainingDiaryAnalysisDto diaryAnalysis, List<PersistedWorkoutSessionSnapshot> capturedSessions) =
-            await LoadTrainerChartAnalysisAndSnapshotsAsync(account.UserId, patient, chatId, threadId, locale, ct).ConfigureAwait(false);
-
-        ExactClinicalAge age = ExactClinicalAge.FromBirthDate(patient.DateOfBirth, nowUtc);
-        string normalizedLocale = LanguageMirroringService.NormalizeLocale(locale);
-        (string resolvedCode, MovementPattern? pattern, List<TrainingProgressionPointDto> points) = BuildTrainerProgressionPoints(
-            capturedSessions, diaryAnalysis, rawExerciseFilter, age.IsPediatric);
-
-        if (points.Count == 0)
+        TypingIndicatorLease typing = await StartTypingPulseAsync(chatId, threadId, ct).ConfigureAwait(false);
+        await using (typing.ConfigureAwait(false))
         {
-            await SendEmptyTrainerProgressNoticeAsync(chatId, threadId, normalizedLocale, ct).ConfigureAwait(false);
-            return;
+            (TrainingDiaryAnalysisDto diaryAnalysis, List<PersistedWorkoutSessionSnapshot> capturedSessions) =
+                await LoadTrainerChartAnalysisAndSnapshotsAsync(account.UserId, patient, chatId, threadId, locale, ct).ConfigureAwait(false);
+
+            ExactClinicalAge age = patient.GetAgeAt(DateOnly.FromDateTime(nowUtc.UtcDateTime));
+            bool confirmedPediatric = patient.IsDemographicsConfirmed && age.IsPediatric;
+            string normalizedLocale = LanguageMirroringService.NormalizeLocale(locale);
+            (string resolvedCode, MovementPattern? pattern, List<TrainingProgressionPointDto> points) = BuildTrainerProgressionPoints(
+                capturedSessions, diaryAnalysis, rawExerciseFilter, confirmedPediatric);
+
+            if (points.Count == 0)
+            {
+                await SendEmptyTrainerProgressNoticeAsync(chatId, threadId, normalizedLocale, ct).ConfigureAwait(false);
+                return;
+            }
+
+            TrainingProgressionChartSpecDto spec = CreateTrainerChartSpec(patient, age, resolvedCode, pattern, points, normalizedLocale);
+            ReadOnlyMemory<byte> pngBytes = await _trainerChartRenderer.RenderProgressionChartPngAsync(spec, ct).ConfigureAwait(false);
+            List<IReadOnlyList<BotInlineButton>> quickPickRows = BuildTrainerExerciseQuickPicks(diaryAnalysis);
+
+            string disclaimer = SafetyDisclaimers.GetPersonalTrainerDisclaimer(normalizedLocale, confirmedPediatric);
+            string caption = string.Create(
+                CultureInfo.InvariantCulture,
+                $"{patient.DisplayName} — {resolvedCode} ({points.Count} session(s) | 7d Tonnage: {diaryAnalysis.Acute7DayTonnageKg:0.0} kg)\n{disclaimer}");
+            if (caption.Length > 1000)
+            {
+                caption = caption[..1000];
+            }
+
+            _ = await _transport.SendPhotoPngAsync(
+                pngBytes,
+                chatId: chatId,
+                messageThreadId: threadId,
+                fileName: $"trainer-progress-{resolvedCode}.png",
+                caption: caption,
+                inlineKeyboard: quickPickRows.Count > 0 ? quickPickRows : null,
+                protectContent: true,
+                ct: ct).ConfigureAwait(false);
         }
-
-        TrainingProgressionChartSpecDto spec = CreateTrainerChartSpec(patient, age, resolvedCode, pattern, points, normalizedLocale);
-        ReadOnlyMemory<byte> pngBytes = await _trainerChartRenderer.RenderProgressionChartPngAsync(spec, ct).ConfigureAwait(false);
-        List<IReadOnlyList<BotInlineButton>> quickPickRows = BuildTrainerExerciseQuickPicks(diaryAnalysis);
-
-        string disclaimer = SafetyDisclaimers.GetPersonalTrainerDisclaimer(normalizedLocale, age.IsPediatric);
-        string caption = string.Create(
-            CultureInfo.InvariantCulture,
-            $"📈 {patient.DisplayName} · {resolvedCode} ({points.Count} session(s) | 7d Tonnage: {diaryAnalysis.Acute7DayTonnageKg:0.0} kg)\n{disclaimer}");
-        if (caption.Length > 1000)
-        {
-            caption = caption[..1000];
-        }
-
-        _ = await _transport.SendPhotoPngAsync(
-            pngBytes,
-            chatId: chatId,
-            messageThreadId: threadId,
-            fileName: $"trainer-progress-{resolvedCode}.png",
-            caption: caption,
-            inlineKeyboard: quickPickRows.Count > 0 ? quickPickRows : null,
-            protectContent: true,
-            ct: ct).ConfigureAwait(false);
     }
 
     private async Task<(TrainingDiaryAnalysisDto Analysis, List<PersistedWorkoutSessionSnapshot> Snapshots)> LoadTrainerChartAnalysisAndSnapshotsAsync(
@@ -1002,8 +759,15 @@ internal sealed partial class BotUpdateDispatcher
     {
         List<PersistedWorkoutSessionSnapshot> capturedSessions = [];
         TrainerExecutionScope execScope = new(
-            userId, patient.PatientId, patient.Relationship, chatId, threadId,
-            patient.DateOfBirth, patient.SexAtBirth, locale);
+            userId,
+            patient.PatientId,
+            patient.Relationship,
+            chatId,
+            threadId,
+            patient.DateOfBirth,
+            patient.SexAtBirth,
+            locale,
+            isDemographicsConfirmed: patient.IsDemographicsConfirmed);
 
         SqliteTrainerPatientScope chartScope = new(
             execScope,
@@ -1023,9 +787,9 @@ internal sealed partial class BotUpdateDispatcher
     {
         string noData = normalizedLocale switch
         {
-            LanguageMirroringService.RussianLocale => "ℹ️ В дневнике тренировок пока нет записанных сессий для построения графика прогресса.",
-            LanguageMirroringService.CzechLocale => "ℹ️ V tréninkovém deníku zatím nejsou žádné záznamy pro vykreslení grafu.",
-            _ => "ℹ️ No logged workout sessions were found yet to render a progression chart.",
+            LanguageMirroringService.RussianLocale => "В дневнике тренировок пока нет записанных сессий для построения графика прогресса.",
+            LanguageMirroringService.CzechLocale => "V tréninkovém deníku zatím nejsou žádné záznamy pro vykreslení grafu.",
+            _ => "No logged workout sessions were found yet to render a progression chart.",
         };
         return _transport.SendTextMessageAsync(chatId, threadId, noData, ct: ct);
     }
@@ -1038,13 +802,17 @@ internal sealed partial class BotUpdateDispatcher
         List<TrainingProgressionPointDto> points,
         string normalizedLocale)
     {
-        bool suppressOneRm = age.IsPediatric || points.All(static p => !p.EstimatedOneRepMaxKg.HasValue);
+        bool confirmedPediatric = patient.IsDemographicsConfirmed && age.IsPediatric;
+        bool suppressOneRm = confirmedPediatric || points.All(static p => !p.EstimatedOneRepMaxKg.HasValue);
+        string subtitle = patient.IsDemographicsConfirmed
+            ? $"{patient.DisplayName} ({age.Years.ToString(CultureInfo.InvariantCulture)}y, {age.Mode})"
+            : patient.DisplayName;
         string xAxis = string.Equals(normalizedLocale, LanguageMirroringService.RussianLocale, StringComparison.Ordinal) ? "Дата" : "Date";
         return new TrainingProgressionChartSpecDto(
             ExerciseCode: resolvedCode,
             MovementPattern: pattern,
             TitleLocalized: $"Training Progression — {resolvedCode}",
-            SubtitleLocalized: $"{patient.DisplayName} ({age.Years.ToString(CultureInfo.InvariantCulture)}y · {age.Mode})",
+            SubtitleLocalized: subtitle,
             XAxisLabelLocalized: xAxis,
             TonnageYAxisLabelLocalized: "Tonnage (kg)",
             StrengthYAxisLabelLocalized: suppressOneRm ? null : "e1RM (kg)",
@@ -1061,7 +829,7 @@ internal sealed partial class BotUpdateDispatcher
             string callback = $"tprg:{exProg.ExerciseCode}";
             if (Encoding.UTF8.GetByteCount(callback) <= BotInlineButton.MaxCallbackDataBytes)
             {
-                quickPickRows.Add([new BotInlineButton($"📊 {exProg.ExerciseDisplayName}", callback)]);
+                quickPickRows.Add([new BotInlineButton(exProg.ExerciseDisplayName, callback)]);
             }
         }
 
@@ -1166,7 +934,8 @@ internal sealed partial class BotUpdateDispatcher
         decimal acute7d = sessions.Where(s => s.PerformedAtUtc >= cutoff7d).SelectMany(static s => s.Sets).Sum(static s => s.TonnageKg);
         decimal total28d = sessions.Where(s => s.PerformedAtUtc >= asOfUtc.AddDays(-28)).SelectMany(static s => s.Sets).Sum(static s => s.TonnageKg);
         decimal chronicAvg = Math.Round(total28d / 4m, 2, MidpointRounding.AwayFromZero);
-        ExactClinicalAge age = ExactClinicalAge.FromBirthDate(scope.DateOfBirth, asOfUtc);
+        ExactClinicalAge age = scope.ResolveAgeAt(DateOnly.FromDateTime(asOfUtc.UtcDateTime));
+        bool confirmedPediatric = scope.IsDemographicsConfirmed && age.IsPediatric;
 
         List<ExerciseProgressionSummaryDto> exSummaries = sessions
             .SelectMany(static s => s.Sets)
@@ -1184,12 +953,12 @@ internal sealed partial class BotUpdateDispatcher
                     LatestExposureTonnageKg: last.TonnageKg,
                     LatestTopSetLoadKg: last.LoadKg,
                     LatestTopSetReps: last.Reps,
-                    LatestEstimatedOneRepMaxKg: age.IsPediatric ? null : last.EstimatedOneRepMaxKg,
+                    LatestEstimatedOneRepMaxKg: confirmedPediatric ? null : last.EstimatedOneRepMaxKg,
                     PreviousEstimatedOneRepMaxKg: null,
                     EstimatedOneRepMaxDeltaKg: null,
                     MeanWorkingRpe: last.Rpe,
                     HasActivePainFlag: g.Any(static x => x.PainFlag),
-                    GuardCodes: age.IsPediatric ? ["PEDIATRIC_MAX_EFFORT_1RM_FORBIDDEN"] : []);
+                    GuardCodes: confirmedPediatric ? ["PEDIATRIC_MAX_EFFORT_1RM_FORBIDDEN"] : []);
             })
             .ToList();
 
@@ -1236,7 +1005,8 @@ internal sealed partial class BotUpdateDispatcher
             messageThreadId: messageThreadId,
             dateOfBirth: patient.DateOfBirth,
             sexAtBirth: patient.SexAtBirth,
-            detectedTurnLanguage: detectedLocale);
+            detectedTurnLanguage: detectedLocale,
+            isDemographicsConfirmed: patient.IsDemographicsConfirmed);
 
         return new SqliteTrainerPatientScope(execScope, _connectionFactory, _timeProvider);
     }
@@ -1248,29 +1018,33 @@ internal sealed partial class BotUpdateDispatcher
         string locale)
     {
         string normalized = LanguageMirroringService.NormalizeLocale(locale);
+        bool confirmedPediatric = patient.IsDemographicsConfirmed && age.IsPediatric;
         string header = BotLocalizedTextCatalog.FormatPatientContextHeader(normalized, patient, age, TopicPurpose.PersonalTrainer);
-        string disclaimer = SafetyDisclaimers.GetPersonalTrainerDisclaimer(normalized, age.IsPediatric);
+        string disclaimer = SafetyDisclaimers.GetPersonalTrainerDisclaimer(normalized, confirmedPediatric);
 
         string goalSection = activeGoal is null
             ? (normalized switch
             {
-                LanguageMirroringService.RussianLocale => "Цель тренировок ещё не задана. Нажмите кнопку ниже или отправьте /trainer goal.",
-                LanguageMirroringService.CzechLocale => "Tréninkový cíl zatím není nastaven. Klepněte na tlačítko níže nebo odešlete /trainer goal.",
-                _ => "No active training goal set yet. Tap below or send /trainer goal.",
+                LanguageMirroringService.RussianLocale =>
+                    "Опишите в свободной форме ваши цели, желаемое число тренировок в неделю и доступный инвентарь для составления программы, либо записывайте выполненные подходы напрямую (например: \"3x10 румынская тяга 80 кг\").",
+                LanguageMirroringService.CzechLocale =>
+                    "Popište volně své tréninkové cíle, týdenní rozvrh a dostupné vybavení pro sestavení plánu, nebo rovnou zapisujte odcvičené série (např. \"3x10 rumunský mrtvý tah 80 kg\").",
+                _ =>
+                    "Share your training goals, weekly schedule, and available equipment in conversation to build a tailored routine, or log completed sets directly (for example: \"3 sets of 10 reps Romanian deadlift 80 kg\").",
             })
             : string.Create(
                 CultureInfo.InvariantCulture,
-                $"Active Goal: {BotLocalizedTextCatalog.GoalDisplayLabel(normalized, activeGoal.GoalType)} ({activeGoal.DaysPerWeek}d/wk × {activeGoal.SessionMinutes}m — {activeGoal.TargetSummary})");
+                $"Active Goal: {BotLocalizedTextCatalog.GoalDisplayLabel(normalized, activeGoal.GoalType)} ({activeGoal.DaysPerWeek}d/wk x {activeGoal.SessionMinutes}m — {activeGoal.TargetSummary})");
 
-        return $"{header}\n{goalSection}\n\n{disclaimer}";
+        return $"{header}\n\n{goalSection}\n\n{disclaimer}";
     }
 
     private static (string EditLabel, string PainLabel) WorkoutActionLabels(string locale) =>
         LanguageMirroringService.NormalizeLocale(locale) switch
         {
-            LanguageMirroringService.RussianLocale => ("✏️ Изменить подход", "⚠️ Отметить боль"),
-            LanguageMirroringService.CzechLocale => ("✏️ Upravit sérii", "⚠️ Nahlásit bolest"),
-            _ => ("✏️ Edit Set", "⚠️ Flag Pain"),
+            LanguageMirroringService.RussianLocale => ("Изменить подход", "Сообщить о боли"),
+            LanguageMirroringService.CzechLocale => ("Upravit sérii", "Nahlásit bolest"),
+            _ => ("Edit Set", "Report Pain"),
         };
 
     private static string BuildDefaultRoutinePrompt(string locale) =>
@@ -1281,47 +1055,25 @@ internal sealed partial class BotUpdateDispatcher
             _ => "Generate the next safe, diary-grounded workout routine for my active training goal.",
         };
 
-    internal static bool TryParseInlineTrainerGoalRequest(
-        string rawArgs,
-        DateTimeOffset nowUtc,
-        out SetTrainingGoalRequestDto? request)
+    private static bool ShouldUseDeterministicWorkoutLogFastPath(string trimmedText)
     {
-        request = null;
-        if (string.IsNullOrWhiteSpace(rawArgs))
+        if (trimmedText.Contains('?', StringComparison.Ordinal)
+            || ConversationalTrainerCoachingIntentRegex().IsMatch(trimmedText))
         {
             return false;
         }
 
-        string[] tokens = rawArgs.Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-        if (tokens.Length < 3 || !TryParseGoalTypeToken(tokens[0], out TrainingGoalType goalType))
-        {
-            return false;
-        }
-
-        if (!int.TryParse(tokens[1], NumberStyles.None, CultureInfo.InvariantCulture, out int days) || days is < 1 or > 7)
-        {
-            return false;
-        }
-
-        if (!int.TryParse(tokens[2], NumberStyles.None, CultureInfo.InvariantCulture, out int minutes) || minutes is < 15 or > 240)
-        {
-            return false;
-        }
-
-        string summary = tokens.Length > 3
-            ? string.Join(' ', tokens[3..])
-            : $"Target {goalType} ({days.ToString(CultureInfo.InvariantCulture)}d/wk)";
-
-        request = new SetTrainingGoalRequestDto(
-            GoalType: goalType,
-            TargetSummary: summary.Length > 500 ? summary[..500] : summary,
-            TargetWeightKg: null,
-            DaysPerWeek: days,
-            SessionMinutes: minutes,
-            AvailableEquipment: ["barbell_rack", "dumbbells"],
-            RequestedAtUtc: nowUtc);
-        return true;
+        CalculationOutcome<IReadOnlyList<LoggedWorkoutSetInputDto>> parsed = WorkoutFeedbackParser.Parse(trimmedText);
+        return parsed.IsSuccess
+            && parsed.Value is { Count: > 0 } sets
+            && sets.All(static set => set.Reps > 0);
     }
+
+    [GeneratedRegex(
+        @"(?<![\p{L}])(?:goals?|routines?|programs?|schedules?|days?\s+(?:per|a)\s+week|times?\s+(?:per|a)\s+week|per\s+session|hypertrophy|recomposition|please\s+(?:build|write|create|help)|цел[ьиюя]\p{L}*|программ\p{L}*|план\p{L}*|расписан\p{L}*|в\s+неделю|гипертроф\p{L}*|c[ií]l\p{L}*|rozpis\p{L}*|tr[eé]ninkov\p{L}*\s+pl[aá]n|t[yý]dn[eě])(?![\p{L}])",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.ExplicitCapture,
+        matchTimeoutMilliseconds: 500)]
+    private static partial Regex ConversationalTrainerCoachingIntentRegex();
 
     private static string NormalizeAsciiSlug(string input)
     {
@@ -1345,41 +1097,6 @@ internal sealed partial class BotUpdateDispatcher
         }
 
         return new string(chars[..len]);
-    }
-
-    private static bool TryParseGoalTypeToken(string raw, out TrainingGoalType goalType)
-    {
-        string normalized = raw.Trim().ToUpperInvariant().Replace('-', '_');
-        switch (normalized)
-        {
-            case "HYPERTROPHY":
-                goalType = TrainingGoalType.Hypertrophy;
-                return true;
-            case "WEIGHT_GAIN_HYPERTROPHY" or "WEIGHT_GAIN":
-                goalType = TrainingGoalType.WeightGainHypertrophy;
-                return true;
-            case "STRENGTH":
-                goalType = TrainingGoalType.Strength;
-                return true;
-            case "FAT_LOSS":
-                goalType = TrainingGoalType.FatLoss;
-                return true;
-            case "BODY_RECOMPOSITION" or "RECOMP":
-                goalType = TrainingGoalType.BodyRecomposition;
-                return true;
-            case "ENDURANCE":
-                goalType = TrainingGoalType.Endurance;
-                return true;
-            case "REHAB_MOBILITY" or "MOBILITY":
-                goalType = TrainingGoalType.RehabMobility;
-                return true;
-            case "GENERAL_FITNESS" or "FITNESS":
-                goalType = TrainingGoalType.GeneralFitness;
-                return true;
-            default:
-                goalType = default;
-                return false;
-        }
     }
 
     private static UpdateWorkoutSetRequestDto BuildEditSetUpdateRequest(WorkoutSetCallbackTarget target, string rawInput)

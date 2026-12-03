@@ -14,12 +14,19 @@ namespace AiMedical.Storage.Migrations;
 public static class MedicalVaultSchemaMigrator
 {
     /// <summary>
-    /// Baseline medical vault schema migration version.
+    /// Current medical vault schema migration version (ADR-012).
     /// </summary>
-    public const int CurrentVersion = 1;
+    public const int CurrentVersion = 2;
 
+    private const int BaselineVersion = 1;
     private const string MigrationNameV1 = "0001_medical_vault_and_trainer_strict_baseline";
+    private const string MigrationNameV2 = "0002_conversational_demographics_and_doc_text";
     private const string GroundingCacheMigrationNameV1 = "0001_grounding_cache_strict_baseline";
+
+    private const string MigrationV2Sql = """
+        ALTER TABLE clinical_documents ADD COLUMN extracted_redacted_text TEXT;
+        ALTER TABLE patients ADD COLUMN demographics_confirmed INTEGER NOT NULL DEFAULT 1 CHECK (demographics_confirmed IN (0, 1));
+        """;
 
     private const string BootstrapSchemaMigrationsSql = """
         CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -767,13 +774,14 @@ public static class MedicalVaultSchemaMigrator
     }
 
     /// <summary>
-    /// Applies all pending medical vault <c>STRICT</c> schema migrations (including <c>grounding_evidence_cache</c> and Personal Trainer tables) idempotently.
+    /// Applies all pending medical vault <c>STRICT</c> schema migrations (including <c>grounding_evidence_cache</c>, Personal Trainer tables,
+    /// conversational demographics confirmation, and redacted clinical document text) idempotently.
     /// </summary>
     /// <param name="connection">Open SQLCipher connection to <c>medical.db</c>.</param>
     /// <param name="timeProvider">Deterministic clock source.</param>
     /// <param name="ct">Cancellation token.</param>
     /// <returns>A task representing the asynchronous migration operation.</returns>
-    public static Task MigrateAsync(
+    public static async Task MigrateAsync(
         SqliteConnection connection,
         TimeProvider timeProvider,
         CancellationToken ct)
@@ -781,12 +789,14 @@ public static class MedicalVaultSchemaMigrator
         ArgumentNullException.ThrowIfNull(connection);
         ArgumentNullException.ThrowIfNull(timeProvider);
 
-        return ApplyMigrationInternalAsync(
+        await ApplyBaselineMigrationInternalAsync(
             connection,
             includeMedicalTables: true,
             MigrationNameV1,
             timeProvider,
-            ct);
+            ct).ConfigureAwait(false);
+
+        await ApplyMigrationV2InternalAsync(connection, timeProvider, ct).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -804,7 +814,7 @@ public static class MedicalVaultSchemaMigrator
         ArgumentNullException.ThrowIfNull(connection);
         ArgumentNullException.ThrowIfNull(timeProvider);
 
-        return ApplyMigrationInternalAsync(
+        return ApplyBaselineMigrationInternalAsync(
             connection,
             includeMedicalTables: false,
             GroundingCacheMigrationNameV1,
@@ -812,7 +822,7 @@ public static class MedicalVaultSchemaMigrator
             ct);
     }
 
-    private static async Task ApplyMigrationInternalAsync(
+    private static async Task ApplyBaselineMigrationInternalAsync(
         SqliteConnection connection,
         bool includeMedicalTables,
         string migrationName,
@@ -830,23 +840,90 @@ public static class MedicalVaultSchemaMigrator
             : GroundingCacheTablesSql;
         string expectedChecksum = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(checksumPayload)));
 
-        if (await IsMigrationAlreadyAppliedAsync(connection, migrationName, expectedChecksum, ct).ConfigureAwait(false))
+        if (await IsMigrationVersionAlreadyAppliedAsync(connection, BaselineVersion, migrationName, expectedChecksum, ct).ConfigureAwait(false))
         {
             return;
         }
 
-        await ExecuteMigrationTransactionAsync(connection, includeMedicalTables, migrationName, expectedChecksum, timeProvider, ct).ConfigureAwait(false);
+        await ExecuteBaselineMigrationTransactionAsync(connection, includeMedicalTables, migrationName, expectedChecksum, timeProvider, ct).ConfigureAwait(false);
     }
 
-    private static async Task<bool> IsMigrationAlreadyAppliedAsync(
+    private static async Task ApplyMigrationV2InternalAsync(
         SqliteConnection connection,
+        TimeProvider timeProvider,
+        CancellationToken ct)
+    {
+        string expectedChecksum = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(MigrationV2Sql)));
+        if (await IsMigrationVersionAlreadyAppliedAsync(connection, CurrentVersion, MigrationNameV2, expectedChecksum, ct).ConfigureAwait(false))
+        {
+            return;
+        }
+
+        System.Data.Common.DbTransaction transaction = await connection.BeginTransactionAsync(ct).ConfigureAwait(false);
+        await using (transaction.ConfigureAwait(false))
+        {
+            SqliteTransaction sqliteTx = (SqliteTransaction)transaction;
+            if (!await TableHasColumnAsync(connection, sqliteTx, "clinical_documents", "extracted_redacted_text", ct).ConfigureAwait(false))
+            {
+                using SqliteCommand alterDocs = connection.CreateCommand();
+                alterDocs.Transaction = sqliteTx;
+                alterDocs.CommandText = "ALTER TABLE clinical_documents ADD COLUMN extracted_redacted_text TEXT;";
+                await alterDocs.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            }
+
+            if (!await TableHasColumnAsync(connection, sqliteTx, "patients", "demographics_confirmed", ct).ConfigureAwait(false))
+            {
+                using SqliteCommand alterPatients = connection.CreateCommand();
+                alterPatients.Transaction = sqliteTx;
+                alterPatients.CommandText = "ALTER TABLE patients ADD COLUMN demographics_confirmed INTEGER NOT NULL DEFAULT 1 CHECK (demographics_confirmed IN (0, 1));";
+                await alterPatients.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            }
+
+            using (SqliteCommand recordCmd = connection.CreateCommand())
+            {
+                recordCmd.Transaction = sqliteTx;
+                recordCmd.CommandText = """
+                    INSERT INTO schema_migrations (version, name, checksum_sha256, applied_at_utc)
+                    VALUES ($version, $name, $checksum, $applied_at);
+                    """;
+                recordCmd.Parameters.AddWithValue("$version", CurrentVersion);
+                recordCmd.Parameters.AddWithValue("$name", MigrationNameV2);
+                recordCmd.Parameters.AddWithValue("$checksum", expectedChecksum);
+                recordCmd.Parameters.AddWithValue("$applied_at", SqliteValueCodec.FormatUtc(timeProvider.GetUtcNow()));
+                await recordCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            }
+
+            await transaction.CommitAsync(ct).ConfigureAwait(false);
+        }
+    }
+
+    private static async Task<bool> TableHasColumnAsync(
+        SqliteConnection connection,
+        SqliteTransaction transaction,
+        string tableName,
+        string columnName,
+        CancellationToken ct)
+    {
+        using SqliteCommand pragmaCmd = connection.CreateCommand();
+        pragmaCmd.Transaction = transaction;
+        pragmaCmd.CommandText = "SELECT 1 FROM pragma_table_info($table_name) WHERE lower(name) = lower($column_name) LIMIT 1;";
+        pragmaCmd.Parameters.AddWithValue("$table_name", tableName);
+        pragmaCmd.Parameters.AddWithValue("$column_name", columnName);
+
+        object? exists = await pragmaCmd.ExecuteScalarAsync(ct).ConfigureAwait(false);
+        return exists is not null and not DBNull;
+    }
+
+    private static async Task<bool> IsMigrationVersionAlreadyAppliedAsync(
+        SqliteConnection connection,
+        int version,
         string migrationName,
         string expectedChecksum,
         CancellationToken ct)
     {
         using SqliteCommand checkCmd = connection.CreateCommand();
         checkCmd.CommandText = "SELECT checksum_sha256 FROM schema_migrations WHERE version = $version;";
-        checkCmd.Parameters.AddWithValue("$version", CurrentVersion);
+        checkCmd.Parameters.AddWithValue("$version", version);
         object? existing = await checkCmd.ExecuteScalarAsync(ct).ConfigureAwait(false);
         if (existing is not string recordedChecksum)
         {
@@ -861,7 +938,7 @@ public static class MedicalVaultSchemaMigrator
         return true;
     }
 
-    private static async Task ExecuteMigrationTransactionAsync(
+    private static async Task ExecuteBaselineMigrationTransactionAsync(
         SqliteConnection connection,
         bool includeMedicalTables,
         string migrationName,
@@ -894,7 +971,7 @@ public static class MedicalVaultSchemaMigrator
                     INSERT INTO schema_migrations (version, name, checksum_sha256, applied_at_utc)
                     VALUES ($version, $name, $checksum, $applied_at);
                     """;
-                recordCmd.Parameters.AddWithValue("$version", CurrentVersion);
+                recordCmd.Parameters.AddWithValue("$version", BaselineVersion);
                 recordCmd.Parameters.AddWithValue("$name", migrationName);
                 recordCmd.Parameters.AddWithValue("$checksum", expectedChecksum);
                 recordCmd.Parameters.AddWithValue("$applied_at", SqliteValueCodec.FormatUtc(timeProvider.GetUtcNow()));

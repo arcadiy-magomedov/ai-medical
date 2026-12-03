@@ -32,6 +32,52 @@ public sealed partial class LlmPromptPiiScrubber
     /// </summary>
     public const string RedactedContactToken = "[REDACTED_CONTACT]";
 
+    /// <summary>
+    /// Pseudonymous replacement token for labeled calendar dates of birth.
+    /// </summary>
+    public const string RedactedDobToken = "[REDACTED_DOB]";
+
+    private static readonly FrozenSet<string> _honorificTokens = new[]
+    {
+        "mudr",
+        "mvdr",
+        "mddr",
+        "mdr",
+        "pharmdr",
+        "paeddr",
+        "rndr",
+        "phdr",
+        "judr",
+        "thdr",
+        "ing",
+        "mgr",
+        "bc",
+        "prof",
+        "doc",
+        "csc",
+        "drsc",
+        "phd",
+        "dis",
+        "mba",
+        "mph",
+        "msc",
+        "md",
+        "mr",
+        "mrs",
+        "ms",
+        "miss",
+        "dr",
+        "pan",
+        "pani",
+        "paní",
+        "slecna",
+        "slečna",
+        "г-н",
+        "г-жа",
+        "гр",
+        "д-р",
+    }.ToFrozenSet(StringComparer.OrdinalIgnoreCase);
+
     private static readonly JsonSerializerOptions _relaxedJsonSerializerOptions = new()
     {
         Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
@@ -236,6 +282,7 @@ public sealed partial class LlmPromptPiiScrubber
         working = ScrubFilePathsAndFilenames(working, ref redactionCount, kinds);
         working = ScrubEmails(working, ref redactionCount, kinds);
         working = ScrubIdentifiers(working, ref redactionCount, kinds);
+        working = ScrubLabeledBirthDates(working, ref redactionCount, kinds);
         working = ScrubAddresses(working, ref redactionCount, kinds);
         working = ScrubPhoneNumbers(working, ref redactionCount, kinds);
         working = ScrubDemographicNameHeaders(working, ref redactionCount, kinds);
@@ -301,9 +348,57 @@ public sealed partial class LlmPromptPiiScrubber
             target.Add(trimmed);
         }
 
-        foreach (string token in UnicodeWordRegex().Matches(trimmed).Select(static match => match.Value).Where(static v => v.Length >= 3))
+        string stripped = StripHonorificsAndDegrees(trimmed);
+        if (stripped.Length >= 2)
+        {
+            target.Add(stripped);
+            AddCommaInvertedVariants(target, stripped);
+        }
+
+        foreach (string token in UnicodeWordRegex()
+            .Matches(stripped.Length > 0 ? stripped : trimmed)
+            .Select(static match => match.Value)
+            .Where(static v => v.Length >= 3 && !_honorificTokens.Contains(v)))
         {
             target.Add(token);
+        }
+    }
+
+    private static string StripHonorificsAndDegrees(string rawName)
+    {
+        string working = rawName.Trim(' ', ',', ';', '|');
+        working = PostNominalDegreeRegex().Replace(working, string.Empty).Trim(' ', ',', ';');
+        working = LeadingHonorificPrefixRegex().Replace(working, string.Empty).Trim(' ', ',', ';');
+        return working;
+    }
+
+    private static void AddCommaInvertedVariants(HashSet<string> target, string strippedName)
+    {
+        if (strippedName.Contains(',', StringComparison.Ordinal))
+        {
+            string[] commaParts = strippedName.Split(',', 2, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+            if (commaParts.Length == 2)
+            {
+                string surname = StripHonorificsAndDegrees(commaParts[0]);
+                string given = StripHonorificsAndDegrees(commaParts[1]);
+                if (surname.Length >= 2 && given.Length >= 2)
+                {
+                    target.Add($"{surname}, {given}");
+                    target.Add($"{given} {surname}");
+                }
+            }
+
+            return;
+        }
+
+        string[] spaceParts = strippedName.Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        if (spaceParts.Length == 2
+            && spaceParts[0].Length >= 2
+            && spaceParts[1].Length >= 2
+            && !_honorificTokens.Contains(spaceParts[0].TrimEnd('.'))
+            && !_honorificTokens.Contains(spaceParts[1].TrimEnd('.')))
+        {
+            target.Add($"{spaceParts[1]}, {spaceParts[0]}");
         }
     }
 
@@ -396,6 +491,34 @@ public sealed partial class LlmPromptPiiScrubber
         }
 
         return step4;
+    }
+
+    private static string ScrubLabeledBirthDates(string input, ref int count, List<PiiRedactionKind> kinds)
+    {
+        int localCount = 0;
+        string result = LabeledBirthDateRegex().Replace(input, match =>
+        {
+            string label = match.Groups["label"].Value;
+            string sep = match.Groups["sep"].Value;
+            if (sep.Length == 0
+                && !label.EndsWith(':')
+                && !label.EndsWith('=')
+                && !label.EndsWith('.'))
+            {
+                return match.Value;
+            }
+
+            localCount++;
+            return $"{label} {RedactedDobToken}";
+        });
+
+        if (localCount > 0)
+        {
+            count += localCount;
+            RecordKind(kinds, PiiRedactionKind.CivilOrMedicalIdentifier);
+        }
+
+        return result;
     }
 
     private static string ScrubAddresses(string input, ref int count, List<PiiRedactionKind> kinds)
@@ -632,6 +755,27 @@ public sealed partial class LlmPromptPiiScrubber
     [GeneratedRegex(@"(?:(?<!\w)\+[1-9][0-9]{0,2}[\s.-]?(?:\([0-9]{2,4}\)[\s.-]?|[0-9]{2,4}[\s.-]?)[0-9]{3}[\s.-]?[0-9]{2,4}(?:[\s.-]?[0-9]{2,4})?|\([0-9]{3}\)\s*[0-9]{3}[\s.-][0-9]{4})", RegexOptions.CultureInvariant | RegexOptions.ExplicitCapture, 1000)]
     private static partial Regex PhoneNumberRegex();
 
-    [GeneratedRegex(@"(?<label>(?:pacient(?:ka)?|jm[eé]no(?:\s+a\s+p[rř][ií]jmen[ií])?|patient(?:\s+name)?|full\s+name|фио|пациент(?:ка)?|имя\s+пациента)\s*:)\s*(?<name>[\p{Lu}][\p{L}'-]+(?:\s+[\p{Lu}][\p{L}'-]+){0,3})", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.ExplicitCapture, 1000)]
+    [GeneratedRegex(
+        @"(?<![\p{L}\p{N}])(?<label>(?:datum\s+narozen[ií]|narozen(?:[aá]|o|[ií])?(?![\p{L}])|nar\.|date\s+of\s+birth|dob(?![\p{L}\p{N}])|birth\s+date|дата\s+рождения)(?:\s*[:=])?)(?<sep>\s*)(?<dob>\d{4}[-./]\d{1,2}[-./]\d{1,2}|\d{1,2}\.\s*\d{1,2}\.\s*\d{2,4}|\d{1,2}[/-]\d{1,2}[/-]\d{2,4}|\d{1,2}\.?\s+[\p{L}]{3,15}\s+\d{4}|[\p{L}]{3,12}\s+\d{1,2},?\s+\d{4})(?![\p{N}])",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.ExplicitCapture,
+        1000)]
+    private static partial Regex LabeledBirthDateRegex();
+
+    [GeneratedRegex(
+        @"^(?:(?:MUDr|MVDr|MDDr|MDr|PharmDr|PaedDr|RNDr|PhDr|JUDr|ThDr|Ing|Mgr|Bc|Prof|Doc|Dr|Mr|Mrs|Ms|Miss|Pan[ií]?|Sle[cč]na|Г-н|Г-жа|Гр|Д-р)\.?\s+)+",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.ExplicitCapture,
+        1000)]
+    private static partial Regex LeadingHonorificPrefixRegex();
+
+    [GeneratedRegex(
+        @"(?:\s*,?\s*(?:Ph\.?\s*D\.?|CSc\.?|DrSc\.?|DiS\.?|MBA|MPH|M\.?\s*D\.?|MSc\.?))+$",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.ExplicitCapture,
+        1000)]
+    private static partial Regex PostNominalDegreeRegex();
+
+    [GeneratedRegex(
+        @"(?<label>(?i:pacient(?:ka)?|p[rř][ií]jmen[ií](?:\s+a\s+jm[eé]no)?|jm[eé]no(?:\s+a\s+p[rř][ií]jmen[ií])?|patient(?:\s+name)?|full\s+name|фио|пациент(?:ка)?|имя\s+пациента)\s*[:=])\s*(?<name>(?:(?i:MUDr|MVDr|MDDr|MDr|PharmDr|PaedDr|RNDr|PhDr|JUDr|ThDr|Ing|Mgr|Bc|Prof|Doc|Dr|Mr|Mrs|Ms|Miss|Pan[ií]?|Sle[cč]na|Г-н|Г-жа|Гр|Д-р)\.?\s+)*(?:[\p{Lu}][\p{L}'-]+(?:\s+(?!(?i:Narozen(?:[aá]|o|[ií])?\b|Nar\.|Datum\b|DOB\b|Date\b|Birth\b|Rodn[eé]\b|R[CČ]\b|[CČ][ií]slo\b|[CČ]P\b|Poji[sš][tť]ovna\b|Pohlav[ií]\b|Sex\b|Gender\b|V[eě]k\b|Age\b|Tel\b|Telefon\b|Phone\b|Email\b|Adresa\b|Address\b|Evaluate\b|Дата\b|Пол\b|Возраст\b))[\p{Lu}][\p{L}'-]+)?,\s*(?:(?i:MUDr|MVDr|MDDr|MDr|PharmDr|PaedDr|RNDr|PhDr|JUDr|ThDr|Ing|Mgr|Bc|Prof|Doc|Dr|Mr|Mrs|Ms|Miss)\.?\s+)*(?!(?i:Ph\.?\s*D\.?|CSc\.?|DrSc\.?|DiS\.?|MBA|MPH|M\.?\s*D\.?|MSc\.?|Bc\.?|R[CČ]\b|[CČ]P\b|DOB\b|Nar\.|Narozen|Datum|Tel|Telefon|Phone|Email|Adresa|Address|Pohlav[ií]|Sex|Gender|V[eě]k|Age|Дата|Пол|Возраст)\b)(?:[\p{Lu}]\.|[\p{Lu}][\p{L}'-]+)(?:\s+(?!(?i:Narozen(?:[aá]|o|[ií])?\b|Nar\.|Datum\b|DOB\b|Date\b|Birth\b|Rodn[eé]\b|R[CČ]\b|[CČ][ií]slo\b|[CČ]P\b|Poji[sš][tť]ovna\b|Pohlav[ií]\b|Sex\b|Gender\b|V[eě]k\b|Age\b|Tel\b|Telefon\b|Phone\b|Email\b|Adresa\b|Address\b|Evaluate\b|Дата\b|Пол\b|Возраст\b))(?:[\p{Lu}]\.|[\p{Lu}][\p{L}'-]+)){0,2}(?!\s*[:=])|(?:[\p{Lu}]\.|[\p{Lu}][\p{L}'-]+)(?:\s+(?!(?i:Narozen(?:[aá]|o|[ií])?\b|Nar\.|Datum\b|DOB\b|Date\b|Birth\b|Rodn[eé]\b|R[CČ]\b|[CČ][ií]slo\b|[CČ]P\b|Poji[sš][tť]ovna\b|Pohlav[ií]\b|Sex\b|Gender\b|V[eě]k\b|Age\b|Tel\b|Telefon\b|Phone\b|Email\b|Adresa\b|Address\b|Evaluate\b|Дата\b|Пол\b|Возраст\b))(?:(?:de|del|van|von|da|di|al|bin)\s+)?(?:[\p{Lu}]\.|[\p{Lu}][\p{L}'-]+)){0,3})(?:\s*,\s*(?i:Ph\.?\s*D\.?|CSc\.?|DrSc\.?|DiS\.?|MBA|MPH|M\.?\s*D\.?|MSc\.?|Bc\.?))*)",
+        RegexOptions.CultureInvariant | RegexOptions.ExplicitCapture,
+        1000)]
     private static partial Regex DemographicPatientHeaderRegex();
 }

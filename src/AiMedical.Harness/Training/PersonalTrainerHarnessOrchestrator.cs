@@ -113,14 +113,14 @@ public sealed partial class PersonalTrainerHarnessOrchestrator : IPersonalTraine
             _timeProvider,
             blocklist);
 
-        PersonalTrainerAgentDraftDto initialDraft = await RunCoachTurnAsync(
+        PersonalTrainerAgentDraftDto initialDraft = SanitizeTrainerDraftEmojis(await RunCoachTurnAsync(
             toolContext,
             currentAge,
             detectedLocale,
             scrubbedMessage,
             revisionDirectives: null,
             elicitationBridge,
-            ct).ConfigureAwait(false);
+            ct).ConfigureAwait(false));
 
         return await VerifyPersistOrFallbackAsync(
             initialDraft,
@@ -248,14 +248,14 @@ public sealed partial class PersonalTrainerHarnessOrchestrator : IPersonalTraine
         }
 
         LogTrainerRevisionTriggered(_logger, verdict.Defects.Count);
-        PersonalTrainerAgentDraftDto revisedDraft = await RunCoachTurnAsync(
+        PersonalTrainerAgentDraftDto revisedDraft = SanitizeTrainerDraftEmojis(await RunCoachTurnAsync(
             ctx,
             currentAge,
             locale,
             scrubbedMessage,
             verdict.RevisionDirectives,
             elicitationBridge,
-            ct).ConfigureAwait(false);
+            ct).ConfigureAwait(false));
 
         TrainerSafetyVerdictDto revisedVerdict = await _safetyGate
             .VerifyAsync(revisedDraft, ctx.Ledger, currentAge, locale, redFlags, scrubbedMessage, ct, blocklist)
@@ -323,6 +323,7 @@ public sealed partial class PersonalTrainerHarnessOrchestrator : IPersonalTraine
         var sb = new StringBuilder(1536);
         sb.AppendLine(CultureInfo.InvariantCulture, $"DetectedUserLocale: {locale}");
         sb.AppendLine(CultureInfo.InvariantCulture, $"AthleteAgeYears: {currentAge.Years} (IsPediatricYouthAthlete={currentAge.IsPediatric})");
+        sb.AppendLine("ActiveTrainingGoal: " + (ctx.Ledger.ActiveGoal is null ? "none" : JsonSerializer.Serialize(ctx.Ledger.ActiveGoal)));
         sb.AppendLine(CultureInfo.InvariantCulture, $"RequiredDisclaimer: {SafetyDisclaimers.GetPersonalTrainerDisclaimer(locale, currentAge.IsPediatric)}");
         sb.AppendLine(CultureInfo.InvariantCulture, $"UserMessage: {scrubbedMessage}");
 
@@ -337,10 +338,13 @@ public sealed partial class PersonalTrainerHarnessOrchestrator : IPersonalTraine
             Role: AgentRoleKind.PersonalTrainerCoach,
             ModelSlot: AgentModelSlot.PrimaryReasoning,
             SystemInstructions:
-                $"You are the AiMedical Personal Trainer Specialist. Respond 100% in locale '{locale}'. " +
+                $"You are the AiMedical Personal Trainer Specialist. Conduct fluent, natural coaching conversation 100% in locale '{locale}' with zero mention of slash commands or multi-step wizards. " +
+                "If the user states or updates their goal, weekly frequency, session duration, or available equipment in natural language, call 'set_training_goal' directly (and 'get_active_training_goal' when checking current goals). " +
+                "If the user reports completed sets, reps, or loads, call 'log_workout_feedback' (or 'update_workout_set' for set/pain edits) and never compute mental math. " +
                 "Before proposing ANY TrainingRoutineProposalDto, you MUST call BOTH 'get_training_diary_analysis' AND 'get_readonly_medical_training_profile' " +
-                "and echo exact BasedOnDiaryThroughUtc and AnalyzedSessionCount. Never compute mental math; use log_workout_feedback / TrainingAnalyticsCalculator. " +
-                "For youth (<18y), prohibit 1RM/<6RM tests and enforce 8..15 reps, RPE <= 8.0, RIR >= 2.",
+                "and echo exact BasedOnDiaryThroughUtc and AnalyzedSessionCount. " +
+                "For youth (<18y), prohibit 1RM/<6RM tests and enforce 8..15 reps, RPE <= 8.0, RIR >= 2. " +
+                SafetyDisclaimers.ProfessionalPlainTextToneRule,
             ScrubbedUserPrompt: sb.ToString(),
             AllowedTools: TrainerScopedToolFactory.CreateCoachTools(ctx),
             TargetLocale: locale,
@@ -348,6 +352,48 @@ public sealed partial class PersonalTrainerHarnessOrchestrator : IPersonalTraine
             KnownPatientNames: blocklist);
 
         return _transport.ExecuteStructuredTurnAsync<PersonalTrainerAgentDraftDto>(req, ct);
+    }
+
+    private static PersonalTrainerAgentDraftDto SanitizeTrainerDraftEmojis(PersonalTrainerAgentDraftDto draft) =>
+        draft with
+        {
+            CoachingMessageLocalized = SafetyDisclaimers.StripEmojisAndDecorativeSymbols(draft.CoachingMessageLocalized),
+            ProposedRoutine = SanitizeProposedRoutineEmojis(draft.ProposedRoutine),
+            DisclaimerText = SafetyDisclaimers.StripEmojisAndDecorativeSymbols(draft.DisclaimerText),
+        };
+
+    private static TrainingRoutineProposalDto? SanitizeProposedRoutineEmojis(TrainingRoutineProposalDto? proposal)
+    {
+        if (proposal is null)
+        {
+            return null;
+        }
+
+        string? cleanedEscalation = proposal.ExertionalRedFlagEscalationMessage is null
+            ? null
+            : SafetyDisclaimers.StripEmojisAndDecorativeSymbols(proposal.ExertionalRedFlagEscalationMessage);
+
+        return proposal with
+        {
+            Title = SafetyDisclaimers.StripEmojisAndDecorativeSymbols(proposal.Title),
+            ExertionalRedFlagEscalationMessage = cleanedEscalation,
+            AppliedMedicalConstraintNotes = proposal.AppliedMedicalConstraintNotes
+                .Select(SafetyDisclaimers.StripEmojisAndDecorativeSymbols)
+                .ToList(),
+            WorkoutDays = proposal.WorkoutDays
+                .Select(static day => day with
+                {
+                    DayTitleLocalized = SafetyDisclaimers.StripEmojisAndDecorativeSymbols(day.DayTitleLocalized),
+                    Exercises = day.Exercises
+                        .Select(static ex => ex with
+                        {
+                            LocalizedDisplayName = SafetyDisclaimers.StripEmojisAndDecorativeSymbols(ex.LocalizedDisplayName),
+                            CoachingAndSafetyCueLocalized = SafetyDisclaimers.StripEmojisAndDecorativeSymbols(ex.CoachingAndSafetyCueLocalized),
+                        })
+                        .ToList(),
+                })
+                .ToList(),
+        };
     }
 
     private static async Task<PersonalTrainerTurnResultDto> BuildExertionalRedFlagStopResultAsync(

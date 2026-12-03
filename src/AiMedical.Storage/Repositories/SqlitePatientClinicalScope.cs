@@ -13,6 +13,7 @@ namespace AiMedical.Storage.Repositories;
 public sealed class SqlitePatientClinicalScope : IPatientClinicalScope
 {
     private readonly SqlCipherConnectionFactory _connectionFactory;
+    private readonly TimeProvider _timeProvider;
     private readonly string _canonicalPatientId;
 
     /// <summary>
@@ -20,9 +21,11 @@ public sealed class SqlitePatientClinicalScope : IPatientClinicalScope
     /// </summary>
     /// <param name="executionScope">Verified clinical tenant and patient scope.</param>
     /// <param name="connectionFactory">SQLCipher connection factory.</param>
+    /// <param name="timeProvider">Optional deterministic clock source (defaults to <see cref="TimeProvider.System"/>).</param>
     public SqlitePatientClinicalScope(
         PatientExecutionScope executionScope,
-        SqlCipherConnectionFactory connectionFactory)
+        SqlCipherConnectionFactory connectionFactory,
+        TimeProvider? timeProvider = null)
     {
         ArgumentNullException.ThrowIfNull(executionScope);
         ArgumentNullException.ThrowIfNull(connectionFactory);
@@ -32,6 +35,7 @@ public sealed class SqlitePatientClinicalScope : IPatientClinicalScope
 
         ExecutionScope = executionScope;
         _connectionFactory = connectionFactory;
+        _timeProvider = timeProvider ?? TimeProvider.System;
     }
 
     /// <inheritdoc />
@@ -48,6 +52,48 @@ public sealed class SqlitePatientClinicalScope : IPatientClinicalScope
                 _canonicalPatientId,
                 ct).ConfigureAwait(false);
             return profile ?? throw new InvalidOperationException($"Bound patient '{_canonicalPatientId}' was not found in medical.db.");
+        }
+    }
+
+    /// <inheritdoc />
+    public Task<PatientProfile> UpdatePatientDemographicsAsync(
+        DateOnly? dateOfBirth,
+        SexAtBirth? sexAtBirth,
+        IReadOnlyList<string>? knownAllergies,
+        IReadOnlyList<string>? chronicConditions,
+        CancellationToken ct = default) =>
+        UpdatePatientDemographicsAsync(
+            dateOfBirth,
+            confirmDateOfBirth: dateOfBirth.HasValue,
+            sexAtBirth,
+            knownAllergies,
+            chronicConditions,
+            ct);
+
+    /// <inheritdoc />
+    public async Task<PatientProfile> UpdatePatientDemographicsAsync(
+        DateOnly? dateOfBirth,
+        bool confirmDateOfBirth,
+        SexAtBirth? sexAtBirth,
+        IReadOnlyList<string>? knownAllergies,
+        IReadOnlyList<string>? chronicConditions,
+        CancellationToken ct = default)
+    {
+        SqliteConnection connection = await _connectionFactory.OpenMedicalVaultConnectionAsync(ExecutionScope.UserId, ct).ConfigureAwait(false);
+        await using (connection.ConfigureAwait(false))
+        {
+            return await SqliteMedicalVaultRepository.UpdatePatientDemographicsInternalAsync(
+                connection,
+                _canonicalPatientId,
+                new SqliteMedicalVaultRepository.PatientDemographicsPatch(
+                    DateOfBirth: dateOfBirth,
+                    ConfirmDateOfBirth: confirmDateOfBirth,
+                    SexAtBirth: sexAtBirth,
+                    KnownAllergies: knownAllergies,
+                    ChronicConditions: chronicConditions,
+                    VerifiedNameAlias: null,
+                    UpdatedAtUtc: _timeProvider.GetUtcNow()),
+                ct).ConfigureAwait(false);
         }
     }
 
@@ -594,7 +640,7 @@ public sealed class SqlitePatientClinicalScope : IPatientClinicalScope
                        blob_size_bytes, mime_type, original_filename, document_kind, verification_state,
                        language_tag, source_facility_name, specimen_or_exam_at_utc, reported_at_utc,
                        extraction_model_id, extraction_confidence, identity_match_mode,
-                       extracted_header_name, extracted_header_dob, ingested_at_utc
+                       extracted_header_name, extracted_header_dob, ingested_at_utc, extracted_redacted_text
                 FROM clinical_documents
                 WHERE patient_id = $patient_id AND verification_state = 'verified'
                 ORDER BY coalesce(specimen_or_exam_at_utc, ingested_at_utc) DESC, document_id ASC
@@ -772,5 +818,6 @@ public sealed class SqlitePatientClinicalScope : IPatientClinicalScope
             IdentityMatchMode: SqliteValueCodec.ReadNullableWireEnum<DocumentIdentityMatchMode>(reader, 16),
             ExtractedHeaderName: SqliteValueCodec.ReadNullableString(reader, 17),
             ExtractedHeaderDob: SqliteValueCodec.ReadNullableDateOnly(reader, 18),
-            IngestedAtUtc: SqliteValueCodec.ParseUtc(reader.GetString(19)));
+            IngestedAtUtc: SqliteValueCodec.ParseUtc(reader.GetString(19)),
+            ExtractedRedactedText: SqliteValueCodec.ReadNullableString(reader, 20));
 }

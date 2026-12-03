@@ -27,6 +27,7 @@ using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
 using Xunit;
 using static AiMedical.UnitTests.TestDoubles;
 
@@ -690,6 +691,7 @@ public sealed class StorageAndCliTests : IDisposable
         Assert.Contains("readonly KEEP_RELEASES=3", installerText, StringComparison.Ordinal);
         Assert.Contains("--rollback", installerText, StringComparison.Ordinal);
         Assert.Contains("SHA256SUMS.txt", installerText, StringComparison.Ordinal);
+        Assert.Contains("copilot-state", installerText, StringComparison.Ordinal);
     }
 
     private async Task<(Guid UserId, string InviteToken)> CreateUserViaCliJsonAsync(
@@ -716,7 +718,7 @@ public sealed class StorageAndCliTests : IDisposable
         return (userId, token);
     }
 
-    private static async Task CompleteSelfOnboardingViaDispatcherAsync(
+    private static Task CompleteSelfOnboardingViaDispatcherAsync(
         BotUpdateDispatcher dispatcher,
         long chatId,
         long senderId,
@@ -725,31 +727,16 @@ public sealed class StorageAndCliTests : IDisposable
         string sexCallback,
         long startUpdateId)
     {
-        await dispatcher.DispatchUpdateAsync(new BotInboundUpdate(
+        _ = dobIso;
+        _ = sexCallback;
+        return dispatcher.DispatchUpdateAsync(new BotInboundUpdate(
             UpdateId: startUpdateId,
             ChatId: chatId,
             IsPrivateChat: true,
             SenderUserId: senderId,
             MessageThreadId: 0,
             Text: $"/start {inviteToken}",
-            MessageId: 10)).ConfigureAwait(false);
-
-        await dispatcher.DispatchUpdateAsync(new BotInboundUpdate(
-            UpdateId: startUpdateId + 1,
-            ChatId: chatId,
-            IsPrivateChat: true,
-            SenderUserId: senderId,
-            MessageThreadId: 0,
-            Text: dobIso)).ConfigureAwait(false);
-
-        await dispatcher.DispatchUpdateAsync(new BotInboundUpdate(
-            UpdateId: startUpdateId + 2,
-            ChatId: chatId,
-            IsPrivateChat: true,
-            SenderUserId: senderId,
-            MessageThreadId: 0,
-            CallbackQueryId: $"cb-sex-{startUpdateId}",
-            CallbackData: sexCallback)).ConfigureAwait(false);
+            MessageId: 10));
     }
 
     private async Task<int> RunCliCodeOnlyAsync(string[] args, IReadOnlyDictionary<string, string?> env)
@@ -981,7 +968,13 @@ public sealed class StorageAndCliTests : IDisposable
         var factory = new SqlCipherConnectionFactory(keyManager);
         await ControlPlaneSchemaMigrator.MigrateAsync(factory, _workspace.Clock, CancellationToken.None).ConfigureAwait(false);
 
-        using var graph = new DisposableHostGraph(keyManager, factory, _workspace.Clock);
+        using var logSink = new RecordingLoggerProvider();
+        using var loggerFactory = new LoggerFactory([logSink]);
+        using var graph = new DisposableHostGraph(
+            keyManager,
+            factory,
+            _workspace.Clock,
+            logger: loggerFactory.CreateLogger<BotUpdateDispatcher>());
         DateTimeOffset now = _workspace.Clock.GetUtcNow();
         Guid userId = UuidV7.NewUuidV7(now);
         GeneratedInviteToken invite = InviteTokenGenerator.Generate();
@@ -994,15 +987,33 @@ public sealed class StorageAndCliTests : IDisposable
             .Single(static r => r.TopicPurpose == TopicPurpose.Clinical);
         graph.Transport.RegisterDownloadableFile("flate-bomb-id", zlibBombPdf);
 
-        _ = await Assert.ThrowsAsync<InvalidDataException>(() =>
-            graph.Dispatcher.DispatchUpdateAsync(new BotInboundUpdate(
-                10, 7555L, true, 7555L, selfRoute.MessageThreadId,
-                DocumentAttachment: new BotDocumentAttachment("flate-bomb-id", "bomb.pdf", "application/pdf", zlibBombPdf.Length)))).ConfigureAwait(false);
+        await graph.Dispatcher.DispatchUpdateAsync(new BotInboundUpdate(
+            10,
+            7555L,
+            true,
+            7555L,
+            selfRoute.MessageThreadId,
+            MessageId: 500,
+            DocumentAttachment: new BotDocumentAttachment("flate-bomb-id", "bomb.pdf", "application/pdf", zlibBombPdf.Length))).ConfigureAwait(false);
+
+        Assert.Contains(
+            logSink.Entries,
+            static e => e.Level == LogLevel.Error && e.Message.Contains(nameof(InvalidDataException), StringComparison.Ordinal));
+        Assert.Equal(BotLocalizedTextCatalog.TurnProcessingErrorMessage("en"), graph.Transport.SentTexts[^1].Text);
+        EmojiToneGuard.AssertZeroEmojis(graph.Transport.SentTexts[^1].Text, "FlateBombErrorReply");
+        Assert.DoesNotContain((7555L, 500), graph.Transport.DeletedMessages);
+
+        string blobsDir = Path.Combine(keyManager.GetUserVaultDirectoryPath(userId), "blobs");
+        if (Directory.Exists(blobsDir))
+        {
+            Assert.Empty(Directory.EnumerateFiles(blobsDir, "*.enc"));
+        }
 
         var scope = new SqlitePatientClinicalScope(
             new PatientExecutionScope(userId, selfRoute.PatientId, PatientRelationship.Self, 7555L, selfRoute.MessageThreadId, new DateOnly(1988, 7, 19), SexAtBirth.Male, "en"),
             factory);
         Assert.Empty(await scope.GetLabObservationsAsync(null, null, null, 20, CancellationToken.None).ConfigureAwait(false));
+        Assert.Empty(await scope.GetClinicalDocumentsAsync(20, CancellationToken.None).ConfigureAwait(false));
     }
 
     private static void VerifyRedactingLoggerProviderPipeline(
@@ -1077,5 +1088,301 @@ public sealed class StorageAndCliTests : IDisposable
         Assert.False(resolvedBlobKeyA.Span.SequenceEqual(resolvedBlobKeyB.Span));
         Assert.False(resolvedBlobKeyA.Span.SequenceEqual(alternateSaltBlobKeyA.Span));
         Assert.False(resolvedBlobKeyA.Span.SequenceEqual(resolvedDbKeyA.Span));
+    }
+
+    [Fact]
+    public async Task LegacyV1UserVaultUpgrade_Doctor_BotHostStartupInitializer_AndCallbackWizardTrainerDispatch_UpgradeSeamlesslyToV2_Async()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+
+        // 1. Verify `aimed doctor` upgrades a v0.1.1 (schema v1) user vault in-place and exits 0.
+        string doctorVault = _workspace.CreateChildDirectory("v1-upgrade-doctor");
+        var doctorEnv = _workspace.CreateCliEnvironment(includeDataRoot: false, includeBotToken: true);
+        doctorEnv["AIMED__DATAROOT"] = doctorVault;
+        (Guid doctorUserId, Guid doctorPatientId) = await SeedLegacyV1UserVaultAsync(doctorVault, 9101L, "Legacy Doctor User", ct).ConfigureAwait(true);
+
+        using RecordingHttpMessageHandler healthyHandler = CreateHealthyDoctorHttpHandler();
+        Assert.Equal(1L, await ReadMedicalVaultSchemaVersionAsync(doctorVault, doctorUserId, ct).ConfigureAwait(true));
+        Assert.Equal(0, await RunCliDoctorAsync(doctorEnv, healthyHandler, credential: null).ConfigureAwait(true));
+        Assert.Equal((long)MedicalVaultSchemaMigrator.CurrentVersion, await ReadMedicalVaultSchemaVersionAsync(doctorVault, doctorUserId, ct).ConfigureAwait(true));
+
+        using (var doctorKm = new VaultKeyManager(doctorVault))
+        {
+            var doctorRepo = new SqliteMedicalVaultRepository(new SqlCipherConnectionFactory(doctorKm), _workspace.Clock);
+            PatientProfile? upgradedProfile = await doctorRepo.GetPatientByIdAsync(doctorUserId, doctorPatientId, ct).ConfigureAwait(true);
+            Assert.NotNull(upgradedProfile);
+            Assert.True(upgradedProfile.IsDemographicsConfirmed);
+        }
+
+        // 2. Verify `BotHostStartupInitializer.InitializeAsync` upgrades existing v1 user vaults at daemon startup.
+        string startupVault = _workspace.CreateChildDirectory("v1-upgrade-startup");
+        (Guid startupUserId, Guid startupPatientId) = await SeedLegacyV1UserVaultAsync(startupVault, 9102L, "Legacy Startup User", ct).ConfigureAwait(true);
+        Assert.Equal(1L, await ReadMedicalVaultSchemaVersionAsync(startupVault, startupUserId, ct).ConfigureAwait(true));
+
+        using (var startupKm = new VaultKeyManager(startupVault))
+        {
+            var startupFactory = new SqlCipherConnectionFactory(startupKm);
+            var hostOpts = Options.Create(new AiMedHostOptions
+            {
+                DataRoot = startupVault,
+                InviteTtlMinutes = 30,
+                CopilotTelemetryDisabled = true,
+            });
+            var initializer = new BotHostStartupInitializer(startupFactory, hostOpts, _workspace.Clock);
+            await initializer.InitializeAsync(ct).ConfigureAwait(true);
+
+            var startupRepo = new SqliteMedicalVaultRepository(startupFactory, _workspace.Clock);
+            PatientProfile? migratedStartupPatient = await startupRepo.GetPatientByIdAsync(startupUserId, startupPatientId, ct).ConfigureAwait(true);
+            Assert.NotNull(migratedStartupPatient);
+            Assert.Equal((long)MedicalVaultSchemaMigrator.CurrentVersion, await ReadMedicalVaultSchemaVersionAsync(startupVault, startupUserId, ct).ConfigureAwait(true));
+        }
+
+        // 3. Verify callback dispatch (`chart:*`), trainer upload refusal, and active dependant wizard replies upgrade v1 vaults before querying.
+        await VerifyDispatcherPathsUpgradeLegacyV1VaultsAsync(ct).ConfigureAwait(true);
+    }
+
+    private async Task VerifyDispatcherPathsUpgradeLegacyV1VaultsAsync(CancellationToken ct)
+    {
+        string dispatchVault = _workspace.CreateChildDirectory("v1-upgrade-dispatch");
+        (Guid callbackUserId, _) = await SeedLegacyV1UserVaultAsync(dispatchVault, 9103L, "Legacy Callback User", ct).ConfigureAwait(false);
+        (Guid trainerUserId, Guid trainerPatientId) = await SeedLegacyV1UserVaultAsync(dispatchVault, 9104L, "Legacy Trainer User", ct).ConfigureAwait(false);
+        (Guid wizardUserId, _) = await SeedLegacyV1UserVaultAsync(dispatchVault, 9105L, "Legacy Wizard User", ct).ConfigureAwait(false);
+
+        using var keyManager = new VaultKeyManager(dispatchVault);
+        var factory = new SqlCipherConnectionFactory(keyManager);
+        using var graph = new DisposableHostGraph(keyManager, factory, _workspace.Clock);
+
+        DateTimeOffset now = _workspace.Clock.GetUtcNow();
+        _ = await graph.ControlRepo.UpsertTopicRouteAsync(
+            new UpsertTopicRouteRequest(UuidV7.NewUuidV7(now), trainerUserId, 9104L, 222, trainerPatientId, PatientRelationship.Self, TopicPurpose.PersonalTrainer, now),
+            ct).ConfigureAwait(false);
+
+        Assert.Equal(1L, await ReadMedicalVaultSchemaVersionAsync(dispatchVault, callbackUserId, ct).ConfigureAwait(false));
+        await graph.Dispatcher.DispatchUpdateAsync(new BotInboundUpdate(
+            UpdateId: 501,
+            ChatId: 9103L,
+            IsPrivateChat: true,
+            SenderUserId: 9103L,
+            MessageThreadId: 111,
+            CallbackQueryId: "cb-v1-chart",
+            CallbackData: "chart:2345-7"), ct).ConfigureAwait(false);
+        Assert.Contains("cb-v1-chart", graph.Transport.AnsweredCallbackIds, StringComparer.Ordinal);
+        Assert.Equal((long)MedicalVaultSchemaMigrator.CurrentVersion, await ReadMedicalVaultSchemaVersionAsync(dispatchVault, callbackUserId, ct).ConfigureAwait(false));
+
+        Assert.Equal(1L, await ReadMedicalVaultSchemaVersionAsync(dispatchVault, trainerUserId, ct).ConfigureAwait(false));
+        await graph.Dispatcher.DispatchUpdateAsync(new BotInboundUpdate(
+            UpdateId: 502,
+            ChatId: 9104L,
+            IsPrivateChat: true,
+            SenderUserId: 9104L,
+            MessageThreadId: 222,
+            Text: "Please check this PDF",
+            DocumentAttachment: new BotDocumentAttachment("v1-tr-pdf", "labs.pdf", "application/pdf", 128)), ct).ConfigureAwait(false);
+        Assert.Contains("Legacy Trainer User", graph.Transport.SentTexts[^1].Text, StringComparison.Ordinal);
+        Assert.Equal((long)MedicalVaultSchemaMigrator.CurrentVersion, await ReadMedicalVaultSchemaVersionAsync(dispatchVault, trainerUserId, ct).ConfigureAwait(false));
+
+        // Seed DependantWizard via `dep:new` callback? Wait — trigger via `/dependant` first? `/dependant` migrates, so seed via `dep:new` or downgrade right before wizard final step!
+        await graph.Dispatcher.DispatchUpdateAsync(new BotInboundUpdate(503, 9105L, true, 9105L, 111, "/dependant"), ct).ConfigureAwait(false);
+        await graph.Dispatcher.DispatchUpdateAsync(new BotInboundUpdate(504, 9105L, true, 9105L, 111, "Eva Legacy"), ct).ConfigureAwait(false);
+        await graph.Dispatcher.DispatchUpdateAsync(new BotInboundUpdate(505, 9105L, true, 9105L, 111, "2016-05-10"), ct).ConfigureAwait(false);
+        await DowngradeExistingVaultToV1Async(factory, wizardUserId, ct).ConfigureAwait(false);
+        Assert.Equal(1L, await ReadMedicalVaultSchemaVersionAsync(dispatchVault, wizardUserId, ct).ConfigureAwait(false));
+
+        await graph.Dispatcher.DispatchUpdateAsync(new BotInboundUpdate(506, 9105L, true, 9105L, 111, "female"), ct).ConfigureAwait(false);
+        Assert.Equal((long)MedicalVaultSchemaMigrator.CurrentVersion, await ReadMedicalVaultSchemaVersionAsync(dispatchVault, wizardUserId, ct).ConfigureAwait(false));
+        IReadOnlyList<PatientProfile> wizardHousehold = await graph.VaultRepo.ListHouseholdPatientsAsync(wizardUserId, includeArchived: false, ct).ConfigureAwait(false);
+        Assert.Contains(wizardHousehold, static p => string.Equals(p.DisplayName, "Eva Legacy", StringComparison.Ordinal));
+    }
+
+    private async Task<(Guid UserId, Guid SelfPatientId)> SeedLegacyV1UserVaultAsync(
+        string dataRoot,
+        long telegramId,
+        string displayName,
+        CancellationToken ct)
+    {
+        using var keyManager = new VaultKeyManager(dataRoot);
+        var factory = new SqlCipherConnectionFactory(keyManager);
+        await ControlPlaneSchemaMigrator.MigrateAsync(factory, _workspace.Clock, ct).ConfigureAwait(false);
+        CliProvisioningCommands.EnsureAuxiliaryDirectories(dataRoot);
+
+        DateTimeOffset now = _workspace.Clock.GetUtcNow();
+        Guid userId = UuidV7.NewUuidV7(now.AddMilliseconds(telegramId % 1000));
+        Guid selfPatientId = UuidV7.NewUuidV7(now.AddMilliseconds((telegramId % 1000) + 1));
+        GeneratedInviteToken invite = InviteTokenGenerator.Generate();
+
+        var controlRepo = new SqliteControlPlaneRepository(factory);
+        _ = await controlRepo.CreateAccountWithInviteAsync(
+            new CreateAccountRequest(userId, UuidV7.NewUuidV7(now), displayName, VaultKeyManager.GenerateAccountSalt(), invite.TokenSha256, 30, "en", now),
+            ct).ConfigureAwait(false);
+        _ = await controlRepo.RedeemInviteAtomicallyAsync(
+            invite.TokenSha256, UuidV7.NewUuidV7(now.AddSeconds(1)), telegramId, telegramId, now.AddSeconds(1), ct).ConfigureAwait(false);
+        _ = await controlRepo.ActivateAccountOnboardingAsync(
+            new ActivateAccountOnboardingRequest(userId, selfPatientId, UuidV7.NewUuidV7(now.AddSeconds(2)), telegramId, "en", now.AddSeconds(2), ClinicalMessageThreadId: 111),
+            ct).ConfigureAwait(false);
+
+        await MedicalVaultSchemaMigrator.ProvisionAndMigrateUserVaultAsync(userId, factory, _workspace.Clock, ct).ConfigureAwait(false);
+        await DowngradeExistingVaultToV1Async(factory, userId, ct, (selfPatientId, displayName, now)).ConfigureAwait(false);
+        return (userId, selfPatientId);
+    }
+
+    private const string DowngradeV2ToV1Sql = """
+        PRAGMA foreign_keys = OFF;
+
+        DROP TABLE IF EXISTS clinical_documents;
+        CREATE TABLE clinical_documents (
+            document_id             TEXT    NOT NULL PRIMARY KEY
+                                    CHECK (length(document_id) = 36 AND document_id = lower(document_id)),
+            patient_id              TEXT    NOT NULL,
+            blob_id                 TEXT    NOT NULL UNIQUE
+                                    CHECK (length(blob_id) = 36 AND blob_id = lower(blob_id)),
+            blob_sha256_hex         TEXT    NOT NULL
+                                    CHECK (
+                                        length(blob_sha256_hex) = 64
+                                        AND blob_sha256_hex = lower(blob_sha256_hex)
+                                        AND blob_sha256_hex NOT GLOB '*[^0-9a-f]*'
+                                    ),
+            blob_relative_path      TEXT    NOT NULL UNIQUE
+                                    CHECK (blob_relative_path = 'blobs/' || blob_id || '.enc' AND blob_relative_path NOT LIKE '%..%'),
+            blob_encryption_alg     TEXT    NOT NULL DEFAULT 'AES-256-GCM'
+                                    CHECK (blob_encryption_alg = 'AES-256-GCM'),
+            blob_size_bytes         INTEGER NOT NULL CHECK (blob_size_bytes > 0),
+            mime_type               TEXT    NOT NULL DEFAULT 'application/pdf'
+                                    CHECK (mime_type IN ('application/pdf', 'image/png', 'image/jpeg', 'image/webp', 'image/tiff')),
+            original_filename       TEXT    NOT NULL,
+            document_kind           TEXT    NOT NULL
+                                    CHECK (document_kind IN (
+                                        'lab_report',
+                                        'imaging_report',
+                                        'discharge_summary',
+                                        'specialist_consult',
+                                        'prescription_record',
+                                        'vaccination_record',
+                                        'other'
+                                    )),
+            verification_state      TEXT    NOT NULL DEFAULT 'verified'
+                                    CHECK (verification_state IN ('quarantine', 'verified', 'rejected')),
+            language_tag            TEXT    NOT NULL
+                                    CHECK (length(language_tag) BETWEEN 2 AND 16),
+            source_facility_name    TEXT,
+            specimen_or_exam_at_utc TEXT,
+            reported_at_utc         TEXT,
+            extraction_model_id     TEXT    NOT NULL,
+            extraction_confidence   REAL    NOT NULL
+                                    CHECK (extraction_confidence >= 0.0 AND extraction_confidence <= 1.0),
+            identity_match_mode     TEXT
+                                    CHECK (identity_match_mode IS NULL OR identity_match_mode IN (
+                                        'exact_match',
+                                        'normalized_script_match',
+                                        'rerouted_exact_match',
+                                        'user_confirmed_name_alias',
+                                        'user_confirmed_missing_header'
+                                    )),
+            extracted_header_name   TEXT,
+            extracted_header_dob    TEXT,
+            ingested_at_utc         TEXT    NOT NULL,
+            CHECK (verification_state != 'verified' OR identity_match_mode IS NOT NULL),
+            UNIQUE (patient_id, blob_sha256_hex),
+            UNIQUE (patient_id, document_id),
+            FOREIGN KEY (patient_id) REFERENCES patients(patient_id) ON DELETE RESTRICT
+        ) STRICT;
+
+        CREATE INDEX ix_clinical_documents_patient_time
+            ON clinical_documents(patient_id, specimen_or_exam_at_utc DESC, ingested_at_utc DESC);
+
+        CREATE TABLE patients_v1_tmp (
+            patient_id                     TEXT    NOT NULL PRIMARY KEY
+                                           CHECK (length(patient_id) = 36 AND patient_id = lower(patient_id)),
+            relationship                   TEXT    NOT NULL
+                                           CHECK (relationship IN ('self', 'child', 'dependant')),
+            display_name                   TEXT    NOT NULL
+                                           CHECK (length(trim(display_name)) BETWEEN 1 AND 120),
+            legal_full_name                TEXT    NOT NULL
+                                           CHECK (length(trim(legal_full_name)) BETWEEN 1 AND 200),
+            verified_name_aliases_json     TEXT    NOT NULL DEFAULT '[]'
+                                           CHECK (json_valid(verified_name_aliases_json) AND json_type(verified_name_aliases_json) = 'array'),
+            sex_at_birth                   TEXT    NOT NULL
+                                           CHECK (sex_at_birth IN ('female', 'male', 'intersex')),
+            date_of_birth                  TEXT    NOT NULL
+                                           CHECK (
+                                               length(date_of_birth) = 10
+                                               AND date_of_birth GLOB '[1-2][0-9][0-9][0-9]-[0-1][0-9]-[0-3][0-9]'
+                                               AND date(date_of_birth) IS date_of_birth
+                                           ),
+            gestational_age_at_birth_weeks REAL,
+            known_allergies_json           TEXT    NOT NULL DEFAULT '[]'
+                                           CHECK (json_valid(known_allergies_json) AND json_type(known_allergies_json) = 'array'),
+            chronic_conditions_json        TEXT    NOT NULL DEFAULT '[]'
+                                           CHECK (json_valid(chronic_conditions_json) AND json_type(chronic_conditions_json) = 'array'),
+            is_archived                    INTEGER NOT NULL DEFAULT 0
+                                           CHECK (is_archived IN (0, 1)),
+            created_at_utc                 TEXT    NOT NULL,
+            updated_at_utc                 TEXT    NOT NULL
+        ) STRICT;
+
+        INSERT INTO patients_v1_tmp
+        SELECT patient_id, relationship, display_name, legal_full_name, verified_name_aliases_json,
+               sex_at_birth, date_of_birth, gestational_age_at_birth_weeks,
+               known_allergies_json, chronic_conditions_json, is_archived, created_at_utc, updated_at_utc
+        FROM patients;
+
+        DROP TABLE patients;
+        ALTER TABLE patients_v1_tmp RENAME TO patients;
+
+        CREATE UNIQUE INDEX ux_patients_single_active_self
+            ON patients(relationship)
+            WHERE relationship = 'self' AND is_archived = 0;
+
+        DELETE FROM schema_migrations WHERE version > 1;
+        PRAGMA foreign_keys = ON;
+        """;
+
+    private static async Task DowngradeExistingVaultToV1Async(
+        SqlCipherConnectionFactory factory,
+        Guid userId,
+        CancellationToken ct,
+        (Guid PatientId, string DisplayName, DateTimeOffset NowUtc)? seedPatient = null)
+    {
+        SqliteConnection conn = await factory.OpenMedicalVaultConnectionAsync(userId, ct).ConfigureAwait(false);
+        await using (conn.ConfigureAwait(false))
+        {
+            using (SqliteCommand cmd = conn.CreateCommand())
+            {
+                cmd.CommandText = DowngradeV2ToV1Sql;
+                await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            }
+
+            if (seedPatient is { } p)
+            {
+                using SqliteCommand insertCmd = conn.CreateCommand();
+                insertCmd.CommandText = """
+                    INSERT INTO patients (
+                        patient_id, relationship, display_name, legal_full_name, verified_name_aliases_json,
+                        sex_at_birth, date_of_birth, gestational_age_at_birth_weeks,
+                        known_allergies_json, chronic_conditions_json, is_archived, created_at_utc, updated_at_utc
+                    ) VALUES (
+                        $pid, 'self', $name, $name, '[]',
+                        'male', '1984-05-12', NULL,
+                        '[]', '[]', 0, $now, $now
+                    );
+                    """;
+                insertCmd.Parameters.AddWithValue("$pid", UuidV7.FormatCanonical(p.PatientId));
+                insertCmd.Parameters.AddWithValue("$name", p.DisplayName);
+                insertCmd.Parameters.AddWithValue("$now", p.NowUtc.UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ss.fffffffZ", CultureInfo.InvariantCulture));
+                await insertCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            }
+        }
+    }
+
+    private static async Task<long> ReadMedicalVaultSchemaVersionAsync(string dataRoot, Guid userId, CancellationToken ct)
+    {
+        using var km = new VaultKeyManager(dataRoot);
+        var factory = new SqlCipherConnectionFactory(km);
+        SqliteConnection conn = await factory.OpenReadOnlyMedicalVaultConnectionAsync(userId, ct).ConfigureAwait(false);
+        await using (conn.ConfigureAwait(false))
+        {
+            using SqliteCommand cmd = conn.CreateCommand();
+            cmd.CommandText = "SELECT coalesce(max(version), 0) FROM schema_migrations;";
+            return (long)(await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false) ?? 0L);
+        }
     }
 }

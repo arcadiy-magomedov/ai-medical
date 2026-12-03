@@ -55,12 +55,40 @@ public sealed class SessionInferenceOptionsFactory
 
     private static readonly string[] _azureAiFoundryScopes = [AzureAiFoundryEntraScope];
 
-    private static readonly FrozenDictionary<string, string> _lockedDownRuntimeEnvironment = new Dictionary<string, string>(StringComparer.Ordinal)
+    private static readonly FrozenSet<string> _allowedAmbientEnvironmentKeys = new[]
     {
-        ["COPILOT_TELEMETRY_DISABLED"] = "true",
-        ["DOTNET_CLI_TELEMETRY_OPTOUT"] = "1",
-        ["NO_COLOR"] = "1",
-    }.ToFrozenDictionary(StringComparer.Ordinal);
+        "HOME",
+        "USERPROFILE",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_STATE_HOME",
+        "PATH",
+        "SYSTEMROOT",
+        "WINDIR",
+        "COMSPEC",
+        "TEMP",
+        "TMP",
+        "TMPDIR",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "HTTPS_PROXY",
+        "HTTP_PROXY",
+        "ALL_PROXY",
+        "NO_PROXY",
+        "COPILOT_GITHUB_TOKEN",
+        "GH_TOKEN",
+        "GITHUB_TOKEN",
+        "COPILOT_CLI_PATH",
+    }.ToFrozenSet(StringComparer.OrdinalIgnoreCase);
+
+    private static readonly string[] _gitHubTokenEnvVariableNames =
+    [
+        "COPILOT_GITHUB_TOKEN",
+        "GH_TOKEN",
+        "GITHUB_TOKEN",
+    ];
 
     private readonly TokenCredential? _entraCredential;
     private readonly LlmPromptPiiScrubber _piiScrubber;
@@ -82,34 +110,44 @@ public sealed class SessionInferenceOptionsFactory
     }
 
     /// <summary>
-    /// Gets the sanitized environment variables injected into the <c>Microsoft.Copilot.SDK</c> runtime.
+    /// Gets the sanitized environment variables injected into the <c>Microsoft.Copilot.SDK</c> runtime,
+    /// preserving essential host OS, TLS, proxy, and Copilot/Azure auth variables while stripping <c>TELEGRAM__*</c> and <c>AIMED__*</c> secrets.
     /// </summary>
-    public static IReadOnlyDictionary<string, string> SanitizedRuntimeEnvironment => _lockedDownRuntimeEnvironment;
+    public static IReadOnlyDictionary<string, string> SanitizedRuntimeEnvironment => BuildChildRuntimeEnvironment();
 
     /// <summary>
     /// Validates <paramref name="harnessOptions"/> and constructs a hardened <see cref="CopilotClientOptions"/>
-    /// pinned to <see cref="CopilotClientMode.Empty"/>, telemetry disabled, and an isolated empty working directory.
+    /// pinned to <see cref="CopilotClientMode.Empty"/>, telemetry disabled, writable <c>RuntimeStateDirectory</c> (<c>0700</c>),
+    /// and an isolated empty working directory.
     /// </summary>
     /// <param name="harnessOptions">Harness isolation and inference configuration.</param>
+    /// <param name="environmentOverride">Optional environment variable dictionary override for deterministic testing.</param>
     /// <returns>A configured <see cref="CopilotClientOptions"/>.</returns>
     /// <exception cref="InvalidOperationException">Thrown when <see cref="InferenceOptionsValidator"/> rejects the inference configuration.</exception>
-    public static CopilotClientOptions CreateClientOptions(CopilotHarnessOptions harnessOptions)
+    public static CopilotClientOptions CreateClientOptions(
+        CopilotHarnessOptions harnessOptions,
+        IReadOnlyDictionary<string, string?>? environmentOverride = null)
     {
         ArgumentNullException.ThrowIfNull(harnessOptions);
         ValidateJailDirectory(harnessOptions.EmptyJailDirectory, nameof(harnessOptions));
         EnsureValidInferenceOptions(harnessOptions.Inference);
 
+        string runtimeStateDir = ResolveAndEnsureRuntimeStateDirectory(harnessOptions);
+        string? gitHubToken = harnessOptions.Inference.Mode == LlmInferenceMode.Copilot
+            ? ResolveGitHubToken(harnessOptions, environmentOverride)
+            : null;
+
+        ClientGitHubOptions gitHubOptions = BuildClientGitHubOptions(harnessOptions.Inference.Mode, gitHubToken);
+        string? effectiveBaseDirectory = ResolveEffectiveBaseDirectory(harnessOptions.Inference.Mode, gitHubToken, runtimeStateDir);
+        IReadOnlyDictionary<string, string> childEnvironment = BuildChildRuntimeEnvironment(gitHubToken ?? harnessOptions.GitHubToken, environmentOverride);
         int idleSeconds = Math.Max(60, (int)Math.Ceiling(harnessOptions.SessionIdleTtl.TotalSeconds));
-        RuntimeConnection runtime = BuildRuntimeConnection(harnessOptions, idleSeconds);
+        RuntimeConnection runtime = BuildRuntimeConnection(harnessOptions, childEnvironment, effectiveBaseDirectory, idleSeconds);
 
         return new CopilotClientOptions
         {
             Mode = CopilotClientMode.Empty,
             Runtime = runtime,
-            GitHub = new ClientGitHubOptions
-            {
-                UseLoggedInUser = harnessOptions.Inference.Mode == LlmInferenceMode.Copilot,
-            },
+            GitHub = gitHubOptions,
             Observability = new ClientObservabilityOptions
             {
                 Telemetry = new TelemetryConfig
@@ -118,6 +156,26 @@ public sealed class SessionInferenceOptionsFactory
                 },
             },
         };
+    }
+
+    /// <summary>
+    /// Resolves and ensures that the writable <c>copilot-runtime</c> state directory exists with <c>0700</c> permissions on Unix.
+    /// </summary>
+    /// <param name="harnessOptions">Harness options specifying <see cref="CopilotHarnessOptions.EmptyJailDirectory"/> and optional <see cref="CopilotHarnessOptions.RuntimeStateDirectory"/>.</param>
+    /// <returns>The full path to the writable runtime state directory.</returns>
+    public static string ResolveAndEnsureRuntimeStateDirectory(CopilotHarnessOptions harnessOptions)
+    {
+        ArgumentNullException.ThrowIfNull(harnessOptions);
+        ValidateJailDirectory(harnessOptions.EmptyJailDirectory, nameof(harnessOptions));
+
+        string resolvedPath = string.IsNullOrWhiteSpace(harnessOptions.RuntimeStateDirectory)
+            ? Path.Combine(
+                Path.GetDirectoryName(Path.GetFullPath(harnessOptions.EmptyJailDirectory)) ?? Path.GetTempPath(),
+                "copilot-state")
+            : Path.GetFullPath(harnessOptions.RuntimeStateDirectory.Trim());
+
+        EnsureOwnerOnlyWritableDirectory(resolvedPath);
+        return resolvedPath;
     }
 
     /// <summary>
@@ -168,12 +226,13 @@ public sealed class SessionInferenceOptionsFactory
         };
 
     /// <summary>
-    /// Resolves the active session <c>Model</c> string for a given <see cref="LlmInferenceOptions"/> and <see cref="AgentModelSlot"/>.
+    /// Resolves the active session <c>Model</c> string for a given <see cref="LlmInferenceOptions"/> and <see cref="AgentModelSlot"/>,
+    /// returning <see langword="null"/> in <c>copilot</c> mode when the model is blank or <c>auto</c> so the SDK selects the account's default model.
     /// </summary>
     /// <param name="options">Validated LLM inference options.</param>
     /// <param name="slot">Target model slot.</param>
-    /// <returns>Catalog model name in <c>copilot</c> mode, or <c>primary/reasoning</c>, <c>primary/vision</c>, / <c>verifier/entailment</c> in custom provider modes.</returns>
-    public static string ResolveActiveModelIdentifier(LlmInferenceOptions options, AgentModelSlot slot)
+    /// <returns>Catalog model name (or <see langword="null"/> for <c>auto</c>) in <c>copilot</c> mode, or <c>primary/reasoning</c>, <c>primary/vision</c>, / <c>verifier/entailment</c> in custom provider modes.</returns>
+    public static string? ResolveActiveModelIdentifier(LlmInferenceOptions options, AgentModelSlot slot)
     {
         ArgumentNullException.ThrowIfNull(options);
 
@@ -181,11 +240,11 @@ public sealed class SessionInferenceOptionsFactory
         {
             return slot switch
             {
-                AgentModelSlot.PrimaryReasoning => options.Model.Trim(),
+                AgentModelSlot.PrimaryReasoning => NormalizeCopilotModelIdentifier(options.Model),
                 AgentModelSlot.PrimaryVision => string.IsNullOrWhiteSpace(options.ExtractionVisionModel)
-                    ? options.Model.Trim()
-                    : options.ExtractionVisionModel.Trim(),
-                AgentModelSlot.VerifierEntailment => options.VerifierModel.Trim(),
+                    ? NormalizeCopilotModelIdentifier(options.Model)
+                    : NormalizeCopilotModelIdentifier(options.ExtractionVisionModel),
+                AgentModelSlot.VerifierEntailment => NormalizeCopilotModelIdentifier(options.VerifierModel),
                 _ => throw new ArgumentOutOfRangeException(nameof(slot), slot, "Unsupported AgentModelSlot."),
             };
         }
@@ -197,6 +256,17 @@ public sealed class SessionInferenceOptionsFactory
             AgentModelSlot.VerifierEntailment => VerifierEntailmentSelectionId,
             _ => throw new ArgumentOutOfRangeException(nameof(slot), slot, "Unsupported AgentModelSlot."),
         };
+    }
+
+    private static string? NormalizeCopilotModelIdentifier(string? rawModel)
+    {
+        if (string.IsNullOrWhiteSpace(rawModel))
+        {
+            return null;
+        }
+
+        string trimmed = rawModel.Trim();
+        return string.Equals(trimmed, "auto", StringComparison.OrdinalIgnoreCase) ? null : trimmed;
     }
 
     private static InferenceValidationResult EnsureValidInferenceOptions(LlmInferenceOptions options)
@@ -394,7 +464,152 @@ public sealed class SessionInferenceOptionsFactory
         }
     }
 
-    private static RuntimeConnection BuildRuntimeConnection(CopilotHarnessOptions harnessOptions, int idleSeconds) =>
+    private static void EnsureOwnerOnlyWritableDirectory(string directoryPath)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            _ = Directory.CreateDirectory(directoryPath);
+            return;
+        }
+
+        const UnixFileMode ownerOnlyMode = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
+        _ = Directory.CreateDirectory(directoryPath, ownerOnlyMode);
+        File.SetUnixFileMode(directoryPath, ownerOnlyMode);
+    }
+
+    private static string? ResolveGitHubToken(
+        CopilotHarnessOptions harnessOptions,
+        IReadOnlyDictionary<string, string?>? environmentOverride = null)
+    {
+        if (!string.IsNullOrWhiteSpace(harnessOptions.GitHubToken))
+        {
+            return harnessOptions.GitHubToken.Trim();
+        }
+
+        foreach (string envName in _gitHubTokenEnvVariableNames)
+        {
+            string? value = ReadEnvVariable(envName, environmentOverride);
+            if (!string.IsNullOrWhiteSpace(value))
+            {
+                return value.Trim();
+            }
+        }
+
+        return null;
+    }
+
+    private static string? ReadEnvVariable(
+        string name,
+        IReadOnlyDictionary<string, string?>? environmentOverride)
+    {
+        if (environmentOverride is null)
+        {
+            return Environment.GetEnvironmentVariable(name);
+        }
+
+        if (environmentOverride.TryGetValue(name, out string? direct))
+        {
+            return direct;
+        }
+
+        return environmentOverride
+            .FirstOrDefault(kv => string.Equals(kv.Key, name, StringComparison.OrdinalIgnoreCase))
+            .Value;
+    }
+
+    private static ClientGitHubOptions BuildClientGitHubOptions(LlmInferenceMode mode, string? gitHubToken)
+    {
+        if (mode != LlmInferenceMode.Copilot)
+        {
+            return new ClientGitHubOptions
+            {
+                UseLoggedInUser = false,
+            };
+        }
+
+        if (!string.IsNullOrWhiteSpace(gitHubToken))
+        {
+            return new ClientGitHubOptions
+            {
+                Token = gitHubToken,
+                UseLoggedInUser = false,
+            };
+        }
+
+        return new ClientGitHubOptions
+        {
+            UseLoggedInUser = true,
+        };
+    }
+
+    private static string? ResolveEffectiveBaseDirectory(LlmInferenceMode mode, string? gitHubToken, string runtimeStateDir) =>
+        mode == LlmInferenceMode.Copilot && string.IsNullOrWhiteSpace(gitHubToken)
+            ? null
+            : runtimeStateDir;
+
+    private static FrozenDictionary<string, string> BuildChildRuntimeEnvironment(
+        string? explicitGitHubToken = null,
+        IReadOnlyDictionary<string, string?>? environmentOverride = null)
+    {
+        var env = new Dictionary<string, string>(StringComparer.Ordinal);
+        if (environmentOverride is not null)
+        {
+            foreach (KeyValuePair<string, string?> entry in environmentOverride.Where(
+                static entry => !string.IsNullOrWhiteSpace(entry.Key)
+                    && entry.Value is not null
+                    && IsAllowedAmbientEnvironmentVariable(entry.Key)))
+            {
+                env[entry.Key] = entry.Value!;
+            }
+        }
+        else
+        {
+            System.Collections.IDictionary ambient = Environment.GetEnvironmentVariables();
+            foreach (System.Collections.DictionaryEntry entry in ambient)
+            {
+                if (entry.Key is not string key
+                    || string.IsNullOrWhiteSpace(key)
+                    || entry.Value is not string val
+                    || !IsAllowedAmbientEnvironmentVariable(key))
+                {
+                    continue;
+                }
+
+                env[key] = val;
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(explicitGitHubToken))
+        {
+            env["COPILOT_GITHUB_TOKEN"] = explicitGitHubToken.Trim();
+        }
+
+        env["COPILOT_TELEMETRY_DISABLED"] = "true";
+        env["DOTNET_CLI_TELEMETRY_OPTOUT"] = "1";
+        env["NO_COLOR"] = "1";
+
+        return env.ToFrozenDictionary(StringComparer.Ordinal);
+    }
+
+    private static bool IsAllowedAmbientEnvironmentVariable(string key)
+    {
+        if (key.StartsWith("TELEGRAM__", StringComparison.OrdinalIgnoreCase)
+            || key.StartsWith("AIMED__", StringComparison.OrdinalIgnoreCase)
+            || key.StartsWith("TELEGRAM_", StringComparison.OrdinalIgnoreCase)
+            || key.StartsWith("AIMED_", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        return _allowedAmbientEnvironmentKeys.Contains(key)
+            || key.StartsWith("AZURE_", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static RuntimeConnection BuildRuntimeConnection(
+        CopilotHarnessOptions harnessOptions,
+        IReadOnlyDictionary<string, string> childEnvironment,
+        string? effectiveBaseDirectory,
+        int idleSeconds) =>
         harnessOptions.Transport switch
         {
             CopilotTransportKind.LoopbackTcp => RuntimeConnection.ForSpawnedTcp(
@@ -402,16 +617,16 @@ public sealed class SessionInferenceOptionsFactory
                 connectionToken: RandomNumberGenerator.GetHexString(32, lowercase: true),
                 path: null,
                 args: null,
-                environment: _lockedDownRuntimeEnvironment,
+                environment: childEnvironment,
                 workingDirectory: harnessOptions.EmptyJailDirectory,
-                baseDirectory: harnessOptions.EmptyJailDirectory,
+                baseDirectory: effectiveBaseDirectory,
                 sessionIdleTimeoutSeconds: idleSeconds),
             _ => RuntimeConnection.ForSpawnedStdio(
                 path: null,
                 args: null,
-                environment: _lockedDownRuntimeEnvironment,
+                environment: childEnvironment,
                 workingDirectory: harnessOptions.EmptyJailDirectory,
-                baseDirectory: harnessOptions.EmptyJailDirectory,
+                baseDirectory: effectiveBaseDirectory,
                 sessionIdleTimeoutSeconds: idleSeconds),
         };
 

@@ -8,51 +8,41 @@ using AiMedical.Harness.Localization;
 namespace AiMedical.Bot.Host.Routing;
 
 /// <summary>
-/// Deterministic EN/RU/CS localized UI text catalog for <c>AiMedical.Bot.Host</c> ensuring 100% same-language mirroring (ADR-005).
+/// Deterministic EN/RU/CS localized plain-text catalog for <c>AiMedical.Bot.Host</c> enforcing same-language mirroring (ADR-005)
+/// and strict zero-emoji physician-grade tone (ADR-012).
 /// </summary>
 internal static class BotLocalizedTextCatalog
 {
     public static string CancelButton(string locale) =>
         LanguageMirroringService.NormalizeLocale(locale) switch
         {
-            LanguageMirroringService.RussianLocale => "✖️ Отмена",
-            LanguageMirroringService.CzechLocale => "✖️ Zrušit",
-            _ => "✖️ Cancel",
+            LanguageMirroringService.RussianLocale => "Отмена",
+            LanguageMirroringService.CzechLocale => "Zrušit",
+            _ => "Cancel",
         };
 
-    public static string OnboardingPromptDob(string locale, string displayName) =>
+    public static string InvalidBirthDateMessage(string locale) =>
         LanguageMirroringService.NormalizeLocale(locale) switch
         {
             LanguageMirroringService.RussianLocale =>
-                $"👋 Добро пожаловать, {displayName}!\nДля настройки вашего защищённого медицинского профиля введите дату рождения в формате YYYY-MM-DD (например, 1988-04-19).",
+                "Укажите корректную дату рождения в формате YYYY-MM-DD (не в будущем и не старше 125 лет).",
             LanguageMirroringService.CzechLocale =>
-                $"👋 Vítejte, {displayName}!\nPro dokončení zabezpečeného zdravotního profilu zadejte prosím datum narození ve formátu YYYY-MM-DD (např. 1988-04-19).",
+                "Zadejte platné datum narození ve formátu YYYY-MM-DD (nikoli v budoucnosti a nejvýše 125 let).",
             _ =>
-                $"👋 Welcome, {displayName}!\nTo set up your encrypted clinical profile, please reply with your Date of Birth in YYYY-MM-DD format (for example, 1988-04-19).",
+                "Please enter a valid Date of Birth in YYYY-MM-DD format (not in the future and within 125 years).",
         };
 
-    public static string OnboardingInvalidDob(string locale) =>
-        LanguageMirroringService.NormalizeLocale(locale) switch
-        {
-            LanguageMirroringService.RussianLocale =>
-                "⚠️ Укажите корректную дату рождения в формате YYYY-MM-DD (не в будущем и не старше 125 лет).",
-            LanguageMirroringService.CzechLocale =>
-                "⚠️ Zadejte platné datum narození ve formátu YYYY-MM-DD (nikoli v budoucnosti a nejvýše 125 let).",
-            _ =>
-                "⚠️ Please enter a valid Date of Birth in YYYY-MM-DD format (not in the future and within 125 years).",
-        };
-
-    public static string OnboardingPromptSexAtBirth(string locale, DateOnly dob)
+    public static string DependantSexAtBirthPrompt(string locale, DateOnly dob)
     {
         string formattedDob = dob.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
         return LanguageMirroringService.NormalizeLocale(locale) switch
         {
             LanguageMirroringService.RussianLocale =>
-                $"✓ Дата рождения: {formattedDob}\nВыберите биологический пол при рождении (используется для точных лабораторных референсных интервалов и расчёта СКФ):",
+                $"Дата рождения: {formattedDob}\nУкажите биологический пол при рождении (используется для лабораторных референсных интервалов и расчёта СКФ):",
             LanguageMirroringService.CzechLocale =>
-                $"✓ Datum narození: {formattedDob}\nVyberte biologické pohlaví při narození (pro přesné laboratorní referenční meze a výpočet eGFR):",
+                $"Datum narození: {formattedDob}\nVyberte biologické pohlaví při narození (pro laboratorní referenční meze a výpočet eGFR):",
             _ =>
-                $"✓ Date of Birth: {formattedDob}\nSelect biological sex recorded at birth (used for laboratory reference intervals and eGFR equations):",
+                $"Date of Birth: {formattedDob}\nSelect biological sex recorded at birth (used for laboratory reference intervals and eGFR equations):",
         };
     }
 
@@ -71,23 +61,30 @@ internal static class BotLocalizedTextCatalog
         int generalistThreadId = 0)
     {
         string normalized = LanguageMirroringService.NormalizeLocale(locale);
-        string disclaimer = SafetyDisclaimers.GetClinicalDisclaimer(normalized, age.IsPediatric);
+        bool isPediatric = selfProfile.IsDemographicsConfirmed && age.IsPediatric;
+        string disclaimer = SafetyDisclaimers.GetClinicalDisclaimer(normalized, isPediatric);
         string threadText = generalistThreadId.ToString(CultureInfo.InvariantCulture);
 
         return normalized switch
         {
             LanguageMirroringService.RussianLocale =>
-                $"✅ Профиль активирован: 🩺 Терапевт (Generalist) — {selfProfile.DisplayName} ({age.Years} г. · тема #{threadText}).\n\n" +
-                $"🔒 Напоминание о приватности Telegram: включите таймер автоудаления сообщений (24 ч – 7 дней), отключите предпросмотр уведомлений на экране блокировки и автосохранение в галерею.\n\n" +
-                $"Команды: /whoami, /topics, /patients, /dependant add, /chart, /trainer start.\n\n{disclaimer}",
+                $"General Physician — {selfProfile.DisplayName} (тема #{threadText}).\n\n" +
+                "Отправьте медицинский документ (PDF или снимок лабораторного отчёта, выписки или заключения) либо задайте клинический вопрос в свободной форме. " +
+                "Дата рождения и базовый анамнез определяются автоматически из загруженных отчётов или уточняются в диалоге.\n\n" +
+                "Рекомендация по приватности Telegram: включите автоудаление сообщений (24 ч - 7 дней), отключите предпросмотр уведомлений на экране блокировки и автосохранение в галерею.\n\n" +
+                $"Команды: /whoami, /topics, /patients, /dependant add, /chart.\n\n{disclaimer}",
             LanguageMirroringService.CzechLocale =>
-                $"✅ Profil aktivován: 🩺 Praktický lékař (Generalist) — {selfProfile.DisplayName} ({age.Years} let · vlákno #{threadText}).\n\n" +
-                $"🔒 Doporučení pro soukromí v Telegramu: zapněte automatické mazání zpráv (24 h – 7 dní), vypněte náhledy oznámení na zamčené obrazovce a ukládání do galerie.\n\n" +
-                $"Příkazy: /whoami, /topics, /patients, /dependant add, /chart, /trainer start.\n\n{disclaimer}",
+                $"General Physician — {selfProfile.DisplayName} (vlákno #{threadText}).\n\n" +
+                "Nahrajte klinický dokument (PDF nebo snímek laboratorního nálezu či lékařské zprávy) nebo napište svůj dotaz. " +
+                "Datum narození a základní anamnéza se doplní automaticky z nahrané zprávy nebo přirozeně v rozhovoru.\n\n" +
+                "Doporučení pro soukromí v Telegramu: zapněte automatické mazání zpráv (24 h - 7 dní), vypněte náhledy oznámení na zamčené obrazovce a ukládání do galerie.\n\n" +
+                $"Příkazy: /whoami, /topics, /patients, /dependant add, /chart.\n\n{disclaimer}",
             _ =>
-                $"✅ Profile activated: 🩺 Generalist — {selfProfile.DisplayName} ({age.Years}y · topic #{threadText}).\n\n" +
-                $"🔒 Telegram Privacy & Auto-Delete Reminder: enable a 24h–7d chat auto-delete timer, disable lock-screen message previews, and turn off save-to-gallery.\n\n" +
-                $"Commands: /whoami, /topics, /patients, /dependant add, /chart, /trainer start.\n\n{disclaimer}",
+                $"General Physician — {selfProfile.DisplayName} (thread #{threadText}).\n\n" +
+                "Upload a clinical PDF or image (laboratory report, specialist note, or diagnostic summary) or ask a clinical question directly. " +
+                "Your date of birth and baseline history will be populated automatically from uploaded reports or noted naturally during conversation.\n\n" +
+                "Telegram privacy note: consider enabling a 24h-7d chat auto-delete timer, disabling lock-screen message previews, and turning off save-to-gallery.\n\n" +
+                $"Commands: /whoami, /topics, /patients, /dependant add, /chart.\n\n{disclaimer}",
         };
     }
 
@@ -98,36 +95,15 @@ internal static class BotLocalizedTextCatalog
         string normalized = LanguageMirroringService.NormalizeLocale(locale);
         string header = normalized switch
         {
-            LanguageMirroringService.RussianLocale => "✅ Выделенные темы специалистов готовы:",
-            LanguageMirroringService.CzechLocale => "✅ Vyhrazená vlákna specialistů jsou připravena:",
-            _ => "✅ Your dedicated specialist threads are ready:",
+            LanguageMirroringService.RussianLocale => "Выделенные темы специалистов готовы:",
+            LanguageMirroringService.CzechLocale => "Vyhrazená vlákna specialistů jsou připravena:",
+            _ => "Dedicated specialist threads are ready:",
         };
         string footer = normalized switch
         {
-            LanguageMirroringService.RussianLocale => "Откройте нужную тему выше, чтобы общаться с выбранным специалистом. Команды: /topics, /patients, /dependant add.",
-            LanguageMirroringService.CzechLocale => "Otevřete vybrané vlákno výše pro komunikaci s daným specialistou. Příkazy: /topics, /patients, /dependant add.",
-            _ => "Open any thread above to chat with that specialist. Use /topics, /patients, or /dependant add at any time.",
-        };
-
-        return FormatTopicDirectoryMessage(header, topics, footer);
-    }
-
-    public static string RootThreadSpecialistHubMessage(
-        string locale,
-        IReadOnlyList<(string Title, int ThreadId)> topics)
-    {
-        string normalized = LanguageMirroringService.NormalizeLocale(locale);
-        string header = normalized switch
-        {
-            LanguageMirroringService.RussianLocale => "🧭 Каждый специалист работает в собственной отдельной теме (сообщения в корневом чате не обрабатываются):",
-            LanguageMirroringService.CzechLocale => "🧭 Každý specialista má vlastní vyhrazené vlákno (zprávy v kořenovém chatu se nezpracovávají):",
-            _ => "🧭 Each specialist runs in its own dedicated thread (messages in the root chat are not processed):",
-        };
-        string footer = normalized switch
-        {
-            LanguageMirroringService.RussianLocale => "Перейдите в одну из тем выше, либо отправьте /topics для проверки тем или /dependant add для добавления члена семьи.",
-            LanguageMirroringService.CzechLocale => "Přejděte do některého z vláken výše, nebo pošlete /topics pro jejich kontrolu či /dependant add pro přidání člena domácnosti.",
-            _ => "Open one of the threads above, or send /topics to refresh specialist threads or /dependant add to add a family member.",
+            LanguageMirroringService.RussianLocale => "Откройте нужную тему выше для консультации или тренировок, либо напишите вопрос или загрузите документ прямо здесь. Команды: /topics, /patients, /dependant add.",
+            LanguageMirroringService.CzechLocale => "Otevřete vybrané vlákno výše pro konzultaci nebo trénink, případně napište dotaz či nahrajte zprávu přímo sem. Příkazy: /topics, /patients, /dependant add.",
+            _ => "Open either thread above for clinical consultation or strength coaching, or send clinical questions and documents directly here. Commands: /topics, /patients, /dependant add.",
         };
 
         return FormatTopicDirectoryMessage(header, topics, footer);
@@ -142,7 +118,7 @@ internal static class BotLocalizedTextCatalog
         sb.AppendLine(header);
         foreach ((string title, int threadId) in topics)
         {
-            sb.AppendLine(CultureInfo.InvariantCulture, $"• {title} (#{threadId})");
+            sb.AppendLine(CultureInfo.InvariantCulture, $"- {title} (#{threadId})");
         }
 
         sb.AppendLine();
@@ -157,43 +133,60 @@ internal static class BotLocalizedTextCatalog
         TopicPurpose purpose)
     {
         string normalized = LanguageMirroringService.NormalizeLocale(locale);
+        bool confirmedPediatric = patient.IsDemographicsConfirmed && age.IsPediatric;
+
         if (purpose == TopicPurpose.PersonalTrainer)
         {
-            string modeNote = age.IsPediatric ? $" · {SafetyDisclaimers.GetPediatricBadge(normalized)}" : string.Empty;
+            string modeNote = confirmedPediatric ? $" | {SafetyDisclaimers.GetPediatricBadge(normalized)}" : string.Empty;
             return normalized switch
             {
-                LanguageMirroringService.RussianLocale => $"🏋️ {patient.DisplayName} (Персональный тренер · мед. контроль чтения активен{modeNote})",
-                LanguageMirroringService.CzechLocale => $"🏋️ {patient.DisplayName} (Osobní trenér · lékařský bezpečnostní kontext aktivní{modeNote})",
-                _ => $"🏋️ {patient.DisplayName} (Personal Trainer · Read-Only Medical Safety Active{modeNote})",
+                LanguageMirroringService.RussianLocale => $"{patient.DisplayName} — Персональный тренер (медицинский контекст чтения активен{modeNote})",
+                LanguageMirroringService.CzechLocale => $"{patient.DisplayName} — Osobní trenér (lékařský bezpečnostní kontext aktivní{modeNote})",
+                _ => $"{patient.DisplayName} — Personal Trainer (Read-Only Medical Context Active{modeNote})",
             };
         }
 
-        string defaultAdultIcon = patient.Relationship == PatientRelationship.Self ? "👤" : "🩺";
-        string icon = age.IsPediatric ? "🧒" : defaultAdultIcon;
-        string pedBadge = age.IsPediatric ? $" · {SafetyDisclaimers.GetPediatricBadge(normalized)}" : string.Empty;
-        return $"{icon} {patient.DisplayName} ({patient.Relationship} · {age.Years}y · {patient.SexAtBirth}{pedBadge})";
+        if (!patient.IsDemographicsConfirmed)
+        {
+            return normalized switch
+            {
+                LanguageMirroringService.RussianLocale => $"{patient.DisplayName} — Терапевт ({patient.Relationship})",
+                LanguageMirroringService.CzechLocale => $"{patient.DisplayName} — Praktický lékař ({patient.Relationship})",
+                _ => $"{patient.DisplayName} — General Physician ({patient.Relationship})",
+            };
+        }
+
+        string pedBadge = confirmedPediatric ? $" | {SafetyDisclaimers.GetPediatricBadge(normalized)}" : string.Empty;
+        return $"{patient.DisplayName} ({patient.Relationship}, {age.Years}y, {patient.SexAtBirth}{pedBadge})";
     }
 
     public static string FormatGeneralistTopicTitle(string displayName) =>
-        $"🩺 Generalist — {displayName}";
+        string.IsNullOrWhiteSpace(displayName)
+            ? "General Physician"
+            : $"General Physician — {displayName.Trim()}";
 
-    public static string FormatDependantTopicTitle(string displayName, bool isPediatric) =>
-        isPediatric
-            ? $"🧒 {displayName} (Pediatric)"
-            : $"🩺 {displayName}";
+    public static string FormatDependantTopicTitle(string displayName, bool isPediatric)
+    {
+        string cleanName = string.IsNullOrWhiteSpace(displayName) ? "Dependant" : displayName.Trim();
+        return isPediatric
+            ? $"{cleanName} (Pediatrics)"
+            : $"General Physician — {cleanName}";
+    }
 
     public static string FormatTrainerTopicTitle(string displayName) =>
-        $"🏋️ Personal Trainer — {displayName}";
+        string.IsNullOrWhiteSpace(displayName)
+            ? "Personal Trainer"
+            : $"Personal Trainer — {displayName.Trim()}";
 
     public static string UnmappedTopicBlockedMessage(string locale) =>
         LanguageMirroringService.NormalizeLocale(locale) switch
         {
             LanguageMirroringService.RussianLocale =>
-                "🛑 Эта тема форума не привязана ни к одному профилю пациента. Автоматический возврат к основному профилю отключён в целях безопасности. Привяжите тему к существующему профилю или создайте профиль иждивенца:",
+                "Эта тема форума не привязана ни к одному профилю пациента. Автоматический возврат к основному профилю отключён во избежание смешения медицинских записей. Привяжите тему к существующему профилю или добавьте члена семьи:",
             LanguageMirroringService.CzechLocale =>
-                "🛑 Toto téma fóra není přiřazeno žádnému profilu pacienta. Automatické přepnutí na hlavní profil je z bezpečnostních důvodů zablokováno. Přiřaďte téma k existujícímu pacientovi nebo vytvořte nového člena domácnosti:",
+                "Toto téma fóra není přiřazeno žádnému profilu pacienta. Automatické přepnutí na hlavní profil je z bezpečnostních důvodů zablokováno. Přiřaďte téma k existujícímu pacientovi nebo přidejte člena rodiny:",
             _ =>
-                "🛑 This Forum Topic is not bound to any patient profile. Automatic fallback to your primary profile is blocked to prevent cross-patient contamination. Bind an existing patient or register a new dependant:",
+                "This Forum Topic is not bound to any patient profile. Automatic fallback to your primary profile is disabled to prevent cross-patient record mixing. Bind an existing family member or add a new profile:",
         };
 
     public static string TrainerTopicUploadRefusedMessage(
@@ -209,14 +202,14 @@ internal static class BotLocalizedTextCatalog
         return normalized switch
         {
             LanguageMirroringService.RussianLocale => isSelfGeneral
-                ? $"🚫 Загрузка медицинских PDF и снимков в теме Персонального тренера запрещена (файл не скачан и не сохранён). Пожалуйста, отправьте медицинские документы для {patientDisplayName} в основной Клинический чат (General, тема #0)."
-                : $"🚫 Загрузка медицинских PDF и снимков в теме Персонального тренера запрещена (файл не скачан и не сохранён). Пожалуйста, отправьте медицинские документы в Клиническую тему Generalist профиля {patientDisplayName} (тема #{threadText}).",
+                ? $"Загрузка медицинских PDF и снимков в теме Персонального тренера запрещена (файл не скачан и не сохранён). Пожалуйста, отправьте медицинские документы для {patientDisplayName} в клинический чат (тема #0)."
+                : $"Загрузка медицинских PDF и снимков в теме Персонального тренера запрещена (файл не скачан и не сохранён). Пожалуйста, отправьте медицинские документы в тему General Physician профиля {patientDisplayName} (тема #{threadText}).",
             LanguageMirroringService.CzechLocale => isSelfGeneral
-                ? $"🚫 Nahrávání lékařských PDF a snímků v tématu Osobního trenéra je zablokováno (soubor nebyl stažen ani uložen). Nahrajte prosím klinické dokumenty pro {patientDisplayName} v hlavním Klinickém chatu (General, vlákno #0)."
-                : $"🚫 Nahrávání lékařských PDF a snímků v tématu Osobního trenéra je zablokováno (soubor nebyl stažen ani uložen). Nahrajte prosím klinické dokumenty v Klinickém tématu Generalist pacienta {patientDisplayName} (vlákno #{threadText}).",
+                ? $"Nahrávání lékařských PDF a snímků v tématu Osobního trenéra je zablokováno (soubor nebyl stažen ani uložen). Nahrajte prosím klinické dokumenty pro {patientDisplayName} v klinickém chatu (vlákno #0)."
+                : $"Nahrávání lékařských PDF a snímků v tématu Osobního trenéra je zablokováno (soubor nebyl stažen ani uložen). Nahrajte prosím klinické dokumenty v tématu General Physician pacienta {patientDisplayName} (vlákno #{threadText}).",
             _ => isSelfGeneral
-                ? $"🚫 Clinical PDF and image uploads are blocked inside the Personal Trainer Topic (zero files downloaded or stored). Please upload clinical documents for {patientDisplayName} in their Clinical Topic (General thread #0)."
-                : $"🚫 Clinical PDF and image uploads are blocked inside the Personal Trainer Topic (zero files downloaded or stored). Please upload clinical documents in {patientDisplayName}'s Generalist / Clinical Topic (thread #{threadText}).",
+                ? $"Clinical PDF and image uploads are blocked inside the Personal Trainer thread (no files downloaded or stored). Please upload clinical documents for {patientDisplayName} in the General Physician thread (#0)."
+                : $"Clinical PDF and image uploads are blocked inside the Personal Trainer thread (no files downloaded or stored). Please upload clinical documents in {patientDisplayName}'s General Physician thread (#{threadText}).",
         };
     }
 
@@ -238,11 +231,11 @@ internal static class BotLocalizedTextCatalog
         return normalized switch
         {
             LanguageMirroringService.RussianLocale =>
-                $"🛑 ЖЁСТКАЯ БЛОКИРОВКА НЕСОВПАДЕНИЯ ДАТЫ РОЖДЕНИЯ: дата рождения в документе ({docDobText}){nameClause} не совпадает с профилем активной темы {activePatient.DisplayName} ({activeDobText}). Импорт в активный профиль заблокирован без возможности принудительного обхода{matchHint}. Выберите действие:",
+                $"Несовпадение даты рождения: дата рождения в документе ({docDobText}){nameClause} не совпадает с профилем активной темы {activePatient.DisplayName} ({activeDobText}). Импорт в активный профиль заблокирован{matchHint}. Выберите действие:",
             LanguageMirroringService.CzechLocale =>
-                $"🛑 TVRDÁ BLOKACE NESHODY DATA NAROZENÍ: datum narození v dokumentu ({docDobText}){nameClause} neodpovídá aktivnímu profilu {activePatient.DisplayName} ({activeDobText}). Import do aktivního pacienta je trvale zablokován{matchHint}. Zvolte bezpečné řešení:",
+                $"Neshoda data narození: datum narození v dokumentu ({docDobText}){nameClause} neodpovídá aktivnímu profilu {activePatient.DisplayName} ({activeDobText}). Import do aktivního pacienta je zablokován{matchHint}. Zvolte další postup:",
             _ =>
-                $"🛑 HARD DOB MISMATCH BLOCK: document Date of Birth ({docDobText}){nameClause} conflicts with active Topic patient {activePatient.DisplayName} ({activeDobText}). Import into the active patient is strictly blocked{matchHint}. Choose how to handle this quarantined upload:",
+                $"Date of birth mismatch: document Date of Birth ({docDobText}){nameClause} conflicts with active patient {activePatient.DisplayName} ({activeDobText}). Import into the active profile is blocked{matchHint}. Select how to handle this upload:",
         };
     }
 
@@ -258,51 +251,62 @@ internal static class BotLocalizedTextCatalog
             return normalized switch
             {
                 LanguageMirroringService.RussianLocale =>
-                    $"⚠️ Дата рождения совпадает с {activePatient.DisplayName}, но имя в документе («{extractedName ?? "—"}») отличается. Подтвердить как вариант имени или удалить загрузку?",
+                    $"Дата рождения совпадает с {activePatient.DisplayName}, но имя в документе (\"{extractedName ?? "-"}\") отличается. Подтвердить как вариант имени или отклонить загрузку?",
                 LanguageMirroringService.CzechLocale =>
-                    $"⚠️ Datum narození souhlasí s {activePatient.DisplayName}, ale jméno v dokumentu („{extractedName ?? "—"}“) se liší. Potvrdit variantu jména nebo zahodit?",
+                    $"Datum narození souhlasí s {activePatient.DisplayName}, ale jméno v dokumentu (\"{extractedName ?? "-"}\") se liší. Potvrdit variantu jména nebo zahodit?",
                 _ =>
-                    $"⚠️ Date of Birth matches {activePatient.DisplayName}, but the printed name ('{extractedName ?? "—"}') differs. Confirm name alias for {activePatient.DisplayName} or discard?",
+                    $"Date of Birth matches {activePatient.DisplayName}, but the printed name ('{extractedName ?? "-"}') differs. Confirm name alias for {activePatient.DisplayName} or discard?",
             };
         }
 
         return normalized switch
         {
             LanguageMirroringService.RussianLocale =>
-                $"⚠️ В заголовке документа отсутствует дата рождения. Подтвердите принадлежность профилю {activePatient.DisplayName}, перенаправьте или удалите загрузку:",
+                $"В заголовке документа отсутствует дата рождения. Подтвердите принадлежность профилю {activePatient.DisplayName}, направьте члену семьи или отклоните загрузку:",
             LanguageMirroringService.CzechLocale =>
-                $"⚠️ V záhlaví dokumentu chybí datum narození. Potvrďte, že patří pacientovi {activePatient.DisplayName}, přesměrujte jej nebo zahoďte:",
+                $"V záhlaví dokumentu chybí datum narození. Potvrďte, že patří pacientovi {activePatient.DisplayName}, přesměrujte jej nebo zahoďte:",
             _ =>
-                $"⚠️ Document header does not contain a Date of Birth. Confirm ownership for {activePatient.DisplayName}, route to a dependant, or discard:",
+                $"Document header does not contain a Date of Birth. Confirm ownership for {activePatient.DisplayName}, route to a family member, or discard:",
         };
     }
+
+    public static string TurnProcessingErrorMessage(string locale) =>
+        LanguageMirroringService.NormalizeLocale(locale) switch
+        {
+            LanguageMirroringService.RussianLocale =>
+                "Не удалось завершить обработку запроса из-за ошибки серверной или языковой службы. Повторите попытку через минуту или проверьте конфигурацию сервера командой 'aimed doctor'.",
+            LanguageMirroringService.CzechLocale =>
+                "Požadavek se nepodařilo dokončit kvůli chybě serverové nebo jazykové služby. Zkuste to prosím za chvíli znovu, případně ověřte konfiguraci serveru příkazem 'aimed doctor'.",
+            _ =>
+                "Your request could not be completed due to a backend or inference service error. Please try again shortly, or verify server configuration with 'aimed doctor'.",
+        };
 
     public static string GoalDisplayLabel(string locale, TrainingGoalType goalType) =>
         (LanguageMirroringService.NormalizeLocale(locale), goalType) switch
         {
-            (LanguageMirroringService.RussianLocale, TrainingGoalType.Hypertrophy) => "💪 Гипертрофия",
-            (LanguageMirroringService.RussianLocale, TrainingGoalType.WeightGainHypertrophy) => "📈 Набор массы и гипертрофия",
-            (LanguageMirroringService.RussianLocale, TrainingGoalType.Strength) => "🏋️ Сила",
-            (LanguageMirroringService.RussianLocale, TrainingGoalType.FatLoss) => "🔥 Снижение жировой массы",
-            (LanguageMirroringService.RussianLocale, TrainingGoalType.BodyRecomposition) => "⚖️ Рекомпозиция",
-            (LanguageMirroringService.RussianLocale, TrainingGoalType.Endurance) => "🏃 Выносливость",
-            (LanguageMirroringService.RussianLocale, TrainingGoalType.RehabMobility) => "🧘 Мобильность и ОФП",
-            (LanguageMirroringService.RussianLocale, _) => "❤️ Общая физподготовка",
-            (LanguageMirroringService.CzechLocale, TrainingGoalType.Hypertrophy) => "💪 Hypertrofie",
-            (LanguageMirroringService.CzechLocale, TrainingGoalType.WeightGainHypertrophy) => "📈 Nabírání hmotnosti a hypertrofie",
-            (LanguageMirroringService.CzechLocale, TrainingGoalType.Strength) => "🏋️ Síla",
-            (LanguageMirroringService.CzechLocale, TrainingGoalType.FatLoss) => "🔥 Redukce tuku",
-            (LanguageMirroringService.CzechLocale, TrainingGoalType.BodyRecomposition) => "⚖️ Rekompozice",
-            (LanguageMirroringService.CzechLocale, TrainingGoalType.Endurance) => "🏃 Vytrvalost",
-            (LanguageMirroringService.CzechLocale, TrainingGoalType.RehabMobility) => "🧘 Mobilita a kompenzace",
-            (LanguageMirroringService.CzechLocale, _) => "❤️ Všeobecná kondice",
-            (_, TrainingGoalType.Hypertrophy) => "💪 Hypertrophy",
-            (_, TrainingGoalType.WeightGainHypertrophy) => "📈 Weight Gain & Hypertrophy",
-            (_, TrainingGoalType.Strength) => "🏋️ Strength",
-            (_, TrainingGoalType.FatLoss) => "🔥 Fat Loss",
-            (_, TrainingGoalType.BodyRecomposition) => "⚖️ Body Recomposition",
-            (_, TrainingGoalType.Endurance) => "🏃 Endurance",
-            (_, TrainingGoalType.RehabMobility) => "🧘 Rehab & Mobility",
-            _ => "❤️ General Fitness",
+            (LanguageMirroringService.RussianLocale, TrainingGoalType.Hypertrophy) => "Гипертрофия",
+            (LanguageMirroringService.RussianLocale, TrainingGoalType.WeightGainHypertrophy) => "Набор массы и гипертрофия",
+            (LanguageMirroringService.RussianLocale, TrainingGoalType.Strength) => "Сила",
+            (LanguageMirroringService.RussianLocale, TrainingGoalType.FatLoss) => "Снижение жировой массы",
+            (LanguageMirroringService.RussianLocale, TrainingGoalType.BodyRecomposition) => "Рекомпозиция",
+            (LanguageMirroringService.RussianLocale, TrainingGoalType.Endurance) => "Выносливость",
+            (LanguageMirroringService.RussianLocale, TrainingGoalType.RehabMobility) => "Мобильность и ОФП",
+            (LanguageMirroringService.RussianLocale, _) => "Общая физподготовка",
+            (LanguageMirroringService.CzechLocale, TrainingGoalType.Hypertrophy) => "Hypertrofie",
+            (LanguageMirroringService.CzechLocale, TrainingGoalType.WeightGainHypertrophy) => "Nabírání hmotnosti a hypertrofie",
+            (LanguageMirroringService.CzechLocale, TrainingGoalType.Strength) => "Síla",
+            (LanguageMirroringService.CzechLocale, TrainingGoalType.FatLoss) => "Redukce tuku",
+            (LanguageMirroringService.CzechLocale, TrainingGoalType.BodyRecomposition) => "Rekompozice",
+            (LanguageMirroringService.CzechLocale, TrainingGoalType.Endurance) => "Vytrvalost",
+            (LanguageMirroringService.CzechLocale, TrainingGoalType.RehabMobility) => "Mobilita a kompenzace",
+            (LanguageMirroringService.CzechLocale, _) => "Všeobecná kondice",
+            (_, TrainingGoalType.Hypertrophy) => "Hypertrophy",
+            (_, TrainingGoalType.WeightGainHypertrophy) => "Weight Gain & Hypertrophy",
+            (_, TrainingGoalType.Strength) => "Strength",
+            (_, TrainingGoalType.FatLoss) => "Fat Loss",
+            (_, TrainingGoalType.BodyRecomposition) => "Body Recomposition",
+            (_, TrainingGoalType.Endurance) => "Endurance",
+            (_, TrainingGoalType.RehabMobility) => "Rehab & Mobility",
+            _ => "General Fitness",
         };
 }

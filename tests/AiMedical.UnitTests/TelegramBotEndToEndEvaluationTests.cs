@@ -1,21 +1,27 @@
 using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
+using System.Globalization;
 using AiMedical.Bot.Host.Configuration;
 using AiMedical.Bot.Host.Hosting;
+using AiMedical.Bot.Host.Observability;
 using AiMedical.Bot.Host.Routing;
 using AiMedical.Bot.Host.Transport;
 using AiMedical.Domain.Clinical;
+using AiMedical.Domain.Configuration;
 using AiMedical.Domain.ControlPlane;
+using AiMedical.Domain.Ports;
 using AiMedical.Domain.Primitives;
 using AiMedical.Grounding.Security;
 using AiMedical.Harness.Abstractions;
 using AiMedical.Harness.Clinical;
+using AiMedical.Harness.Localization;
 using AiMedical.Harness.Security;
 using AiMedical.Storage.Migrations;
 using AiMedical.Storage.Pdf;
 using AiMedical.Storage.Repositories;
 using AiMedical.Storage.Security;
 using Microsoft.Data.Sqlite;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Xunit;
@@ -128,16 +134,22 @@ public sealed class TelegramBotEndToEndEvaluationTests : IDisposable
         await graph.Dispatcher.DispatchUpdateAsync(new BotInboundUpdate(10, 7001L, true, 7001L, 0, "/topics"), TestContext.Current.CancellationToken).ConfigureAwait(true);
         Assert.Equal(3, graph.Transport.CreatedForumTopics.Count);
 
-        // Sending a message or file in unbound root thread #0 never silently falls back or downloads files
-        graph.Transport.RegisterDownloadableFile("root-fallback-pdf", new byte[] { 0x25, 0x50, 0x44, 0x46 });
+        // Sending a message or file in an unmapped positive Forum Topic (#999) never silently falls back or downloads files
+        graph.Transport.RegisterDownloadableFile("unmapped-topic-pdf", new byte[] { 0x25, 0x50, 0x44, 0x46 });
         await graph.Dispatcher.DispatchUpdateAsync(new BotInboundUpdate(
-            11, 7001L, true, 7001L, 0, "hello in root",
-            new BotDocumentAttachment("root-fallback-pdf", "root.pdf", "application/pdf", 4)), TestContext.Current.CancellationToken).ConfigureAwait(true);
+            11, 7001L, true, 7001L, 999, "hello in unmapped topic",
+            new BotDocumentAttachment("unmapped-topic-pdf", "unmapped.pdf", "application/pdf", 4)), TestContext.Current.CancellationToken).ConfigureAwait(true);
         Assert.Empty(graph.Transport.DownloadedFileIds);
-        Assert.Contains("Generalist", graph.Transport.SentTexts[^1].Text, StringComparison.Ordinal);
-        Assert.Contains("Personal Trainer", graph.Transport.SentTexts[^1].Text, StringComparison.Ordinal);
+        Assert.Contains("not bound to any patient profile", graph.Transport.SentTexts[^1].Text, StringComparison.Ordinal);
+
+        // Root thread #0 responds clinically for Self without blocking behind a pointer
+        await graph.Dispatcher.DispatchUpdateAsync(new BotInboundUpdate(
+            12, 7001L, true, 7001L, 0, "Please summarize kidney function assessment principles."), TestContext.Current.CancellationToken).ConfigureAwait(true);
+        Assert.Contains((7001L, 0), graph.Transport.SentChatActions);
+        Assert.Contains("Informational notice (non-SaMD)", graph.Transport.SentTexts[^1].Text, StringComparison.Ordinal);
 
         await VerifyTrainerPdfRefusalAcrossLocalesAsync(graph, keyManager, userId, selfClinicalThreadId, selfTrainerThreadId).ConfigureAwait(true);
+        EmojiToneGuard.AssertAllTransportOutputsEmojiFree(graph.Transport);
     }
 
     [Fact]
@@ -175,8 +187,8 @@ public sealed class TelegramBotEndToEndEvaluationTests : IDisposable
         await graph.Dispatcher.DispatchUpdateAsync(new BotInboundUpdate(1, 7301L, true, 7301L, 0, "/start"), TestContext.Current.CancellationToken).ConfigureAwait(true);
 
         Assert.Equal(2, graph.Transport.CreatedForumTopics.Count);
-        Assert.Equal("🩺 Generalist — Alex Legacy", graph.Transport.CreatedForumTopics[0].Title);
-        Assert.Equal("🏋️ Personal Trainer — Alex Legacy", graph.Transport.CreatedForumTopics[1].Title);
+        Assert.Equal("General Physician — Alex Legacy", graph.Transport.CreatedForumTopics[0].Title);
+        Assert.Equal("Personal Trainer — Alex Legacy", graph.Transport.CreatedForumTopics[1].Title);
 
         int generalistThreadId = graph.Transport.CreatedForumTopics[0].ThreadId;
         int trainerThreadId = graph.Transport.CreatedForumTopics[1].ThreadId;
@@ -188,6 +200,7 @@ public sealed class TelegramBotEndToEndEvaluationTests : IDisposable
         await graph.Dispatcher.DispatchUpdateAsync(new BotInboundUpdate(2, 7301L, true, 7301L, 0, "/start"), TestContext.Current.CancellationToken).ConfigureAwait(true);
         await graph.Dispatcher.DispatchUpdateAsync(new BotInboundUpdate(3, 7301L, true, 7301L, generalistThreadId, "/topics"), TestContext.Current.CancellationToken).ConfigureAwait(true);
         Assert.Equal(2, graph.Transport.CreatedForumTopics.Count);
+        EmojiToneGuard.AssertAllTransportOutputsEmojiFree(graph.Transport);
     }
 
     [Fact]
@@ -248,14 +261,12 @@ public sealed class TelegramBotEndToEndEvaluationTests : IDisposable
             CancellationToken.None).ConfigureAwait(false);
 
         await graph.Dispatcher.DispatchUpdateAsync(new BotInboundUpdate(1, 7001L, true, 7001L, 0, $"/start {invite.PlaintextToken}", MessageId: 50)).ConfigureAwait(false);
-        await graph.Dispatcher.DispatchUpdateAsync(new BotInboundUpdate(2, 7001L, true, 7001L, 0, "1984-05-12")).ConfigureAwait(false);
-        await graph.Dispatcher.DispatchUpdateAsync(new BotInboundUpdate(3, 7001L, true, 7001L, 0, CallbackQueryId: "cb-self-sex", CallbackData: "onb:sex:m")).ConfigureAwait(false);
 
         Assert.Equal(2, graph.Transport.CreatedForumTopics.Count);
         (long _, int selfClinicalThreadId, string generalistTitle) = graph.Transport.CreatedForumTopics[0];
         (long _, int trainerThreadId, string trainerTitle) = graph.Transport.CreatedForumTopics[1];
-        Assert.Equal("🩺 Generalist — Jan Novák", generalistTitle);
-        Assert.Equal("🏋️ Personal Trainer — Jan Novák", trainerTitle);
+        Assert.Equal("General Physician — Jan Novák", generalistTitle);
+        Assert.Equal("Personal Trainer — Jan Novák", trainerTitle);
 
         Assert.Null(await graph.ControlRepo.ResolveActiveTopicRouteAsync(7001L, 0, CancellationToken.None).ConfigureAwait(false));
         TopicPatientRouteRecord selfRoute = (await graph.ControlRepo.ResolveActiveTopicRouteAsync(7001L, selfClinicalThreadId, CancellationToken.None).ConfigureAwait(false))!;
@@ -269,7 +280,7 @@ public sealed class TelegramBotEndToEndEvaluationTests : IDisposable
         await graph.Dispatcher.DispatchUpdateAsync(new BotInboundUpdate(7, 7001L, true, 7001L, selfClinicalThreadId, CallbackQueryId: "cb-eva-sex", CallbackData: "dep:sex:f")).ConfigureAwait(false);
 
         (long _, int evaThreadId, string evaTitle) = graph.Transport.CreatedForumTopics[2];
-        Assert.Contains("Pediatric", evaTitle, StringComparison.Ordinal);
+        Assert.Equal("Eva Nováková (Pediatrics)", evaTitle);
 
         await graph.Dispatcher.DispatchUpdateAsync(new BotInboundUpdate(8, 7001L, true, 7001L, selfClinicalThreadId, "/trainer start")).ConfigureAwait(false);
         Assert.Equal(3, graph.Transport.CreatedForumTopics.Count);
@@ -366,6 +377,7 @@ public sealed class TelegramBotEndToEndEvaluationTests : IDisposable
         Assert.Empty(Directory.EnumerateFiles(vaultDir, "*.pdf", SearchOption.AllDirectories));
 
         await RunEndToEndPersonalTrainerJourneyAndChartVerificationAsync(graph, vaultDir, selfClinicalThreadId, selfTrainerThreadId).ConfigureAwait(true);
+        EmojiToneGuard.AssertAllTransportOutputsEmojiFree(graph.Transport);
     }
 
     private async Task<(int SelfClinicalThreadId, int SelfTrainerThreadId)> OnboardAndIngestMultilingualCreatinineSeriesAsync(DisposableHostGraph graph)
@@ -378,8 +390,6 @@ public sealed class TelegramBotEndToEndEvaluationTests : IDisposable
             CancellationToken.None).ConfigureAwait(false);
 
         await graph.Dispatcher.DispatchUpdateAsync(new BotInboundUpdate(1, 7001L, true, 7001L, 0, $"/start {invite.PlaintextToken}")).ConfigureAwait(false);
-        await graph.Dispatcher.DispatchUpdateAsync(new BotInboundUpdate(2, 7001L, true, 7001L, 0, "1984-05-12")).ConfigureAwait(false);
-        await graph.Dispatcher.DispatchUpdateAsync(new BotInboundUpdate(3, 7001L, true, 7001L, 0, CallbackQueryId: "cb-sex", CallbackData: "onb:sex:m")).ConfigureAwait(false);
 
         int selfClinicalThreadId = graph.Transport.CreatedForumTopics[0].ThreadId;
         int selfTrainerThreadId = graph.Transport.CreatedForumTopics[1].ThreadId;
@@ -445,16 +455,18 @@ public sealed class TelegramBotEndToEndEvaluationTests : IDisposable
 
     private static async Task CompleteInteractiveTrainerGoalWizardAsync(DisposableHostGraph graph, int trainerThreadId)
     {
-        await graph.Dispatcher.DispatchUpdateAsync(new BotInboundUpdate(31, 7001L, true, 7001L, trainerThreadId, "/trainer goal")).ConfigureAwait(false);
-        int msgId = graph.Transport.SentTexts[^1].MessageId;
-        string[] steps = ["tgoal:type:0", "tgoal:days:4", "tgoal:mins:60", "tgoal:eq:0", "tgoal:eqok:1", "tgoal:defsum:1"];
-        for (int i = 0; i < steps.Length; i++)
-        {
-            await graph.Dispatcher.DispatchUpdateAsync(new BotInboundUpdate(
-                32 + i, 7001L, true, 7001L, trainerThreadId, CallbackQueryId: $"g-{i}", CallbackData: steps[i], MessageId: msgId)).ConfigureAwait(false);
-        }
+        await graph.Dispatcher.DispatchUpdateAsync(new BotInboundUpdate(
+            31,
+            7001L,
+            true,
+            7001L,
+            trainerThreadId,
+            "My goal is hypertrophy 4 days per week for 60 minutes using barbell rack and dumbbells.")).ConfigureAwait(false);
 
-        Assert.Contains("Training Goal Saved", graph.Transport.SentTexts[^1].Text, StringComparison.Ordinal);
+        SentBotTextRecord goalReply = graph.Transport.SentTexts[^1];
+        Assert.DoesNotContain("Step 1/5", goalReply.Text, StringComparison.OrdinalIgnoreCase);
+        Assert.Null(goalReply.InlineKeyboard);
+        Assert.Contains("Training goal saved", goalReply.Text, StringComparison.Ordinal);
     }
 
     [Theory]
@@ -563,8 +575,6 @@ public sealed class TelegramBotEndToEndEvaluationTests : IDisposable
             CancellationToken.None).ConfigureAwait(false);
 
         await graph.Dispatcher.DispatchUpdateAsync(new BotInboundUpdate(1, chatId, true, senderId, 0, $"/start {invite.PlaintextToken}", MessageId: 10)).ConfigureAwait(false);
-        await graph.Dispatcher.DispatchUpdateAsync(new BotInboundUpdate(2, chatId, true, senderId, 0, "1984-05-12")).ConfigureAwait(false);
-        await graph.Dispatcher.DispatchUpdateAsync(new BotInboundUpdate(3, chatId, true, senderId, 0, CallbackQueryId: "cb-poll-sex", CallbackData: "onb:sex:m")).ConfigureAwait(false);
         return graph.Transport.CreatedForumTopics[0].ThreadId;
     }
 
@@ -779,9 +789,10 @@ public sealed class TelegramBotEndToEndEvaluationTests : IDisposable
         (Guid userId, int trainerThreadId) = await ProvisionAlexAndMiaTrainerHouseholdAsync(graph).ConfigureAwait(true);
         await ExerciseTrainerGoalLogPainAndCoachingTurnsForAlexAsync(graph, trainerThreadId).ConfigureAwait(true);
 
-        Assert.Equal(2, blockedEvidenceChecks);
+        Assert.Equal(3, blockedEvidenceChecks);
         AssertCapturedTrainerRequestsScrubbedAndBlocklisted(agentTransport.CapturedRequests);
         await AssertTrainerVaultRowsScrubbedOfPatientNamesAsync(factory, userId).ConfigureAwait(true);
+        EmojiToneGuard.AssertAllTransportOutputsEmojiFree(graph.Transport);
     }
 
     private static ScriptedCopilotAgentTransport CreateNameBlocklistProbingTrainerTransport(
@@ -840,15 +851,12 @@ public sealed class TelegramBotEndToEndEvaluationTests : IDisposable
             CancellationToken.None).ConfigureAwait(false);
 
         await graph.Dispatcher.DispatchUpdateAsync(new BotInboundUpdate(1, 7201L, true, 7201L, 0, $"/start {invite.PlaintextToken}")).ConfigureAwait(false);
-        await graph.Dispatcher.DispatchUpdateAsync(new BotInboundUpdate(2, 7201L, true, 7201L, 0, "1988-03-14")).ConfigureAwait(false);
-        await graph.Dispatcher.DispatchUpdateAsync(new BotInboundUpdate(3, 7201L, true, 7201L, 0, CallbackQueryId: "cb-alex-sex", CallbackData: "onb:sex:m")).ConfigureAwait(false);
 
         await graph.Dispatcher.DispatchUpdateAsync(new BotInboundUpdate(4, 7201L, true, 7201L, 0, "/dependant add")).ConfigureAwait(false);
         await graph.Dispatcher.DispatchUpdateAsync(new BotInboundUpdate(5, 7201L, true, 7201L, 0, "Mia Novak")).ConfigureAwait(false);
         await graph.Dispatcher.DispatchUpdateAsync(new BotInboundUpdate(6, 7201L, true, 7201L, 0, "2015-09-01")).ConfigureAwait(false);
         await graph.Dispatcher.DispatchUpdateAsync(new BotInboundUpdate(7, 7201L, true, 7201L, 0, CallbackQueryId: "cb-mia-sex", CallbackData: "dep:sex:f")).ConfigureAwait(false);
 
-        await graph.Dispatcher.DispatchUpdateAsync(new BotInboundUpdate(8, 7201L, true, 7201L, 0, "/trainer start")).ConfigureAwait(false);
         int trainerThreadId = graph.Transport.CreatedForumTopics.Single(static t => t.Title.Contains("Personal Trainer", StringComparison.Ordinal)).ThreadId;
         return (userId, trainerThreadId);
     }
@@ -896,8 +904,8 @@ public sealed class TelegramBotEndToEndEvaluationTests : IDisposable
             .Where(static r => r.Role == AgentRoleKind.PersonalTrainerSafetyVerifier)
             .ToArray();
 
-        Assert.Equal(2, coachRequests.Length);
-        Assert.Equal(2, verifierRequests.Length);
+        Assert.Equal(3, coachRequests.Length);
+        Assert.Equal(3, verifierRequests.Length);
 
         foreach (AgentTurnRequest request in coachRequests.Concat(verifierRequests))
         {
@@ -951,6 +959,451 @@ public sealed class TelegramBotEndToEndEvaluationTests : IDisposable
                 Assert.DoesNotContain("Novak", persistedText, StringComparison.OrdinalIgnoreCase);
                 Assert.DoesNotContain("Mia", persistedText, StringComparison.OrdinalIgnoreCase);
             }
+        }
+    }
+
+    [Fact]
+    public async Task InstantDualPersonaCreation_StuckPendingOnboardingRecovery_ConversationalDemographics_AndZeroWizards_Verified_Async()
+    {
+        string vaultDir = _workspace.CreateChildDirectory("adr012-instant-personas-zero-wizards");
+        using var keyManager = new VaultKeyManager(vaultDir);
+        var factory = new SqlCipherConnectionFactory(keyManager);
+        await ControlPlaneSchemaMigrator.MigrateAsync(factory, _workspace.Clock, CancellationToken.None).ConfigureAwait(true);
+
+        var evidenceProvider = new StaticBiomedicalEvidenceProvider(_workspace.Clock);
+        using var agentTransport = CreateConversationalDemographicsAndTrainerTransport(evidenceProvider, _workspace.Clock);
+        using var graph = new DisposableHostGraph(keyManager, factory, _workspace.Clock, evidenceProvider: evidenceProvider, agentTransport: agentTransport);
+
+        (Guid userId, int generalistThreadId, int trainerThreadId) = await VerifyInstantStartDualPersonaProvisioningAsync(graph).ConfigureAwait(true);
+        await VerifyConversationalDemographicToolAndZeroWizardsAsync(graph, userId, generalistThreadId, trainerThreadId).ConfigureAwait(true);
+        await VerifyStuckPendingOnboardingAccountAutoRecoversWithoutDroppingTurnAsync(graph).ConfigureAwait(true);
+
+        EmojiToneGuard.AssertAllTransportOutputsEmojiFree(graph.Transport);
+    }
+
+    private async Task<(Guid UserId, int GeneralistThreadId, int TrainerThreadId)> VerifyInstantStartDualPersonaProvisioningAsync(
+        DisposableHostGraph graph)
+    {
+        DateTimeOffset now = _workspace.Clock.GetUtcNow();
+        Guid userId = UuidV7.NewUuidV7(now);
+        GeneratedInviteToken invite = InviteTokenGenerator.Generate();
+        _ = await graph.ControlRepo.CreateAccountWithInviteAsync(
+            new CreateAccountRequest(userId, UuidV7.NewUuidV7(now), "Martin Svoboda", VaultKeyManager.GenerateAccountSalt(), invite.TokenSha256, 30, "en", now),
+            CancellationToken.None).ConfigureAwait(false);
+
+        await graph.Dispatcher.DispatchUpdateAsync(
+            new BotInboundUpdate(1, 7601L, true, 7601L, 0, $"/start {invite.PlaintextToken}", MessageId: 50)).ConfigureAwait(false);
+
+        AccountRecord? activated = await graph.ControlRepo.GetAccountByIdAsync(userId, CancellationToken.None).ConfigureAwait(false);
+        Assert.NotNull(activated);
+        Assert.Equal(AccountStatus.Active, activated.Status);
+        Assert.Contains((7601L, 50), graph.Transport.DeletedMessages);
+
+        Assert.Equal(2, graph.Transport.CreatedForumTopics.Count);
+        Assert.Equal("General Physician — Martin Svoboda", graph.Transport.CreatedForumTopics[0].Title);
+        Assert.Equal("Personal Trainer — Martin Svoboda", graph.Transport.CreatedForumTopics[1].Title);
+
+        PatientProfile selfProfile = Assert.Single(await graph.VaultRepo.ListHouseholdPatientsAsync(userId, includeArchived: false, CancellationToken.None).ConfigureAwait(false));
+        Assert.False(selfProfile.IsDemographicsConfirmed);
+        Assert.All(graph.Transport.SentTexts, static msg => Assert.DoesNotContain("YYYY-MM-DD", msg.Text, StringComparison.Ordinal));
+        Assert.All(graph.Transport.SentTexts, static msg => Assert.Null(msg.InlineKeyboard));
+
+        return (userId, graph.Transport.CreatedForumTopics[0].ThreadId, graph.Transport.CreatedForumTopics[1].ThreadId);
+    }
+
+    private static async Task VerifyConversationalDemographicToolAndZeroWizardsAsync(
+        DisposableHostGraph graph,
+        Guid userId,
+        int generalistThreadId,
+        int trainerThreadId)
+    {
+        await graph.Dispatcher.DispatchUpdateAsync(
+            new BotInboundUpdate(2, 7601L, true, 7601L, generalistThreadId, "I am male, born 1985-04-12, and allergic to penicillin.")).ConfigureAwait(false);
+
+        PatientProfile updatedSelf = Assert.Single(await graph.VaultRepo.ListHouseholdPatientsAsync(userId, includeArchived: false, CancellationToken.None).ConfigureAwait(false));
+        Assert.True(updatedSelf.IsDemographicsConfirmed);
+        Assert.Equal(new DateOnly(1985, 4, 12), updatedSelf.DateOfBirth);
+        Assert.Equal(SexAtBirth.Male, updatedSelf.SexAtBirth);
+        Assert.Contains("Penicillin", updatedSelf.KnownAllergies, StringComparer.OrdinalIgnoreCase);
+
+        // Stale legacy onboarding and 5-step trainer wizard callbacks are acknowledged without opening any wizard
+        int textCountBeforeCallbacks = graph.Transport.SentTexts.Count;
+        await graph.Dispatcher.DispatchUpdateAsync(
+            new BotInboundUpdate(3, 7601L, true, 7601L, generalistThreadId, CallbackQueryId: "cb-legacy-onb", CallbackData: "onb:sex:m")).ConfigureAwait(false);
+        await graph.Dispatcher.DispatchUpdateAsync(
+            new BotInboundUpdate(4, 7601L, true, 7601L, trainerThreadId, CallbackQueryId: "cb-legacy-tgoal", CallbackData: "tgoal:type:0")).ConfigureAwait(false);
+        Assert.Equal(textCountBeforeCallbacks, graph.Transport.SentTexts.Count);
+        Assert.Contains("cb-legacy-onb", graph.Transport.AnsweredCallbackIds, StringComparer.Ordinal);
+        Assert.Contains("cb-legacy-tgoal", graph.Transport.AnsweredCallbackIds, StringComparer.Ordinal);
+
+        await graph.Dispatcher.DispatchUpdateAsync(
+            new BotInboundUpdate(5, 7601L, true, 7601L, trainerThreadId, "My training goal is hypertrophy 4 days a week for 60 minutes, and please write my routine.")).ConfigureAwait(false);
+
+        SentBotTextRecord routineReply = graph.Transport.SentTexts[^1];
+        Assert.DoesNotContain("Step 1/5", routineReply.Text, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("diary sessions reviewed", routineReply.Text, StringComparison.Ordinal);
+    }
+
+    private async Task VerifyStuckPendingOnboardingAccountAutoRecoversWithoutDroppingTurnAsync(DisposableHostGraph graph)
+    {
+        DateTimeOffset now = _workspace.Clock.GetUtcNow();
+        Guid stuckUserId = UuidV7.NewUuidV7(now.AddMinutes(5));
+        GeneratedInviteToken invite = InviteTokenGenerator.Generate();
+        _ = await graph.ControlRepo.CreateAccountWithInviteAsync(
+            new CreateAccountRequest(stuckUserId, UuidV7.NewUuidV7(now.AddMinutes(5)), "Klara Dvorakova", VaultKeyManager.GenerateAccountSalt(), invite.TokenSha256, 30, "en", now.AddMinutes(5)),
+            CancellationToken.None).ConfigureAwait(false);
+        _ = await graph.ControlRepo.RedeemInviteAtomicallyAsync(
+            invite.TokenSha256, UuidV7.NewUuidV7(now.AddMinutes(6)), 7602L, 7602L, now.AddMinutes(6), CancellationToken.None).ConfigureAwait(false);
+
+        AccountRecord? beforeTurn = await graph.ControlRepo.GetAccountByIdAsync(stuckUserId, CancellationToken.None).ConfigureAwait(false);
+        Assert.Equal(AccountStatus.PendingOnboarding, beforeTurn?.Status);
+
+        await graph.Dispatcher.DispatchUpdateAsync(
+            new BotInboundUpdate(10, 7602L, true, 7602L, 0, "What laboratory markers assess thyroid function?")).ConfigureAwait(false);
+
+        AccountRecord? afterTurn = await graph.ControlRepo.GetAccountByIdAsync(stuckUserId, CancellationToken.None).ConfigureAwait(false);
+        Assert.Equal(AccountStatus.Active, afterTurn?.Status);
+        Assert.Contains(graph.Transport.CreatedForumTopics, static t => t.ChatId == 7602L && string.Equals(t.Title, "General Physician — Klara Dvorakova", StringComparison.Ordinal));
+        Assert.Contains(graph.Transport.CreatedForumTopics, static t => t.ChatId == 7602L && string.Equals(t.Title, "Personal Trainer — Klara Dvorakova", StringComparison.Ordinal));
+
+        SentBotTextRecord klaraReply = graph.Transport.SentTexts.Last(static m => m.ChatId == 7602L && m.MessageThreadId == 0);
+        Assert.Contains("Informational notice (non-SaMD)", klaraReply.Text, StringComparison.Ordinal);
+    }
+
+    private static readonly string[] _penicillinAllergyList = ["Penicillin"];
+
+    private static ScriptedCopilotAgentTransport CreateConversationalDemographicsAndTrainerTransport(
+        StaticBiomedicalEvidenceProvider evidenceProvider,
+        TimeProvider timeProvider) =>
+        new(async (req, ct) =>
+        {
+            if (req.Role == AgentRoleKind.ClinicalTriageRouter
+                && req.ScrubbedUserPrompt.Contains("1985-04-12", StringComparison.Ordinal))
+            {
+                _ = await ScriptedCopilotAgentTransport.InvokeAllowedToolAsync<object>(
+                    req,
+                    "update_patient_demographics",
+                    new Dictionary<string, object?>(StringComparer.Ordinal)
+                    {
+                        ["dateOfBirthIso"] = "1985-04-12",
+                        ["approximateAgeYears"] = null,
+                        ["sexAtBirth"] = "male",
+                        ["knownAllergies"] = _penicillinAllergyList,
+                        ["chronicConditions"] = Array.Empty<string>(),
+                    },
+                    ct).ConfigureAwait(false);
+            }
+
+            return await ScriptedCopilotAgentTransport.DispatchDefaultRoleAsync(req, evidenceProvider, timeProvider, ct).ConfigureAwait(false);
+        });
+
+    [Fact]
+    public async Task RealHospitalPdf_NestedDecodeParmsPredictor12_InlineMultiAnalyteAndNarrativeConsultation_InGeneralPhysicianAndRootZero_Verified_Async()
+    {
+        string vaultDir = _workspace.CreateChildDirectory("adr012-real-hospital-pdf");
+        using var keyManager = new VaultKeyManager(vaultDir);
+        var factory = new SqlCipherConnectionFactory(keyManager);
+        await ControlPlaneSchemaMigrator.MigrateAsync(factory, _workspace.Clock, CancellationToken.None).ConfigureAwait(true);
+
+        var evidenceProvider = new StaticBiomedicalEvidenceProvider(_workspace.Clock);
+        using var agentTransport = CreateDocumentAndLabGroundedClinicalTransport(evidenceProvider, _workspace.Clock);
+        using var graph = new DisposableHostGraph(keyManager, factory, _workspace.Clock, evidenceProvider: evidenceProvider, agentTransport: agentTransport);
+
+        await VerifyHospitalPdfJourneyForChatAsync(graph, factory, 7701L, uploadInRootZero: false, decodeParmsBeforeFilter: false, uploadMessageId: 777).ConfigureAwait(true);
+        await VerifyHospitalPdfJourneyForChatAsync(graph, factory, 7702L, uploadInRootZero: true, decodeParmsBeforeFilter: true, uploadMessageId: 888).ConfigureAwait(true);
+
+        EmojiToneGuard.AssertAllTransportOutputsEmojiFree(graph.Transport);
+    }
+
+    private async Task VerifyHospitalPdfJourneyForChatAsync(
+        DisposableHostGraph graph,
+        SqlCipherConnectionFactory factory,
+        long chatId,
+        bool uploadInRootZero,
+        bool decodeParmsBeforeFilter,
+        int uploadMessageId)
+    {
+        const string narrativeConclusion =
+            "Klinicke zhodnoceni: Hranicni glykemie nalacno a zvyseny glykovany hemoglobin, doporucena kontrola za 3 mesice.";
+        (Guid userId, int targetThreadId, string runtimeBirthNumber) = await ProvisionPetrAndUploadHospitalPdfAsync(
+            graph, chatId, uploadInRootZero, decodeParmsBeforeFilter, uploadMessageId, narrativeConclusion).ConfigureAwait(false);
+
+        await AssertPersistedHospitalPdfObservationsAndRedactedTextAsync(
+            graph, factory, userId, chatId, targetThreadId, runtimeBirthNumber, narrativeConclusion).ConfigureAwait(false);
+
+        await VerifyBloodResultsConsultationHydratesLabsAndNarrativeAsync(
+            graph, chatId, targetThreadId, runtimeBirthNumber, narrativeConclusion).ConfigureAwait(false);
+    }
+
+    private async Task<(Guid UserId, int TargetThreadId, string RuntimeBirthNumber)> ProvisionPetrAndUploadHospitalPdfAsync(
+        DisposableHostGraph graph,
+        long chatId,
+        bool uploadInRootZero,
+        bool decodeParmsBeforeFilter,
+        int uploadMessageId,
+        string narrativeConclusion)
+    {
+        DateTimeOffset now = _workspace.Clock.GetUtcNow();
+        Guid userId = UuidV7.NewUuidV7(now.AddSeconds(chatId % 100));
+        GeneratedInviteToken invite = InviteTokenGenerator.Generate();
+        _ = await graph.ControlRepo.CreateAccountWithInviteAsync(
+            new CreateAccountRequest(userId, UuidV7.NewUuidV7(now), "Petr Horák", VaultKeyManager.GenerateAccountSalt(), invite.TokenSha256, 30, "en", now),
+            CancellationToken.None).ConfigureAwait(false);
+
+        long baseUpdateId = chatId * 10L;
+        await graph.Dispatcher.DispatchUpdateAsync(
+            new BotInboundUpdate(baseUpdateId + 1, chatId, true, chatId, 0, $"/start {invite.PlaintextToken}", MessageId: 11)).ConfigureAwait(false);
+
+        int generalistThreadId = graph.Transport.CreatedForumTopics
+            .Single(t => t.ChatId == chatId && t.Title.StartsWith("General Physician", StringComparison.Ordinal))
+            .ThreadId;
+        int targetThreadId = uploadInRootZero ? 0 : generalistThreadId;
+
+        string runtimeBirthNumber = SyntheticHospitalPdfBuilder.BuildRuntimeMod11CzechBirthNumber(85, 4, 12, 124);
+        byte[] hospitalPdf = SyntheticHospitalPdfBuilder.BuildNestedDecodeParmsFlatePdfBytes(
+            [
+                $"Pacient: Petr Horák Rodné číslo: {runtimeBirthNumber}",
+                "Laboratoř: Ústřední klinická biochemie Praha",
+                "Datum odběru: 28.11.2026 07:30",
+                "S-UREA: 5,6 mmol/l S-CREA: 101 umol/l S-CKDEPI: 1,34 ml/s/1,73m2 P-P-GLU: 6,1 mmol/l B-HbA1c: 47,0 mmol/mol",
+                narrativeConclusion,
+            ],
+            decodeParmsBeforeFilter: decodeParmsBeforeFilter);
+
+        string fileId = $"hosp-pdf-{chatId}";
+        graph.Transport.RegisterDownloadableFile(fileId, hospitalPdf);
+        int actionsBeforeUpload = graph.Transport.SentChatActions.Count(a => a == (chatId, targetThreadId));
+
+        await graph.Dispatcher.DispatchUpdateAsync(new BotInboundUpdate(
+            baseUpdateId + 2, chatId, true, chatId, targetThreadId, MessageId: uploadMessageId,
+            DocumentAttachment: new BotDocumentAttachment(fileId, "biochemie.pdf", "application/pdf", hospitalPdf.Length))).ConfigureAwait(false);
+
+        Assert.True(graph.Transport.SentChatActions.Count(a => a == (chatId, targetThreadId)) > actionsBeforeUpload);
+        Assert.DoesNotContain((chatId, uploadMessageId), graph.Transport.DeletedMessages);
+
+        SentBotTextRecord ingestionSummary = graph.Transport.SentTexts[^1];
+        Assert.DoesNotContain("qdoc:", string.Join(",", ingestionSummary.InlineKeyboard?.SelectMany(static r => r).Select(static b => b.CallbackData) ?? []), StringComparison.Ordinal);
+        Assert.Contains("Normalized laboratory observations: 5", ingestionSummary.Text, StringComparison.Ordinal);
+        return (userId, targetThreadId, runtimeBirthNumber);
+    }
+
+    private static async Task VerifyBloodResultsConsultationHydratesLabsAndNarrativeAsync(
+        DisposableHostGraph graph,
+        long chatId,
+        int targetThreadId,
+        string runtimeBirthNumber,
+        string narrativeConclusion)
+    {
+        int actionsBeforeQuestion = graph.Transport.SentChatActions.Count(a => a == (chatId, targetThreadId));
+        int capturedBeforeQuestion = graph.AgentTransport.CapturedRequests.Count;
+
+        await graph.Dispatcher.DispatchUpdateAsync(new BotInboundUpdate(
+            (chatId * 10L) + 3, chatId, true, chatId, targetThreadId, "Please comment on my blood results")).ConfigureAwait(false);
+
+        Assert.True(graph.Transport.SentChatActions.Count(a => a == (chatId, targetThreadId)) > actionsBeforeQuestion);
+        AgentTurnRequest synthesisReq = graph.AgentTransport.CapturedRequests
+            .Skip(capturedBeforeQuestion)
+            .Single(static r => r.Role == AgentRoleKind.ClinicalSynthesis);
+
+        Assert.Contains("80.4 mL/min/{1.73_m2}", synthesisReq.ScrubbedUserPrompt, StringComparison.Ordinal);
+        Assert.Contains("47 mmol/mol", synthesisReq.ScrubbedUserPrompt, StringComparison.Ordinal);
+        Assert.Contains("101 umol/L", synthesisReq.ScrubbedUserPrompt, StringComparison.Ordinal);
+        Assert.Contains("6.1 mmol/L", synthesisReq.ScrubbedUserPrompt, StringComparison.Ordinal);
+        Assert.Contains("5.6 mmol/L", synthesisReq.ScrubbedUserPrompt, StringComparison.Ordinal);
+        Assert.Contains("VerifiedClinicalDocuments", synthesisReq.ScrubbedUserPrompt, StringComparison.Ordinal);
+        Assert.Contains(narrativeConclusion, synthesisReq.ScrubbedUserPrompt, StringComparison.Ordinal);
+        Assert.DoesNotContain(runtimeBirthNumber, synthesisReq.ScrubbedUserPrompt, StringComparison.Ordinal);
+        Assert.DoesNotContain("Horák", synthesisReq.ScrubbedUserPrompt, StringComparison.OrdinalIgnoreCase);
+
+        SentBotTextRecord clinicalReply = graph.Transport.SentTexts[^1];
+        Assert.Contains("eGFR 80.4 mL/min/1.73m2 and HbA1c 47.0 mmol/mol", clinicalReply.Text, StringComparison.Ordinal);
+        EmojiToneGuard.AssertZeroEmojis(clinicalReply.Text, "HospitalPdfClinicalConsultationReply");
+    }
+
+    private static async Task AssertPersistedHospitalPdfObservationsAndRedactedTextAsync(
+        DisposableHostGraph graph,
+        SqlCipherConnectionFactory factory,
+        Guid userId,
+        long chatId,
+        int threadId,
+        string runtimeBirthNumber,
+        string expectedNarrative)
+    {
+        PatientProfile self = Assert.Single(await graph.VaultRepo.ListHouseholdPatientsAsync(userId, includeArchived: false, CancellationToken.None).ConfigureAwait(false));
+        Assert.True(self.IsDemographicsConfirmed);
+        Assert.Equal(new DateOnly(1985, 4, 12), self.DateOfBirth);
+
+        var scope = new SqlitePatientClinicalScope(
+            new PatientExecutionScope(userId, self.PatientId, PatientRelationship.Self, chatId, threadId, self.DateOfBirth, self.SexAtBirth, "en", isDemographicsConfirmed: true),
+            factory);
+
+        IReadOnlyList<LabObservationRecord> labs = await scope.GetLabObservationsAsync(null, null, null, 20, CancellationToken.None).ConfigureAwait(false);
+        Assert.Equal(5, labs.Count);
+        Assert.Contains(labs, static o => o.NumericValueCanonical == 5.6m && string.Equals(o.CanonicalUcumUnit?.Value, "mmol/L", StringComparison.Ordinal));
+        Assert.Contains(labs, static o => string.Equals(o.LoincCode?.Value, "2160-0", StringComparison.Ordinal) && o.NumericValueCanonical == 101m);
+        Assert.Contains(labs, static o => o.NumericValueCanonical == 80.4m && string.Equals(o.CanonicalUcumUnit?.Value, "mL/min/{1.73_m2}", StringComparison.Ordinal));
+        Assert.Contains(labs, static o => string.Equals(o.LoincCode?.Value, "2345-7", StringComparison.Ordinal) && o.NumericValueCanonical == 6.1m);
+        Assert.Contains(labs, static o => string.Equals(o.LoincCode?.Value, "4548-4", StringComparison.Ordinal) && o.NumericValueCanonical == 47.0m);
+
+        ClinicalDocumentRecord doc = Assert.Single(await scope.GetClinicalDocumentsAsync(10, CancellationToken.None).ConfigureAwait(false));
+        Assert.Equal(DocumentVerificationState.Verified, doc.VerificationState);
+        Assert.NotNull(doc.ExtractedRedactedText);
+        Assert.Contains(expectedNarrative, doc.ExtractedRedactedText, StringComparison.Ordinal);
+        Assert.Contains(DeterministicPdfExtractor.RedactedNationalIdPlaceholder, doc.ExtractedRedactedText, StringComparison.Ordinal);
+        Assert.DoesNotContain(runtimeBirthNumber, doc.ExtractedRedactedText, StringComparison.Ordinal);
+    }
+
+    private static ScriptedCopilotAgentTransport CreateDocumentAndLabGroundedClinicalTransport(
+        StaticBiomedicalEvidenceProvider evidenceProvider,
+        TimeProvider timeProvider) =>
+        new(async (req, ct) =>
+        {
+            if (req.Role == AgentRoleKind.ClinicalSynthesis)
+            {
+                System.Text.Json.JsonElement[] labs = (await ScriptedCopilotAgentTransport.InvokeAllowedToolAsync<System.Text.Json.JsonElement[]>(
+                    req,
+                    "get_lab_observations",
+                    new Dictionary<string, object?>(StringComparer.Ordinal) { ["loincCode"] = null, ["maxResults"] = 20 },
+                    ct).ConfigureAwait(false)) ?? [];
+
+                System.Text.Json.JsonElement[] docs = (await ScriptedCopilotAgentTransport.InvokeAllowedToolAsync<System.Text.Json.JsonElement[]>(
+                    req,
+                    "get_clinical_document_excerpts",
+                    new Dictionary<string, object?>(StringComparer.Ordinal) { ["maxResults"] = 5 },
+                    ct).ConfigureAwait(false)) ?? [];
+
+                string[] docProvIds = docs
+                    .Select(static d => d.GetProperty("documentProvenanceId").GetString()!)
+                    .ToArray();
+                Guid[] obsIds = labs
+                    .Select(static l => Guid.ParseExact(l.GetProperty("observationId").GetString()!, "D"))
+                    .ToArray();
+                EvidenceChunk chunk = evidenceProvider.ConfiguredChunks[0];
+
+                return new GroundedClinicalAdviceDto(
+                    DetectedLocale: "en",
+                    EmergencyEscalationTriggered: false,
+                    EmergencyEscalationBanner: null,
+                    Claims:
+                    [
+                        new ClinicalClaimDto(
+                            ClaimId: UuidV7.NewUuidV7(),
+                            Section: ClinicalAdviceSection.Labs,
+                            Kind: ClinicalClaimKind.PatientObservation,
+                            Statement: "Your biochemistry panel shows urea 5.6 mmol/L, creatinine 101 umol/L, eGFR 80.4 mL/min/1.73m2 and HbA1c 47.0 mmol/mol with fasting glucose 6.1 mmol/L; repeat HbA1c in 3 months as noted in the report.",
+                            LabObservationIds: obsIds,
+                            CalculationProvenanceIds: docProvIds,
+                            EvidenceChunkIds: [chunk.ChunkId],
+                            Citations: [new EvidenceCitationDto(chunk.SourceId, chunk.ChunkId, chunk.Tier, chunk.CanonicalExternalId, chunk.Title)]),
+                    ],
+                    ClarifyingQuestions: ["Are you currently taking any glucose-lowering medications or supplements?"],
+                    DisclaimerText: SafetyDisclaimers.GetClinicalDisclaimer("en", isPediatric: false));
+            }
+
+            return await ScriptedCopilotAgentTransport.DispatchDefaultRoleAsync(req, evidenceProvider, timeProvider, ct).ConfigureAwait(false);
+        });
+
+    [Fact]
+    public async Task AuthorizedTurnRuntimeOrAuthFailure_NeverLeavesUserInSilence_SendsLocalizedErrorReply_AndRedactsConsoleLogs_Async()
+    {
+        string vaultDir = _workspace.CreateChildDirectory("adr012-non-silent-redacted-failure");
+        using var keyManager = new VaultKeyManager(vaultDir);
+        var factory = new SqlCipherConnectionFactory(keyManager);
+        await ControlPlaneSchemaMigrator.MigrateAsync(factory, _workspace.Clock, CancellationToken.None).ConfigureAwait(true);
+
+        const string syntheticGitHubSecret = "TEST_REDACTED_COPILOT_PAT_SECRET_VALUE";
+        const string syntheticMasterSecret = "TEST_REDACTED_MASTER_KEY_SECRET_VALUE==";
+
+        (BotSecretRedactor redactor, RecordingLoggerProvider rawSink, ServiceProvider loggingProvider) =
+            CreateRedactedDispatcherLoggerPipeline(syntheticMasterSecret, syntheticGitHubSecret);
+        using (rawSink)
+        using (loggingProvider)
+        {
+            ILogger<BotUpdateDispatcher> redactedLogger = loggingProvider.GetRequiredService<ILogger<BotUpdateDispatcher>>();
+            using var throwingAgentTransport = new ScriptedCopilotAgentTransport((_, _) =>
+                throw new InvalidOperationException(
+                    $"Copilot runtime authentication failed: token={syntheticGitHubSecret} bot={TestConstants.GuardSafeTelegramBotToken} " +
+                    $"AIMED__MASTERKEYBASE64={syntheticMasterSecret} Authorization: Bearer {TestConstants.RedactedApiKeyPlaceholder}"));
+
+            using var graph = new DisposableHostGraph(
+                keyManager, factory, _workspace.Clock, agentTransport: throwingAgentTransport, secretRedactor: redactor, logger: redactedLogger);
+
+            await ExerciseFailingTurnsAcrossLocalesAndAssertRedactedLogsAsync(
+                graph, rawSink, syntheticGitHubSecret, syntheticMasterSecret).ConfigureAwait(true);
+            EmojiToneGuard.AssertAllTransportOutputsEmojiFree(graph.Transport);
+        }
+    }
+
+    private static (BotSecretRedactor Redactor, RecordingLoggerProvider RawSink, ServiceProvider Provider) CreateRedactedDispatcherLoggerPipeline(
+        string syntheticMasterSecret,
+        string syntheticGitHubSecret)
+    {
+        var tgOptions = new TelegramOptions
+        {
+            BotToken = TestConstants.GuardSafeTelegramBotToken,
+            BotUsername = TestConstants.DefaultBotUsername,
+        };
+        var infOptions = new LlmInferenceOptions
+        {
+            ApiKey = TestConstants.RedactedApiKeyPlaceholder,
+            VerifierApiKey = TestConstants.RedactedVerifierKeyPlaceholder,
+        };
+        var redactor = new BotSecretRedactor(tgOptions, infOptions, [syntheticMasterSecret, syntheticGitHubSecret]);
+        var rawSink = new RecordingLoggerProvider();
+        var loggingServices = new ServiceCollection();
+        loggingServices.AddSingleton(redactor);
+        loggingServices.AddLogging();
+        loggingServices.AddSingleton<ILoggerProvider>(rawSink);
+        loggingServices.UseRedactingLoggerProviders();
+        return (redactor, rawSink, loggingServices.BuildServiceProvider());
+    }
+
+    private async Task ExerciseFailingTurnsAcrossLocalesAndAssertRedactedLogsAsync(
+        DisposableHostGraph graph,
+        RecordingLoggerProvider rawSink,
+        string syntheticGitHubSecret,
+        string syntheticMasterSecret)
+    {
+        DateTimeOffset now = _workspace.Clock.GetUtcNow();
+        Guid userId = UuidV7.NewUuidV7(now);
+        GeneratedInviteToken invite = InviteTokenGenerator.Generate();
+        _ = await graph.ControlRepo.CreateAccountWithInviteAsync(
+            new CreateAccountRequest(userId, UuidV7.NewUuidV7(now), "Lucie Králová", VaultKeyManager.GenerateAccountSalt(), invite.TokenSha256, 30, "en", now),
+            CancellationToken.None).ConfigureAwait(false);
+
+        await graph.Dispatcher.DispatchUpdateAsync(new BotInboundUpdate(1, 7801L, true, 7801L, 0, $"/start {invite.PlaintextToken}")).ConfigureAwait(false);
+
+        int generalistThreadId = graph.Transport.CreatedForumTopics[0].ThreadId;
+        int trainerThreadId = graph.Transport.CreatedForumTopics[1].ThreadId;
+        (int ThreadId, string Prompt, string ExpectedLocale)[] failingTurns =
+        [
+            (generalistThreadId, "Please review my latest labs", "en"),
+            (generalistThreadId, "Пожалуйста прокомментируй мои анализы крови", "ru"),
+            (trainerThreadId, "Prosím sestav mi tréninkový plán na záda", "cs"),
+        ];
+
+        for (int i = 0; i < failingTurns.Length; i++)
+        {
+            (int threadId, string prompt, string expectedLocale) = failingTurns[i];
+            int sentBefore = graph.Transport.SentTexts.Count;
+            await graph.Dispatcher.DispatchUpdateAsync(new BotInboundUpdate(10 + i, 7801L, true, 7801L, threadId, prompt)).ConfigureAwait(false);
+
+            Assert.Equal(sentBefore + 1, graph.Transport.SentTexts.Count);
+            SentBotTextRecord errorReply = graph.Transport.SentTexts[^1];
+            Assert.Equal(threadId, errorReply.MessageThreadId);
+            Assert.Equal(BotLocalizedTextCatalog.TurnProcessingErrorMessage(expectedLocale), errorReply.Text);
+            EmojiToneGuard.AssertZeroEmojis(errorReply.Text, $"TurnErrorReply[{expectedLocale}]");
+        }
+
+        CapturedLogEntry[] errorLogs = rawSink.Entries.Where(static e => e.Level == LogLevel.Error).ToArray();
+        Assert.Equal(3, errorLogs.Length);
+        foreach (CapturedLogEntry logEntry in errorLogs)
+        {
+            Assert.Contains(nameof(InvalidOperationException), logEntry.Message, StringComparison.Ordinal);
+            Assert.DoesNotContain(syntheticGitHubSecret, logEntry.Message, StringComparison.Ordinal);
+            Assert.DoesNotContain(syntheticMasterSecret, logEntry.Message, StringComparison.Ordinal);
+            Assert.DoesNotContain(TestConstants.GuardSafeTelegramBotToken, logEntry.Message, StringComparison.Ordinal);
+            Assert.DoesNotContain(TestConstants.RedactedApiKeyPlaceholder, logEntry.Message, StringComparison.Ordinal);
         }
     }
 }

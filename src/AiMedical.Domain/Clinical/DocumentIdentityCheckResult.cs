@@ -24,6 +24,7 @@ public sealed record DocumentIdentityCheckResult
     /// <param name="nameSimilarityScore">Optional normalized name similarity score in <c>[0.0m, 1.0m]</c>.</param>
     /// <param name="suggestedHouseholdPatientId">Optional matching household patient UUIDv7 when <paramref name="branch"/> is <see cref="DocumentIdentityBranch.HouseholdMemberMismatch"/>.</param>
     /// <param name="allowedActions">Permitted resolution actions; must never permit importing into the active patient when DateOfBirth conflicts.</param>
+    /// <param name="isActivePatientDemographicsConfirmed">Whether <paramref name="activePatientDateOfBirth"/> has already been confirmed (<see langword="false"/> for instant onboarding placeholders).</param>
     public DocumentIdentityCheckResult(
         DocumentIdentityBranch branch,
         DocumentVerificationState verificationState,
@@ -33,7 +34,8 @@ public sealed record DocumentIdentityCheckResult
         DateOnly? extractedHeaderDateOfBirth,
         decimal? nameSimilarityScore,
         Guid? suggestedHouseholdPatientId,
-        IReadOnlyList<DocumentResolutionAction> allowedActions)
+        IReadOnlyList<DocumentResolutionAction> allowedActions,
+        bool isActivePatientDemographicsConfirmed = true)
     {
         ArgumentNullException.ThrowIfNull(allowedActions);
         if (activePatientId == Guid.Empty)
@@ -41,7 +43,9 @@ public sealed record DocumentIdentityCheckResult
             throw new ArgumentException("ActivePatientId must not be empty.", nameof(activePatientId));
         }
 
-        bool hasHardDobConflict = extractedHeaderDateOfBirth is DateOnly docDob && docDob != activePatientDateOfBirth;
+        bool hasHardDobConflict = isActivePatientDemographicsConfirmed
+            && extractedHeaderDateOfBirth is DateOnly docDob
+            && docDob != activePatientDateOfBirth;
         bool isDobConflictBranch = branch is DocumentIdentityBranch.HouseholdMemberMismatch or DocumentIdentityBranch.UnknownPersonDobMismatch;
 
         if ((hasHardDobConflict || isDobConflictBranch) && verificationState == DocumentVerificationState.Verified)
@@ -73,6 +77,7 @@ public sealed record DocumentIdentityCheckResult
         NameSimilarityScore = nameSimilarityScore;
         SuggestedHouseholdPatientId = suggestedHouseholdPatientId;
         AllowedActions = allowedActions;
+        IsActivePatientDemographicsConfirmed = isActivePatientDemographicsConfirmed;
     }
 
     /// <summary>
@@ -121,10 +126,17 @@ public sealed record DocumentIdentityCheckResult
     public IReadOnlyList<DocumentResolutionAction> AllowedActions { get; }
 
     /// <summary>
-    /// Gets a value indicating whether an extracted DateOfBirth conflicts with <see cref="ActivePatientDateOfBirth"/>.
+    /// Gets a value indicating whether <see cref="ActivePatientDateOfBirth"/> was already confirmed prior to evaluating this upload.
+    /// </summary>
+    public bool IsActivePatientDemographicsConfirmed { get; }
+
+    /// <summary>
+    /// Gets a value indicating whether an extracted DateOfBirth conflicts with a confirmed <see cref="ActivePatientDateOfBirth"/>.
     /// </summary>
     public bool HasHardDobConflict =>
-        ExtractedHeaderDateOfBirth is DateOnly docDob && docDob != ActivePatientDateOfBirth;
+        IsActivePatientDemographicsConfirmed
+        && ExtractedHeaderDateOfBirth is DateOnly docDob
+        && docDob != ActivePatientDateOfBirth;
 
     /// <summary>
     /// Gets a value indicating whether the upload may be committed immediately to the active patient without quarantine.
@@ -133,6 +145,14 @@ public sealed record DocumentIdentityCheckResult
         Branch == DocumentIdentityBranch.VerifiedMatch
         && VerificationState == DocumentVerificationState.Verified
         && !HasHardDobConflict;
+
+    /// <summary>
+    /// Gets a value indicating whether the host should adopt <see cref="ExtractedHeaderDateOfBirth"/> onto the unconfirmed active patient profile upon commit.
+    /// </summary>
+    public bool ShouldAdoptExtractedDemographicsForActivePatient =>
+        !IsActivePatientDemographicsConfirmed
+        && CanCommitDirectlyToActivePatient
+        && ExtractedHeaderDateOfBirth.HasValue;
 
     /// <summary>
     /// Gets a value indicating whether the user may confirm importing this document into the active patient.
@@ -164,7 +184,65 @@ public sealed record DocumentIdentityCheckResult
             extractedHeaderDateOfBirth: dateOfBirth,
             nameSimilarityScore: nameSimilarityScore,
             suggestedHouseholdPatientId: null,
-            allowedActions: []);
+            allowedActions: [],
+            isActivePatientDemographicsConfirmed: true);
+
+    /// <summary>
+    /// Creates a verified result for an unconfirmed active patient profile whose first clinical document supplies a DateOfBirth
+    /// not owned by any other household member (ADR-012).
+    /// </summary>
+    /// <param name="activePatientId">Active patient UUIDv7.</param>
+    /// <param name="placeholderDateOfBirth">Current unconfirmed placeholder DateOfBirth on the active patient.</param>
+    /// <param name="extractedHeaderName">Optional extracted header name.</param>
+    /// <param name="extractedDateOfBirth">DateOfBirth extracted from the uploaded document.</param>
+    /// <param name="nameSimilarityScore">Optional name similarity score.</param>
+    /// <returns>A verified <see cref="DocumentIdentityCheckResult"/> flagging demographic adoption.</returns>
+    public static DocumentIdentityCheckResult CreateVerifiedUnconfirmedPatientAdoption(
+        Guid activePatientId,
+        DateOnly placeholderDateOfBirth,
+        string? extractedHeaderName,
+        DateOnly extractedDateOfBirth,
+        decimal? nameSimilarityScore) =>
+        new(
+            branch: DocumentIdentityBranch.VerifiedMatch,
+            verificationState: DocumentVerificationState.Verified,
+            activePatientId: activePatientId,
+            activePatientDateOfBirth: placeholderDateOfBirth,
+            extractedHeaderName: extractedHeaderName,
+            extractedHeaderDateOfBirth: extractedDateOfBirth,
+            nameSimilarityScore: nameSimilarityScore,
+            suggestedHouseholdPatientId: null,
+            allowedActions: [],
+            isActivePatientDemographicsConfirmed: false);
+
+    /// <summary>
+    /// Creates a verified result for a single-patient (<c>Self</c>-only) household when an uploaded document has no conflicting DateOfBirth (ADR-012).
+    /// </summary>
+    /// <param name="activePatientId">Active patient UUIDv7.</param>
+    /// <param name="activePatientDateOfBirth">Active patient DateOfBirth.</param>
+    /// <param name="extractedHeaderName">Optional extracted header name.</param>
+    /// <param name="extractedDateOfBirth">Optional matching DateOfBirth when present.</param>
+    /// <param name="nameSimilarityScore">Optional name similarity score.</param>
+    /// <param name="isActivePatientDemographicsConfirmed">Whether the active patient's demographics are already confirmed.</param>
+    /// <returns>A verified <see cref="DocumentIdentityCheckResult"/> permitting immediate commit.</returns>
+    public static DocumentIdentityCheckResult CreateVerifiedSinglePatientHouseholdMatch(
+        Guid activePatientId,
+        DateOnly activePatientDateOfBirth,
+        string? extractedHeaderName,
+        DateOnly? extractedDateOfBirth,
+        decimal? nameSimilarityScore,
+        bool isActivePatientDemographicsConfirmed = true) =>
+        new(
+            branch: DocumentIdentityBranch.VerifiedMatch,
+            verificationState: DocumentVerificationState.Verified,
+            activePatientId: activePatientId,
+            activePatientDateOfBirth: activePatientDateOfBirth,
+            extractedHeaderName: extractedHeaderName,
+            extractedHeaderDateOfBirth: extractedDateOfBirth,
+            nameSimilarityScore: nameSimilarityScore,
+            suggestedHouseholdPatientId: null,
+            allowedActions: [],
+            isActivePatientDemographicsConfirmed: isActivePatientDemographicsConfirmed);
 
     /// <summary>
     /// Creates a Branch 2 (<see cref="DocumentIdentityBranch.HouseholdMemberMismatch"/>) result hard-blocking active-patient import and offering routing to the matched household member.
@@ -175,6 +253,7 @@ public sealed record DocumentIdentityCheckResult
     /// <param name="extractedHeaderName">Optional extracted header name.</param>
     /// <param name="extractedHeaderDateOfBirth">Optional extracted header DateOfBirth.</param>
     /// <param name="nameSimilarityScore">Optional similarity score against the active patient.</param>
+    /// <param name="isActivePatientDemographicsConfirmed">Whether the active patient's demographics are already confirmed.</param>
     /// <returns>A quarantined Branch 2 <see cref="DocumentIdentityCheckResult"/>.</returns>
     public static DocumentIdentityCheckResult CreateHouseholdMemberMismatch(
         Guid activePatientId,
@@ -182,7 +261,8 @@ public sealed record DocumentIdentityCheckResult
         Guid suggestedHouseholdPatientId,
         string? extractedHeaderName,
         DateOnly? extractedHeaderDateOfBirth,
-        decimal? nameSimilarityScore)
+        decimal? nameSimilarityScore,
+        bool isActivePatientDemographicsConfirmed = true)
     {
         if (suggestedHouseholdPatientId == Guid.Empty || suggestedHouseholdPatientId == activePatientId)
         {
@@ -203,7 +283,8 @@ public sealed record DocumentIdentityCheckResult
                 DocumentResolutionAction.RouteToMatchingDependantTopic,
                 DocumentResolutionAction.CreateNewDependantProfile,
                 DocumentResolutionAction.DiscardUpload,
-            ]);
+            ],
+            isActivePatientDemographicsConfirmed: isActivePatientDemographicsConfirmed);
     }
 
     /// <summary>
@@ -214,15 +295,17 @@ public sealed record DocumentIdentityCheckResult
     /// <param name="extractedHeaderName">Optional extracted header name.</param>
     /// <param name="conflictingDateOfBirth">Conflicting DateOfBirth printed on the document.</param>
     /// <param name="nameSimilarityScore">Optional similarity score.</param>
+    /// <param name="isActivePatientDemographicsConfirmed">Whether the active patient's demographics are already confirmed.</param>
     /// <returns>A quarantined Branch 3 <see cref="DocumentIdentityCheckResult"/>.</returns>
     public static DocumentIdentityCheckResult CreateUnknownPersonDobMismatch(
         Guid activePatientId,
         DateOnly activePatientDateOfBirth,
         string? extractedHeaderName,
         DateOnly conflictingDateOfBirth,
-        decimal? nameSimilarityScore)
+        decimal? nameSimilarityScore,
+        bool isActivePatientDemographicsConfirmed = true)
     {
-        if (conflictingDateOfBirth == activePatientDateOfBirth)
+        if (isActivePatientDemographicsConfirmed && conflictingDateOfBirth == activePatientDateOfBirth)
         {
             throw new ArgumentException("Conflicting DateOfBirth must differ from ActivePatientDateOfBirth for Branch 3.", nameof(conflictingDateOfBirth));
         }
@@ -240,7 +323,8 @@ public sealed record DocumentIdentityCheckResult
             [
                 DocumentResolutionAction.CreateNewDependantProfile,
                 DocumentResolutionAction.DiscardUpload,
-            ]);
+            ],
+            isActivePatientDemographicsConfirmed: isActivePatientDemographicsConfirmed);
     }
 
     /// <summary>

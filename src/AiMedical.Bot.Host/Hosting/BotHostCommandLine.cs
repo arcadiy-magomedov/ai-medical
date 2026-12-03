@@ -87,7 +87,15 @@ internal static partial class BotHostCommandLine
         IReadOnlyDictionary<string, string?> env = environmentOverride ?? SnapshotProcessEnvironment();
         List<string> bindingErrors = [];
         (TelegramOptions tgOptions, LlmInferenceOptions infOptions) = BindCredentialsAndInferenceOptions(env, bindingErrors);
-        BotSecretRedactor redactor = new(tgOptions, infOptions, [GetEnv(env, "AIMED__MASTERKEYBASE64")]);
+        BotSecretRedactor redactor = new(
+            tgOptions,
+            infOptions,
+            [
+                GetEnv(env, "AIMED__MASTERKEYBASE64"),
+                GetEnv(env, "COPILOT_GITHUB_TOKEN"),
+                GetEnv(env, "GH_TOKEN"),
+                GetEnv(env, "GITHUB_TOKEN"),
+            ]);
 
         (RootCommand rootCommand, Func<int> readHostExitCode) = CreateRootCommand(
             env,
@@ -249,7 +257,11 @@ internal static partial class BotHostCommandLine
         });
 
         builder.Services.AddSingleton(redactor);
-        builder.Services.AddLogging();
+        builder.Logging.AddSimpleConsole(options =>
+        {
+            options.SingleLine = true;
+            options.TimestampFormat = "yyyy-MM-ddTHH:mm:ssZ ";
+        });
         builder.Services.AddAiMedicalBotHost(tgOptions, hostOptions, infOptions, timeProvider);
         configureOverrides?.Invoke(builder.Services);
         builder.Services.UseRedactingLoggerProviders();
@@ -271,15 +283,14 @@ internal static partial class BotHostCommandLine
             await error.WriteLineAsync(redactedErrors).ConfigureAwait(false);
         }
 
-        if (configureOverrides is null)
-        {
-            return;
-        }
-
         ServiceCollection diagnosticServices = new();
         diagnosticServices.AddSingleton(redactor);
-        diagnosticServices.AddLogging();
-        configureOverrides(diagnosticServices);
+        diagnosticServices.AddLogging(logging => logging.AddSimpleConsole(options =>
+        {
+            options.SingleLine = true;
+            options.TimestampFormat = "yyyy-MM-ddTHH:mm:ssZ ";
+        }));
+        configureOverrides?.Invoke(diagnosticServices);
         diagnosticServices.UseRedactingLoggerProviders();
 
         ServiceProvider diagnosticProvider = diagnosticServices.BuildServiceProvider();
@@ -329,11 +340,16 @@ internal static partial class BotHostCommandLine
         bool telemetryDisabled = string.Equals(rawTelemetry?.Trim(), "true", StringComparison.OrdinalIgnoreCase)
             || string.Equals(rawTelemetry?.Trim(), "1", StringComparison.Ordinal);
 
+        string? gitHubToken = NullIfBlank(GetEnv(env, "COPILOT_GITHUB_TOKEN"))
+            ?? NullIfBlank(GetEnv(env, "GH_TOKEN"))
+            ?? NullIfBlank(GetEnv(env, "GITHUB_TOKEN"));
+
         return new AiMedHostOptions
         {
             DataRoot = resolvedDataRoot,
             InviteTtlMinutes = ttlMinutes,
             CopilotTelemetryDisabled = telemetryDisabled,
+            GitHubToken = gitHubToken,
         };
     }
 
@@ -380,15 +396,17 @@ internal static partial class BotHostCommandLine
         InferenceAuthMode auth = ParseStrictSnakeEnum(GetEnv(env, "AIMED__INFERENCE__AUTH"), "AIMED__INFERENCE__AUTH", defaultAuth, bindingErrors);
         InferenceAuthMode? verifierAuth = ParseOptionalStrictSnakeEnum<InferenceAuthMode>(GetEnv(env, "AIMED__INFERENCE__VERIFIERAUTH"), "AIMED__INFERENCE__VERIFIERAUTH", bindingErrors);
         bool allowLoopback = TryParseStrictBoolean(GetEnv(env, "AIMED__INFERENCE__ALLOWLOOPBACKHTTP"), "AIMED__INFERENCE__ALLOWLOOPBACKHTTP", fallback: false, bindingErrors);
+        string defaultPrimaryModel = mode == LlmInferenceMode.Copilot ? "auto" : "gpt-5.3-codex";
+        string defaultVerifierModel = mode == LlmInferenceMode.Copilot ? "auto" : "gpt-5.6-luna";
 
         return new LlmInferenceOptions
         {
             Mode = mode,
             BaseUrl = NullIfBlank(GetEnv(env, "AIMED__INFERENCE__BASEURL")),
-            Model = NullIfBlank(GetEnv(env, "AIMED__INFERENCE__MODEL")) ?? "gpt-5.3-codex",
+            Model = NullIfBlank(GetEnv(env, "AIMED__INFERENCE__MODEL")) ?? defaultPrimaryModel,
             ExtractionVisionModel = NullIfBlank(GetEnv(env, "AIMED__INFERENCE__EXTRACTIONVISIONMODEL")),
             VerifierBaseUrl = NullIfBlank(GetEnv(env, "AIMED__INFERENCE__VERIFIERBASEURL")),
-            VerifierModel = NullIfBlank(GetEnv(env, "AIMED__INFERENCE__VERIFIERMODEL")) ?? "gpt-5.6-luna",
+            VerifierModel = NullIfBlank(GetEnv(env, "AIMED__INFERENCE__VERIFIERMODEL")) ?? defaultVerifierModel,
             VerifierProviderType = NullIfBlank(GetEnv(env, "AIMED__INFERENCE__VERIFIERPROVIDERTYPE")),
             WireApi = wireApi,
             VerifierWireApi = verifierWireApi,

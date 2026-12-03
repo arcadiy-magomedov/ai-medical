@@ -15,6 +15,9 @@ internal sealed partial class CliSecretRedactor
         "AIMED__INFERENCE__VERIFIERAPIKEY",
         "AIMED__INFERENCE__PROVIDERS__PRIMARY__APIKEY",
         "AIMED__INFERENCE__PROVIDERS__VERIFIER__APIKEY",
+        "COPILOT_GITHUB_TOKEN",
+        "GH_TOKEN",
+        "GITHUB_TOKEN",
         VaultKeyManager.MasterKeyEnvironmentVariable,
     ];
 

@@ -1,12 +1,56 @@
+using System.Text;
+
 namespace AiMedical.Harness.Localization;
 
 /// <summary>
 /// Provides deterministic localized (<c>en</c>, <c>ru</c>, <c>cs</c>) non-SaMD clinical disclaimers,
-/// non-rehabilitative Personal Trainer disclaimers, <c>Pediatric (&lt;18y)</c> visual badges, and
-/// urgent emergency clinical and exertional stop-activity escalation banners.
+/// non-rehabilitative Personal Trainer disclaimers, <c>Pediatric (&lt;18y)</c> visual badges,
+/// urgent emergency clinical and exertional stop-activity escalation banners, and ADR-012 plain-text tone guards.
 /// </summary>
 public static class SafetyDisclaimers
 {
+    /// <summary>
+    /// Mandatory ADR-012 zero-emoji professional plain-text instruction appended to every LLM role's <c>SystemInstructions</c>.
+    /// </summary>
+    public const string ProfessionalPlainTextToneRule =
+        "TONE RULE: Communicate like a calm, experienced physician or strength coach in clear, professional plain text. NEVER use emojis, emoticons, or decorative symbols anywhere in your output.";
+
+    /// <summary>
+    /// Deterministically removes emoji pictographs, variation selectors, and dingbats from <paramref name="text"/>
+    /// while preserving all ASCII, Cyrillic, Czech diacritics, and standard clinical punctuation.
+    /// </summary>
+    /// <param name="text">Input text to sanitize.</param>
+    /// <returns>Emoji-free plain text.</returns>
+    public static string StripEmojisAndDecorativeSymbols(string? text)
+    {
+        if (string.IsNullOrEmpty(text))
+        {
+            return text ?? string.Empty;
+        }
+
+        if (!text.EnumerateRunes().Any(IsEmojiOrDecorativeRune))
+        {
+            return text;
+        }
+
+        var sb = new StringBuilder(text.Length);
+        foreach (Rune rune in text.EnumerateRunes().Where(static r => !IsEmojiOrDecorativeRune(r)))
+        {
+            _ = sb.Append(rune);
+        }
+
+        return sb.ToString().Trim();
+    }
+
+    private static bool IsEmojiOrDecorativeRune(Rune rune) =>
+        rune.Value is (>= 0x1F000 and <= 0x1FAFF)
+            or (>= 0x2600 and <= 0x27BF)
+            or (>= 0x2300 and <= 0x23FF)
+            or 0xFE0E
+            or 0xFE0F
+            or 0x200D
+            or 0x20E3;
+
     /// <summary>
     /// Returns the localized visual badge identifying pediatric/youth clinical and training mode (<c>Age &lt; 18y</c>).
     /// </summary>

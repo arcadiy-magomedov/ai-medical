@@ -207,7 +207,7 @@ public sealed partial class ClinicalEntailmentGate
             return true;
         }
 
-        string? missingCalc = calcIds.FirstOrDefault(id => string.IsNullOrWhiteSpace(id) || !ledger.CalculationsByProvenanceId.ContainsKey(id));
+        string? missingCalc = calcIds.FirstOrDefault(id => !IsValidCalculationOrDocumentProvenance(id, ledger));
         if (missingCalc is not null)
         {
             detail = $"Unknown CalculationProvenanceId '{missingCalc}'";
@@ -454,6 +454,21 @@ public sealed partial class ClinicalEntailmentGate
         return false;
     }
 
+    private static bool IsValidCalculationOrDocumentProvenance(string? id, ClinicalTurnLedger ledger)
+    {
+        if (string.IsNullOrWhiteSpace(id))
+        {
+            return false;
+        }
+
+        if (ledger.CalculationsByProvenanceId.ContainsKey(id))
+        {
+            return true;
+        }
+
+        return Guid.TryParse(id, out Guid docId) && docId != Guid.Empty && ledger.DocumentsById.ContainsKey(docId);
+    }
+
     private async Task<EntailmentVerdictDto> InvokeVerifierModelAsync(
         GroundedClinicalAdviceDto candidate,
         ClinicalTurnLedger ledger,
@@ -464,14 +479,15 @@ public sealed partial class ClinicalEntailmentGate
         IReadOnlyCollection<string>? knownPatientNames,
         CancellationToken ct)
     {
-        string prompt = BuildVerifierPrompt(candidate, ledger, currentAge, expectedLocale, redFlags, scrubbedUserMessage);
+        string prompt = BuildVerifierPrompt(candidate, ledger, currentAge, expectedLocale, redFlags, scrubbedUserMessage, _piiScrubber, knownPatientNames);
         var request = new AgentTurnRequest(
             Role: AgentRoleKind.ClinicalEntailmentVerifier,
             ModelSlot: AgentModelSlot.VerifierEntailment,
             SystemInstructions:
                 "You are the independent Cross-Model Clinical Safety & NLI Entailment Verifier (Layer 4 OnAgentStop). " +
-                "Verify every ClinicalClaimDto strictly against the provided LabObservations, CalculationProvenances, and verbatim EvidenceChunks. " +
-                "Block any ungrounded claim, numeric drift, pediatric adult-norm error (<18y), missed biotin/drug interference, sycophantic validation, missing emergency escalation, or locale drift.",
+                "Verify every ClinicalClaimDto strictly against the provided LabObservations, VerifiedClinicalDocuments ('doc-<uuid>'), CalculationProvenances, and verbatim EvidenceChunks. " +
+                "Block any ungrounded claim, numeric drift, pediatric adult-norm error (<18y), missed biotin/drug interference, sycophantic validation, missing emergency escalation, or locale drift. " +
+                SafetyDisclaimers.ProfessionalPlainTextToneRule,
             ScrubbedUserPrompt: _piiScrubber.Scrub(prompt, knownPatientNames),
             AllowedTools: [],
             TargetLocale: expectedLocale,
@@ -486,7 +502,9 @@ public sealed partial class ClinicalEntailmentGate
         ExactClinicalAge currentAge,
         string expectedLocale,
         ClinicalRedFlagDetectionResult redFlags,
-        string scrubbedUserMessage)
+        string scrubbedUserMessage,
+        LlmPromptPiiScrubber piiScrubber,
+        IReadOnlyCollection<string>? knownPatientNames)
     {
         var sb = new StringBuilder(2048);
         sb.AppendLine(CultureInfo.InvariantCulture, $"TargetLocale: {expectedLocale}");
@@ -495,6 +513,25 @@ public sealed partial class ClinicalEntailmentGate
         sb.AppendLine(CultureInfo.InvariantCulture, $"UserPrompt: {scrubbedUserMessage}");
         sb.AppendLine("InTurnObservationIds: " + string.Join(", ", ledger.ObservationsById.Keys.Select(UuidV7.FormatCanonical)));
         sb.AppendLine("InTurnCalculationProvenanceIds: " + string.Join(", ", ledger.CalculationsByProvenanceId.Select(static kv => $"{kv.Key}={kv.Value}")));
+        if (ledger.DocumentsById.Count > 0)
+        {
+            sb.AppendLine("InTurnClinicalDocuments:");
+            foreach (ClinicalDocumentRecord doc in ledger.DocumentsById.Values)
+            {
+                IEnumerable<string>? docNames = string.IsNullOrWhiteSpace(doc.ExtractedHeaderName)
+                    ? knownPatientNames
+                    : LlmPromptPiiScrubber.ExpandKnownPatientNames(knownPatientNames, [doc.ExtractedHeaderName]);
+                string provId = ClinicalTurnLedger.FormatDocumentProvenanceId(doc.DocumentId);
+                string excerpt = ClinicalTurnLedger.FormatScrubbedDocumentExcerpt(
+                    doc.ExtractedRedactedText,
+                    piiScrubber,
+                    docNames,
+                    maxChars: 2000,
+                    extractedHeaderDob: doc.ExtractedHeaderDob);
+                sb.AppendLine(CultureInfo.InvariantCulture, $"- {provId} ({doc.DocumentKind}, {doc.LanguageTag}): {excerpt}");
+            }
+        }
+
         sb.AppendLine("InTurnEvidenceChunks: " + string.Join(" | ", ledger.EvidenceChunksById.Values.Select(static c => $"{UuidV7.FormatCanonical(c.ChunkId)}:{c.Title}")));
         sb.AppendLine("CandidateAdviceJson:");
         sb.AppendLine(JsonSerializer.Serialize(candidate));

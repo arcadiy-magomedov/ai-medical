@@ -2,14 +2,13 @@ using System.Collections.Concurrent;
 using System.Security.Cryptography;
 using AiMedical.Domain.Clinical;
 using AiMedical.Domain.Primitives;
-using AiMedical.Domain.Training;
 using AiMedical.Storage.Pdf;
 
 namespace AiMedical.Bot.Host.Routing;
 
 /// <summary>
-/// Thread-safe server-indexed wizard, callback token, and rate-limiter store ensuring compact <c>&lt;= 64</c>-byte
-/// Telegram <c>callback_data</c> envelopes with zero PHI serialized onto button payloads (<c>specs/04</c> Section 6.2).
+/// Thread-safe server-indexed callback token, dependant prompt, and rate-limiter store ensuring compact <c>&lt;= 64</c>-byte
+/// Telegram <c>callback_data</c> envelopes with zero PHI serialized onto button payloads (<c>specs/04</c> Section 6.2 &amp; ADR-012).
 /// </summary>
 internal sealed class BotSessionStateStore
 {
@@ -17,9 +16,7 @@ internal sealed class BotSessionStateStore
     private static readonly TimeSpan _redemptionRateWindow = TimeSpan.FromMinutes(15);
     private static readonly TimeSpan _stateExpiry = TimeSpan.FromHours(1);
 
-    private readonly ConcurrentDictionary<(Guid UserId, long ChatId), OnboardingWizardState> _onboardingByAccount = new();
     private readonly ConcurrentDictionary<(long ChatId, int ThreadId), DependantWizardState> _dependantWizards = new();
-    private readonly ConcurrentDictionary<(long ChatId, int ThreadId), TrainerGoalWizardState> _trainerGoalWizards = new();
     private readonly ConcurrentDictionary<string, WorkoutSetCallbackTarget> _workoutSetTargets = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<(long ChatId, int ThreadId), PendingWorkoutMutationPrompt> _workoutMutationPrompts = new();
     private readonly ConcurrentDictionary<string, QuarantinedUploadContext> _quarantinedUploads = new(StringComparer.Ordinal);
@@ -51,20 +48,6 @@ internal sealed class BotSessionStateStore
         }
     }
 
-    public OnboardingWizardState GetOrCreateOnboarding(Guid userId, long chatId, string initialLocale) =>
-        _onboardingByAccount.GetOrAdd(
-            (userId, chatId),
-            _ => new OnboardingWizardState
-            {
-                PreferredLocale = initialLocale,
-            });
-
-    public OnboardingWizardState? TryGetOnboarding(Guid userId, long chatId) =>
-        _onboardingByAccount.TryGetValue((userId, chatId), out OnboardingWizardState? state) ? state : null;
-
-    public void ClearOnboarding(Guid userId, long chatId) =>
-        _onboardingByAccount.TryRemove((userId, chatId), out _);
-
     public DependantWizardState StartDependantWizard(
         long chatId,
         int threadId,
@@ -87,22 +70,6 @@ internal sealed class BotSessionStateStore
 
     public bool ClearDependantWizard(long chatId, int threadId) =>
         _dependantWizards.TryRemove((chatId, threadId), out _);
-
-    public TrainerGoalWizardState StartTrainerGoalWizard(long chatId, int threadId)
-    {
-        var state = new TrainerGoalWizardState
-        {
-            Token8 = NewToken8(),
-        };
-        _trainerGoalWizards[(chatId, threadId)] = state;
-        return state;
-    }
-
-    public TrainerGoalWizardState? TryGetTrainerGoalWizard(long chatId, int threadId) =>
-        _trainerGoalWizards.TryGetValue((chatId, threadId), out TrainerGoalWizardState? state) ? state : null;
-
-    public bool ClearTrainerGoalWizard(long chatId, int threadId) =>
-        _trainerGoalWizards.TryRemove((chatId, threadId), out _);
 
     public string RegisterWorkoutSetTarget(WorkoutSetCallbackTarget target)
     {
@@ -190,21 +157,11 @@ internal sealed class BotSessionStateStore
     public void ClearAllWizardsForThread(long chatId, int threadId)
     {
         ClearDependantWizard(chatId, threadId);
-        ClearTrainerGoalWizard(chatId, threadId);
         ClearPendingWorkoutMutation(chatId, threadId);
     }
 
     public static DateTimeOffset ComputeDefaultExpiry(DateTimeOffset nowUtc) =>
         nowUtc.Add(_stateExpiry);
-
-    internal sealed class OnboardingWizardState
-    {
-        public string PreferredLocale { get; set; } = "en";
-
-        public DateOnly? DateOfBirth { get; set; }
-
-        public SexAtBirth? SexAtBirth { get; set; }
-    }
 
     internal sealed class DependantWizardState
     {
@@ -215,21 +172,6 @@ internal sealed class BotSessionStateStore
         public SexAtBirth? SexAtBirth { get; set; }
 
         public string? PendingQuarantineToken { get; set; }
-    }
-
-    internal sealed class TrainerGoalWizardState
-    {
-        public required string Token8 { get; init; }
-
-        public TrainingGoalType? GoalType { get; set; }
-
-        public int? DaysPerWeek { get; set; }
-
-        public int? SessionMinutes { get; set; }
-
-        public HashSet<string> SelectedEquipment { get; } = new(StringComparer.Ordinal);
-
-        public bool EquipmentConfirmed { get; set; }
     }
 
     internal sealed record WorkoutSetCallbackTarget(
