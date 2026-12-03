@@ -73,11 +73,22 @@ public sealed partial class PersonalTrainerHarnessOrchestrator : IPersonalTraine
     public IReadOnlyCollection<string>? KnownPatientNames { get; init; }
 
     /// <inheritdoc />
-    public async Task<PersonalTrainerTurnResultDto> ExecuteTurnAsync(
+    public Task<PersonalTrainerTurnResultDto> ExecuteTurnAsync(
         ITrainerPatientScope scope,
         string userMessage,
         IElicitationBridge? elicitationBridge = null,
         IReadOnlyCollection<string>? knownPatientNames = null,
+        CancellationToken ct = default) =>
+        ExecuteTurnAsync(scope, userMessage, elicitationBridge, knownPatientNames, consultationBroker: null, progressSink: null, ct);
+
+    /// <inheritdoc />
+    public async Task<PersonalTrainerTurnResultDto> ExecuteTurnAsync(
+        ITrainerPatientScope scope,
+        string userMessage,
+        IElicitationBridge? elicitationBridge,
+        IReadOnlyCollection<string>? knownPatientNames,
+        ISpecialistConsultationBroker? consultationBroker,
+        ITurnProgressSink? progressSink = null,
         CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(scope);
@@ -88,6 +99,8 @@ public sealed partial class PersonalTrainerHarnessOrchestrator : IPersonalTraine
         string detectedLocale = _languageMirroring.DetectUserTurnLocale(userMessage, scope.ExecutionScope.DetectedTurnLanguage);
         IReadOnlySet<string> blocklist = ResolvePatientNameBlocklist(knownPatientNames);
         string scrubbedMessage = _piiScrubber.Scrub(userMessage, blocklist);
+
+        await ReportTrainerStageAsync(progressSink, detectedLocale, "diary", ct).ConfigureAwait(false);
 
         ExertionalRedFlagDetectionResult redFlags = ExertionalRedFlagDetector.Detect(userMessage);
         if (redFlags.IsTriggered)
@@ -111,8 +124,13 @@ public sealed partial class PersonalTrainerHarnessOrchestrator : IPersonalTraine
             _piiScrubber,
             detectedLocale,
             _timeProvider,
-            blocklist);
+            blocklist)
+        {
+            ConsultationBroker = consultationBroker,
+            ProgressSink = progressSink,
+        };
 
+        await ReportTrainerStageAsync(progressSink, detectedLocale, "coaching", ct).ConfigureAwait(false);
         PersonalTrainerAgentDraftDto initialDraft = SanitizeTrainerDraftEmojis(await RunCoachTurnAsync(
             toolContext,
             currentAge,
@@ -122,6 +140,7 @@ public sealed partial class PersonalTrainerHarnessOrchestrator : IPersonalTraine
             elicitationBridge,
             ct).ConfigureAwait(false));
 
+        await ReportTrainerStageAsync(progressSink, detectedLocale, "verify", ct).ConfigureAwait(false);
         return await VerifyPersistOrFallbackAsync(
             initialDraft,
             toolContext,
@@ -339,6 +358,7 @@ public sealed partial class PersonalTrainerHarnessOrchestrator : IPersonalTraine
             ModelSlot: AgentModelSlot.PrimaryReasoning,
             SystemInstructions:
                 $"You are the AiMedical Personal Trainer Specialist. Conduct fluent, natural coaching conversation 100% in locale '{locale}' with zero mention of slash commands or multi-step wizards. " +
+                SpecialistPersonaPromptCatalog.GetPersonaSystemFraming(SpecialistPersonaKind.PersonalTrainer) +
                 "If the user states or updates their goal, weekly frequency, session duration, or available equipment in natural language, call 'set_training_goal' directly (and 'get_active_training_goal' when checking current goals). " +
                 "If the user reports completed sets, reps, or loads, call 'log_workout_feedback' (or 'update_workout_set' for set/pain edits) and never compute mental math. " +
                 "Before proposing ANY TrainingRoutineProposalDto, you MUST call BOTH 'get_training_diary_analysis' AND 'get_readonly_medical_training_profile' " +
@@ -349,9 +369,39 @@ public sealed partial class PersonalTrainerHarnessOrchestrator : IPersonalTraine
             AllowedTools: TrainerScopedToolFactory.CreateCoachTools(ctx),
             TargetLocale: locale,
             ElicitationBridge: elicitationBridge,
-            KnownPatientNames: blocklist);
+            KnownPatientNames: blocklist,
+            ProgressSink: ctx.ProgressSink);
 
         return _transport.ExecuteStructuredTurnAsync<PersonalTrainerAgentDraftDto>(req, ct);
+    }
+
+    private static ValueTask ReportTrainerStageAsync(
+        ITurnProgressSink? sink,
+        string locale,
+        string stageKey,
+        CancellationToken ct)
+    {
+        if (sink is null)
+        {
+            return ValueTask.CompletedTask;
+        }
+
+        string title = SpecialistPersonaPromptCatalog.GetDisplayTitle(SpecialistPersonaKind.PersonalTrainer, locale);
+        string normalized = LanguageMirroringService.NormalizeLocale(locale);
+        string text = (normalized, stageKey) switch
+        {
+            (LanguageMirroringService.RussianLocale, "diary") => $"{title}: проверяю дневник тренировок и медицинские ограничения...",
+            (LanguageMirroringService.RussianLocale, "coaching") => $"{title}: подбираю рекомендации и план тренировок...",
+            (LanguageMirroringService.RussianLocale, "verify") => $"{title}: проверяю безопасность нагрузки...",
+            (LanguageMirroringService.CzechLocale, "diary") => $"{title}: kontroluji tréninkový deník a zdravotní limity...",
+            (LanguageMirroringService.CzechLocale, "coaching") => $"{title}: připravuji tréninková doporučení...",
+            (LanguageMirroringService.CzechLocale, "verify") => $"{title}: ověřuji bezpečnost tréninkové zátěže...",
+            (_, "diary") => $"{title}: reviewing training diary and medical safety constraints...",
+            (_, "coaching") => $"{title}: drafting strength and progression guidance...",
+            _ => $"{title}: verifying training load safety...",
+        };
+
+        return sink.ReportStageAsync(text, ct);
     }
 
     private static PersonalTrainerAgentDraftDto SanitizeTrainerDraftEmojis(PersonalTrainerAgentDraftDto draft) =>

@@ -13,6 +13,7 @@ readonly LAUNCHER_DEST="/usr/local/bin/aimed"
 readonly SYSTEMD_UNIT_DEST="/etc/systemd/system/aimed-bot.service"
 readonly SYSTEMD_DROPIN_DIR="/etc/systemd/system/aimed-bot.service.d"
 readonly SYSTEMD_DROPIN_FILE="${SYSTEMD_DROPIN_DIR}/data-root.conf"
+readonly SYSTEMD_SERVICE_USER_DROPIN_FILE="${SYSTEMD_DROPIN_DIR}/service-user.conf"
 readonly SERVICE_USER="aimed-svc"
 readonly KEEP_RELEASES=3
 
@@ -27,6 +28,8 @@ Options:
   --version <vX.Y.Z>    Download a specific release tag from GitHub Releases (default: latest release)
   --data-root <path>    Vault root directory (default: /var/lib/aimed on initial install;
                         persisted in /etc/aimed/aimed.env and preserved across updates & OS reinstalls)
+  --service-user <user> Linux account to run aimed-bot.service and own vaults (default: aimed-svc;
+                        pass an existing user such as your login user to reuse gh/Copilot CLI auth directly)
   --repo <owner/name>   GitHub repository slug (default: arcadiy-magomedov/ai-medical)
   --rollback <vX.Y.Z>   Atomically repoint /opt/aimed/current to an installed release and restart daemon
   -h, --help            Show this help message
@@ -106,31 +109,59 @@ is_env_configured() {
     return 0
 }
 
-ensure_service_user() {
-    local home_dir="$1"
-    if ! getent group "${SERVICE_USER}" >/dev/null 2>&1; then
-        log "Creating system group '${SERVICE_USER}'..."
-        groupadd --system "${SERVICE_USER}"
+read_configured_service_user() {
+    if [[ -f "${SYSTEMD_SERVICE_USER_DROPIN_FILE}" ]]; then
+        sed -n -E 's/^[[:space:]]*User=([A-Za-z0-9._-]+)[[:space:]]*$/\1/p' "${SYSTEMD_SERVICE_USER_DROPIN_FILE}" | tail -n 1
     fi
+}
 
-    if ! id -u "${SERVICE_USER}" >/dev/null 2>&1; then
-        local nologin_shell="/usr/sbin/nologin"
-        if [[ ! -x "${nologin_shell}" ]]; then
-            if [[ -x "/sbin/nologin" ]]; then
-                nologin_shell="/sbin/nologin"
-            else
-                nologin_shell="/bin/false"
+validate_service_user() {
+    local user="$1"
+    if [[ ! "${user}" =~ ^[a-z_][a-z0-9._-]{0,31}$ ]]; then
+        die "--service-user '${user}' is not a valid Linux username."
+    fi
+    if [[ "${user}" == "root" ]]; then
+        die "--service-user must not be 'root'."
+    fi
+}
+
+ensure_service_user() {
+    local target_user="$1"
+    local data_root="$2"
+    if [[ "${target_user}" == "${SERVICE_USER}" ]]; then
+        if ! getent group "${SERVICE_USER}" >/dev/null 2>&1; then
+            log "Creating system group '${SERVICE_USER}'..."
+            groupadd --system "${SERVICE_USER}"
+        fi
+
+        if ! id -u "${SERVICE_USER}" >/dev/null 2>&1; then
+            local nologin_shell="/usr/sbin/nologin"
+            if [[ ! -x "${nologin_shell}" ]]; then
+                if [[ -x "/sbin/nologin" ]]; then
+                    nologin_shell="/sbin/nologin"
+                else
+                    nologin_shell="/bin/false"
+                fi
+            fi
+            log "Creating dedicated system account '${SERVICE_USER}'..."
+            useradd \
+                --system \
+                --gid "${SERVICE_USER}" \
+                --home-dir "${data_root}" \
+                --no-create-home \
+                --shell "${nologin_shell}" \
+                --comment "ai-medical Bot Host and Vault Service" \
+                "${SERVICE_USER}"
+        else
+            local current_home
+            current_home="$(getent passwd "${SERVICE_USER}" | cut -d: -f6 || true)"
+            if [[ -n "${current_home}" && "${current_home}" != "${data_root}" ]]; then
+                log "Updating '${SERVICE_USER}' home directory from '${current_home}' to '${data_root}'..."
+                usermod -d "${data_root}" "${SERVICE_USER}" || true
             fi
         fi
-        log "Creating dedicated system account '${SERVICE_USER}'..."
-        useradd \
-            --system \
-            --gid "${SERVICE_USER}" \
-            --home-dir "${home_dir}" \
-            --no-create-home \
-            --shell "${nologin_shell}" \
-            --comment "ai-medical Bot Host and Vault Service" \
-            "${SERVICE_USER}"
+    else
+        id -u "${target_user}" >/dev/null 2>&1 || die "--service-user '${target_user}' does not exist on this host."
     fi
 }
 
@@ -161,15 +192,43 @@ systemd_available() {
 
 write_systemd_data_root_dropin() {
     local data_root="$1"
+    local target_user="$2"
+    local target_group="$3"
+    local target_home="$4"
+
     install -d -m 0755 -o root -g root "${SYSTEMD_DROPIN_DIR}"
     cat > "${SYSTEMD_DROPIN_FILE}" <<EOF
 # Managed by deploy/linux/install-or-update.sh — do not edit manually.
 # Grants ProtectSystem=strict write access to the configured AIMED__DATAROOT mount.
 [Service]
-Environment="HOME=${data_root}"
 ReadWritePaths=${data_root}
 EOF
     chmod 0644 "${SYSTEMD_DROPIN_FILE}"
+
+    if [[ "${target_user}" == "${SERVICE_USER}" ]]; then
+        cat > "${SYSTEMD_SERVICE_USER_DROPIN_FILE}" <<EOF
+# Managed by deploy/linux/install-or-update.sh — do not edit manually.
+[Service]
+User=${target_user}
+Group=${target_group}
+Environment="HOME=${data_root}"
+EOF
+    else
+        local protect_home_setting="true"
+        if [[ "${target_home}" == /home/* || "${target_home}" == /root || "${target_home}" == /root/* ]]; then
+            protect_home_setting="read-only"
+        fi
+        cat > "${SYSTEMD_SERVICE_USER_DROPIN_FILE}" <<EOF
+# Managed by deploy/linux/install-or-update.sh — do not edit manually.
+# Runs aimed-bot under '${target_user}' with read-only access to '${target_home}' for gh/Copilot CLI auth.
+[Service]
+User=${target_user}
+Group=${target_group}
+ProtectHome=${protect_home_setting}
+Environment="HOME=${target_home}"
+EOF
+    fi
+    chmod 0644 "${SYSTEMD_SERVICE_USER_DROPIN_FILE}"
 }
 
 prune_old_releases() {
@@ -222,6 +281,7 @@ ARCHIVE_PATH=""
 CHECKSUMS_PATH=""
 REQUESTED_VERSION=""
 EXPLICIT_DATA_ROOT=""
+EXPLICIT_SERVICE_USER=""
 REPO="${AIMED_GITHUB_REPO:-${DEFAULT_REPO}}"
 ROLLBACK_VERSION=""
 
@@ -245,6 +305,11 @@ while [[ $# -gt 0 ]]; do
         --data-root)
             [[ $# -ge 2 ]] || die "--data-root requires an absolute directory path."
             EXPLICIT_DATA_ROOT="$2"
+            shift 2
+            ;;
+        --service-user)
+            [[ $# -ge 2 ]] || die "--service-user requires a Linux username."
+            EXPLICIT_SERVICE_USER="$2"
             shift 2
             ;;
         --repo)
@@ -376,20 +441,33 @@ chmod 0755 \
 find "${STAGE_DIR}/extracted/bin" -type f -name "copilot*" -exec chmod 0755 {} +
 chmod 0644 "${STAGE_DIR}/extracted/deploy/linux/aimed-bot.service"
 
-ensure_service_user "${DATA_ROOT}"
+EXISTING_SERVICE_USER="$(read_configured_service_user)"
+if [[ -n "${EXPLICIT_SERVICE_USER}" ]]; then
+    EFFECTIVE_SERVICE_USER="${EXPLICIT_SERVICE_USER}"
+elif [[ -n "${EXISTING_SERVICE_USER}" ]]; then
+    EFFECTIVE_SERVICE_USER="${EXISTING_SERVICE_USER}"
+else
+    EFFECTIVE_SERVICE_USER="${SERVICE_USER}"
+fi
+validate_service_user "${EFFECTIVE_SERVICE_USER}"
 
-# Harden /etc/aimed and vault --data-root (strict 0700/0600 owned by aimed-svc; safe across OS reinstalls)
-log "Ensuring strict 0700/0600 ACLs on '${CONFIG_DIR}' and vault '${DATA_ROOT}'..."
-install -d -m 0700 -o "${SERVICE_USER}" -g "${SERVICE_USER}" "${CONFIG_DIR}"
-install -d -m 0700 -o "${SERVICE_USER}" -g "${SERVICE_USER}" \
+ensure_service_user "${EFFECTIVE_SERVICE_USER}" "${DATA_ROOT}"
+EFFECTIVE_SERVICE_GROUP="$(id -gn "${EFFECTIVE_SERVICE_USER}")"
+EFFECTIVE_SERVICE_HOME="$(getent passwd "${EFFECTIVE_SERVICE_USER}" | cut -d: -f6)"
+[[ -n "${EFFECTIVE_SERVICE_HOME}" ]] || EFFECTIVE_SERVICE_HOME="${DATA_ROOT}"
+
+# Harden /etc/aimed and vault --data-root (strict 0700/0600 owned by service user; safe across OS reinstalls)
+log "Ensuring strict 0700/0600 ACLs on '${CONFIG_DIR}' and vault '${DATA_ROOT}' (owner: ${EFFECTIVE_SERVICE_USER}:${EFFECTIVE_SERVICE_GROUP})..."
+install -d -m 0700 -o "${EFFECTIVE_SERVICE_USER}" -g "${EFFECTIVE_SERVICE_GROUP}" "${CONFIG_DIR}"
+install -d -m 0700 -o "${EFFECTIVE_SERVICE_USER}" -g "${EFFECTIVE_SERVICE_GROUP}" \
     "${DATA_ROOT}" \
     "${DATA_ROOT}/keys" \
     "${DATA_ROOT}/users" \
     "${DATA_ROOT}/runtime"
-install -d -m 0700 -o "${SERVICE_USER}" -g "${SERVICE_USER}" "${DATA_ROOT}/runtime/copilot-state"
-install -d -m 0500 -o "${SERVICE_USER}" -g "${SERVICE_USER}" "${DATA_ROOT}/runtime/empty-jail"
+install -d -m 0700 -o "${EFFECTIVE_SERVICE_USER}" -g "${EFFECTIVE_SERVICE_GROUP}" "${DATA_ROOT}/runtime/copilot-state"
+install -d -m 0500 -o "${EFFECTIVE_SERVICE_USER}" -g "${EFFECTIVE_SERVICE_GROUP}" "${DATA_ROOT}/runtime/empty-jail"
 
-chown -R "${SERVICE_USER}:${SERVICE_USER}" "${DATA_ROOT}"
+chown -R "${EFFECTIVE_SERVICE_USER}:${EFFECTIVE_SERVICE_GROUP}" "${DATA_ROOT}"
 chmod 0700 "${DATA_ROOT}" "${DATA_ROOT}/keys" "${DATA_ROOT}/users" "${DATA_ROOT}/runtime"
 chmod 0700 "${DATA_ROOT}/runtime/copilot-state"
 chmod 0500 "${DATA_ROOT}/runtime/empty-jail"
@@ -405,7 +483,7 @@ if [[ ! -f "${ENV_FILE}" ]]; then
     fi
     [[ -f "${ENV_TEMPLATE}" ]] || die "bundle missing .env.example template."
     log "Initializing '${ENV_FILE}' (mode 0600, AIMED__DATAROOT=${DATA_ROOT})..."
-    install -m 0600 -o "${SERVICE_USER}" -g "${SERVICE_USER}" "${ENV_TEMPLATE}" "${ENV_FILE}"
+    install -m 0600 -o "${EFFECTIVE_SERVICE_USER}" -g "${EFFECTIVE_SERVICE_GROUP}" "${ENV_TEMPLATE}" "${ENV_FILE}"
     sed -i -E "s|^AIMED__DATAROOT=.*|AIMED__DATAROOT=${DATA_ROOT}|" "${ENV_FILE}"
 elif [[ -n "${EXPLICIT_DATA_ROOT}" || -z "${EXISTING_ENV_DATA_ROOT}" ]]; then
     log "Persisting AIMED__DATAROOT=${DATA_ROOT} in '${ENV_FILE}'..."
@@ -415,7 +493,7 @@ elif [[ -n "${EXPLICIT_DATA_ROOT}" || -z "${EXISTING_ENV_DATA_ROOT}" ]]; then
         printf '\nAIMED__DATAROOT=%s\n' "${DATA_ROOT}" >> "${ENV_FILE}"
     fi
 fi
-chown "${SERVICE_USER}:${SERVICE_USER}" "${ENV_FILE}"
+chown "${EFFECTIVE_SERVICE_USER}:${EFFECTIVE_SERVICE_GROUP}" "${ENV_FILE}"
 chmod 0600 "${ENV_FILE}"
 
 # Stage into /opt/aimed/releases/<version>/ and atomically flip /opt/aimed/current
@@ -436,9 +514,9 @@ if [[ -n "${REPLACED_BACKUP}" && -d "${REPLACED_BACKUP}" ]]; then
     rm -rf -- "${REPLACED_BACKUP}"
 fi
 
-# Install systemd unit + ReadWritePaths drop-in and reload/restart if configured
+# Install systemd unit + ReadWritePaths/service-user drop-ins and reload/restart if configured
 install -m 0644 -o root -g root "${TARGET_RELEASE_DIR}/deploy/linux/aimed-bot.service" "${SYSTEMD_UNIT_DEST}"
-write_systemd_data_root_dropin "${DATA_ROOT}"
+write_systemd_data_root_dropin "${DATA_ROOT}" "${EFFECTIVE_SERVICE_USER}" "${EFFECTIVE_SERVICE_GROUP}" "${EFFECTIVE_SERVICE_HOME}"
 
 if systemd_available; then
     systemctl daemon-reload

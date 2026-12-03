@@ -1044,9 +1044,12 @@ public sealed class GroundingAndHarnessSafetyTests : IDisposable
         CopilotClientOptions loggedInClientOptions = SessionInferenceOptionsFactory.CreateClientOptions(tokenHarness, envWithoutToken);
         var loggedInStdio = Assert.IsType<SpawnedStdioRuntimeConnection>(loggedInClientOptions.Runtime);
         Assert.Equal(emptyJail, loggedInStdio.WorkingDirectory);
-        Assert.Null(loggedInStdio.BaseDirectory);
+        Assert.Equal(Path.GetFullPath(copilotState), loggedInStdio.BaseDirectory);
         Assert.Equal(true, loggedInClientOptions.GitHub?.UseLoggedInUser);
         Assert.Null(loggedInClientOptions.GitHub?.Token);
+        // Verify Microsoft.Copilot.SDK's CopilotClientMode.Empty constructor accepts logged-in user options without throwing.
+        using CopilotClient validatedLoggedInClient = new(loggedInClientOptions);
+        Assert.NotNull(validatedLoggedInClient);
 
         var customHarness = new CopilotHarnessOptions
         {

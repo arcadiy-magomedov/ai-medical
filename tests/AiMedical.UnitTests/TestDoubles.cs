@@ -332,22 +332,38 @@ internal static class TestDoubles
         byte[] PngBytes,
         IReadOnlyList<IReadOnlyList<BotInlineButton>>? InlineKeyboard);
 
+    internal sealed record SentBotDraftRecord(
+        long ChatId,
+        long DraftId,
+        int MessageThreadId,
+        string Text,
+        bool IsRich,
+        bool CanStop);
+
     internal sealed class FakeTelegramBotTransport : ITelegramBotTransport
     {
         private readonly ConcurrentDictionary<string, byte[]> _filesById = new(StringComparer.Ordinal);
+        private readonly ConcurrentDictionary<long, string> _managedBotTokens = new();
         private readonly ConcurrentQueue<SentBotTextRecord> _sentTexts = new();
+        private readonly ConcurrentQueue<SentBotTextRecord> _sentRichMessages = new();
+        private readonly ConcurrentQueue<SentBotDraftRecord> _sentDrafts = new();
         private readonly ConcurrentQueue<SentBotTextRecord> _editedTexts = new();
         private readonly ConcurrentQueue<(long ChatId, int ThreadId, string Title)> _createdTopics = new();
+        private readonly ConcurrentQueue<(int ThreadId, int? IconColor)> _createdTopicColors = new();
         private readonly ConcurrentQueue<SentBotPhotoRecord> _sentPhotos = new();
         private readonly ConcurrentQueue<string> _downloadedFileIds = new();
         private readonly ConcurrentQueue<string> _answeredCallbackIds = new();
         private readonly ConcurrentQueue<(long ChatId, int MessageId)> _deletedMessages = new();
         private readonly ConcurrentQueue<(long ChatId, int MessageId)> _pinnedMessages = new();
         private readonly ConcurrentQueue<(long ChatId, int MessageThreadId)> _sentChatActions = new();
+        private readonly ConcurrentQueue<(string? LanguageCode, IReadOnlyList<BotMenuCommand> Commands)> _registeredCommands = new();
+        private readonly ConcurrentQueue<(long ManagedBotUserId, bool IsAccessRestricted)> _accessUpdates = new();
         private int _nextMessageId = 1000;
         private int _nextForumThreadId = 100;
 
         public bool HasTopicsEnabled { get; set; } = true;
+
+        public bool CanManageBots { get; set; }
 
         public string BotUsername { get; set; } = TestConstants.DefaultBotUsername;
 
@@ -355,11 +371,19 @@ internal static class TestDoubles
 
         public Action<SentBotTextRecord>? OnTextSent { get; set; }
 
+        public Action<SentBotDraftRecord>? OnDraftSent { get; set; }
+
         public IReadOnlyList<SentBotTextRecord> SentTexts => _sentTexts.ToArray();
+
+        public IReadOnlyList<SentBotTextRecord> SentRichMessages => _sentRichMessages.ToArray();
+
+        public IReadOnlyList<SentBotDraftRecord> SentDrafts => _sentDrafts.ToArray();
 
         public IReadOnlyList<SentBotTextRecord> EditedTexts => _editedTexts.ToArray();
 
         public IReadOnlyList<(long ChatId, int ThreadId, string Title)> CreatedForumTopics => _createdTopics.ToArray();
+
+        public IReadOnlyList<(int ThreadId, int? IconColor)> CreatedForumTopicColors => _createdTopicColors.ToArray();
 
         public IReadOnlyList<SentBotPhotoRecord> SentPhotos => _sentPhotos.ToArray();
 
@@ -373,16 +397,23 @@ internal static class TestDoubles
 
         public IReadOnlyList<(long ChatId, int MessageThreadId)> SentChatActions => _sentChatActions.ToArray();
 
+        public IReadOnlyList<(string? LanguageCode, IReadOnlyList<BotMenuCommand> Commands)> RegisteredCommands => _registeredCommands.ToArray();
+
+        public IReadOnlyList<(long ManagedBotUserId, bool IsAccessRestricted)> ManagedBotAccessUpdates => _accessUpdates.ToArray();
+
         public int TotalOutboundInteractions =>
-            _sentTexts.Count + _editedTexts.Count + _createdTopics.Count + _sentPhotos.Count + _answeredCallbackIds.Count + _sentChatActions.Count;
+            _sentTexts.Count + _editedTexts.Count + _createdTopics.Count + _sentPhotos.Count + _answeredCallbackIds.Count + _sentChatActions.Count + _sentDrafts.Count;
 
         public void RegisterDownloadableFile(string fileId, ReadOnlyMemory<byte> content) =>
             _filesById[fileId] = content.ToArray();
 
+        public void RegisterManagedBotToken(long managedBotUserId, string token) =>
+            _managedBotTokens[managedBotUserId] = token;
+
         public Task<BotIdentityDto> GetMeAsync(CancellationToken ct = default)
         {
             ct.ThrowIfCancellationRequested();
-            return Task.FromResult(new BotIdentityDto(999001L, BotUsername, HasTopicsEnabled));
+            return Task.FromResult(new BotIdentityDto(999001L, BotUsername, HasTopicsEnabled, CanManageBots));
         }
 
         public Task<BotWebhookStatusDto> GetWebhookStatusAsync(CancellationToken ct = default)
@@ -452,12 +483,94 @@ internal static class TestDoubles
             return Task.CompletedTask;
         }
 
-        public Task<int> CreateForumTopicAsync(long chatId, string topicTitle, CancellationToken ct = default)
+        public Task<int> CreateForumTopicAsync(long chatId, string topicTitle, CancellationToken ct = default) =>
+            CreateForumTopicAsync(chatId, topicTitle, iconColor: null, ct);
+
+        public Task<int> CreateForumTopicAsync(long chatId, string topicTitle, int? iconColor, CancellationToken ct = default)
         {
             ct.ThrowIfCancellationRequested();
             int threadId = Interlocked.Increment(ref _nextForumThreadId);
             _createdTopics.Enqueue((chatId, threadId, topicTitle));
+            _createdTopicColors.Enqueue((threadId, iconColor));
             return Task.FromResult(threadId);
+        }
+
+        public Task<int> SendRichMessageAsync(
+            long chatId,
+            int messageThreadId,
+            string richMarkdown,
+            IReadOnlyList<IReadOnlyList<BotInlineButton>>? inlineKeyboard = null,
+            bool protectContent = true,
+            CancellationToken ct = default)
+        {
+            ct.ThrowIfCancellationRequested();
+            int msgId = Interlocked.Increment(ref _nextMessageId);
+            var record = new SentBotTextRecord(msgId, chatId, messageThreadId, richMarkdown, inlineKeyboard, protectContent);
+            _sentRichMessages.Enqueue(record);
+            _sentTexts.Enqueue(record);
+            OnTextSent?.Invoke(record);
+            return Task.FromResult(msgId);
+        }
+
+        public Task SendMessageDraftAsync(
+            long chatId,
+            long draftId,
+            int messageThreadId,
+            string text,
+            bool canStop = true,
+            bool keepOnStop = false,
+            CancellationToken ct = default)
+        {
+            ct.ThrowIfCancellationRequested();
+            var draft = new SentBotDraftRecord(chatId, draftId, messageThreadId, text, IsRich: false, canStop);
+            _sentDrafts.Enqueue(draft);
+            OnDraftSent?.Invoke(draft);
+            return Task.CompletedTask;
+        }
+
+        public Task SendRichMessageDraftAsync(
+            long chatId,
+            long draftId,
+            int messageThreadId,
+            string richMarkdown,
+            bool canStop = true,
+            bool keepOnStop = false,
+            CancellationToken ct = default)
+        {
+            ct.ThrowIfCancellationRequested();
+            var draft = new SentBotDraftRecord(chatId, draftId, messageThreadId, richMarkdown, IsRich: true, canStop);
+            _sentDrafts.Enqueue(draft);
+            OnDraftSent?.Invoke(draft);
+            return Task.CompletedTask;
+        }
+
+        public Task SetMyCommandsAsync(
+            IReadOnlyList<BotMenuCommand> commands,
+            string? languageCode = null,
+            CancellationToken ct = default)
+        {
+            ct.ThrowIfCancellationRequested();
+            _registeredCommands.Enqueue((languageCode, commands));
+            return Task.CompletedTask;
+        }
+
+        public Task<string> GetManagedBotTokenAsync(long managedBotUserId, CancellationToken ct = default)
+        {
+            ct.ThrowIfCancellationRequested();
+            return _managedBotTokens.TryGetValue(managedBotUserId, out string? token)
+                ? Task.FromResult(token)
+                : Task.FromResult($"TEST_SYNTHETIC_MANAGED_BOT_TOKEN_{managedBotUserId}");
+        }
+
+        public Task SetManagedBotAccessSettingsAsync(
+            long managedBotUserId,
+            bool isAccessRestricted,
+            IReadOnlyList<long>? addedUserIds = null,
+            CancellationToken ct = default)
+        {
+            ct.ThrowIfCancellationRequested();
+            _accessUpdates.Enqueue((managedBotUserId, isAccessRestricted));
+            return Task.CompletedTask;
         }
 
         public Task<int> SendPhotoPngAsync(

@@ -17,7 +17,8 @@ internal sealed partial class BotSecretRedactor
     /// </summary>
     public const string RedactedMarker = "[REDACTED]";
 
-    private readonly string[] _literalSecrets;
+    private readonly Lock _secretsLock = new();
+    private string[] _literalSecrets;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="BotSecretRedactor"/> class with optional configured secrets.
@@ -65,7 +66,8 @@ internal sealed partial class BotSecretRedactor
         }
 
         string scrubbed = input;
-        foreach (string secret in _literalSecrets)
+        string[] snapshot = Volatile.Read(ref _literalSecrets);
+        foreach (string secret in snapshot)
         {
             scrubbed = scrubbed.Replace(secret, RedactedMarker, StringComparison.Ordinal);
             string urlEncoded = Uri.EscapeDataString(secret);
@@ -112,6 +114,28 @@ internal sealed partial class BotSecretRedactor
         }
 
         return string.Join(" --> ", parts);
+    }
+
+    /// <summary>
+    /// Dynamically registers an additional runtime secret (for example, a fetched Telegram Managed Bot token)
+    /// so subsequent logs and exceptions scrub it deterministically.
+    /// </summary>
+    /// <param name="secret">Secret literal to register.</param>
+    public void RegisterDynamicSecret(string? secret)
+    {
+        if (string.IsNullOrWhiteSpace(secret))
+        {
+            return;
+        }
+
+        lock (_secretsLock)
+        {
+            HashSet<string> merged = new(_literalSecrets, StringComparer.Ordinal);
+            AddCandidate(merged, secret);
+            Volatile.Write(
+                ref _literalSecrets,
+                merged.OrderByDescending(static s => s.Length).ToArray());
+        }
     }
 
     private static void AddCandidate(HashSet<string> target, string? candidate)

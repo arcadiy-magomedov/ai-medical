@@ -145,7 +145,9 @@ internal sealed partial class BotUpdateDispatcher
             return (existingRoute.MessageThreadId, false);
         }
 
-        int trainerThreadId = await _transport.CreateForumTopicAsync(chatId, topicTitle, ct).ConfigureAwait(false);
+        int trainerThreadId = await ActiveTransport
+            .CreateForumTopicAsync(chatId, topicTitle, SpecialistPersonaRegistry.GreenTopicColor, ct)
+            .ConfigureAwait(false);
         if (trainerThreadId <= 0)
         {
             throw new InvalidOperationException("Personal Trainer Forum Topic must have MessageThreadId > 0.");
@@ -244,38 +246,78 @@ internal sealed partial class BotUpdateDispatcher
         DateTimeOffset nowUtc,
         CancellationToken ct)
     {
-        TypingIndicatorLease typing = await StartTypingPulseAsync(update.ChatId, trainerRoute.MessageThreadId, ct).ConfigureAwait(false);
-        await using (typing.ConfigureAwait(false))
+        DraftStreamSession draft = await _draftCoordinator
+            .StartDraftSessionAsync(ActiveTransport, update.ChatId, trainerRoute.MessageThreadId, ct)
+            .ConfigureAwait(false);
+        await using (draft.ConfigureAwait(false))
         {
-            IReadOnlySet<string> knownPatientNames = await ResolveKnownPatientNamesAsync(account.UserId, activePatient, ct)
-                .ConfigureAwait(false);
-
-            if (!forceOrchestratorTurn
-                && !ExertionalRedFlagDetector.Detect(trimmedText).IsTriggered
-                && ShouldUseDeterministicWorkoutLogFastPath(trimmedText))
+            TypingIndicatorLease typing = await StartTypingPulseAsync(update.ChatId, trainerRoute.MessageThreadId, draft.TurnToken).ConfigureAwait(false);
+            await using (typing.ConfigureAwait(false))
             {
-                WorkoutLogSummaryDto? logged = await _trainerOrchestrator
-                    .LogWorkoutFeedbackAsync(trainerScope, trimmedText, routineId: null, knownPatientNames, ct)
-                    .ConfigureAwait(false);
-
-                if (logged is not null)
+                try
                 {
-                    await SendLoggedWorkoutConfirmationCardAsync(account, activePatient, update.ChatId, trainerRoute.MessageThreadId, logged, detectedLocale, nowUtc, ct)
+                    await ExecuteStreamedTrainerTurnCoreAsync(
+                        update, senderUserId, account, activePatient, currentAge, trainerRoute, trainerScope, trimmedText, forceOrchestratorTurn, detectedLocale, nowUtc, draft)
                         .ConfigureAwait(false);
-                    return;
+                }
+                catch (OperationCanceledException) when (draft.WasStoppedByUser && !ct.IsCancellationRequested)
+                {
+                    _ = await ActiveTransport
+                        .SendTextMessageAsync(update.ChatId, trainerRoute.MessageThreadId, FormatGenerationStoppedNotice(detectedLocale), protectContent: true, ct: ct)
+                        .ConfigureAwait(false);
                 }
             }
-
-            string headerLine = BotLocalizedTextCatalog.FormatPatientContextHeader(detectedLocale, activePatient, currentAge, TopicPurpose.PersonalTrainer);
-            IElicitationBridge elicitationBridge = _elicitationCoordinator.CreateScopedBridge(_transport, update.ChatId, trainerRoute.MessageThreadId, senderUserId, headerLine);
-
-            PersonalTrainerTurnResultDto turnResult = await _trainerOrchestrator
-                .ExecuteTurnAsync(trainerScope, trimmedText, elicitationBridge, knownPatientNames, ct)
-                .ConfigureAwait(false);
-
-            await SendPersonalTrainerTurnResultAsync(account, activePatient, currentAge, update.ChatId, trainerRoute.MessageThreadId, turnResult, detectedLocale, nowUtc, ct)
-                .ConfigureAwait(false);
         }
+    }
+
+    [SuppressMessage("Major Code Smell", "S107:Methods should not have too many parameters", Justification = "Streams live progress drafts, runs local specialist consultations, and persists rich trainer coaching output.")]
+    private async Task ExecuteStreamedTrainerTurnCoreAsync(
+        BotInboundUpdate update,
+        long senderUserId,
+        AccountRecord account,
+        PatientProfile activePatient,
+        ExactClinicalAge currentAge,
+        TopicPatientRouteRecord trainerRoute,
+        SqliteTrainerPatientScope trainerScope,
+        string trimmedText,
+        bool forceOrchestratorTurn,
+        string detectedLocale,
+        DateTimeOffset nowUtc,
+        DraftStreamSession draft)
+    {
+        CancellationToken turnCt = draft.TurnToken;
+        IReadOnlySet<string> knownPatientNames = await ResolveKnownPatientNamesAsync(account.UserId, activePatient, turnCt)
+            .ConfigureAwait(false);
+
+        if (!forceOrchestratorTurn
+            && !ExertionalRedFlagDetector.Detect(trimmedText).IsTriggered
+            && ShouldUseDeterministicWorkoutLogFastPath(trimmedText))
+        {
+            WorkoutLogSummaryDto? logged = await _trainerOrchestrator
+                .LogWorkoutFeedbackAsync(trainerScope, trimmedText, routineId: null, knownPatientNames, turnCt)
+                .ConfigureAwait(false);
+
+            if (logged is not null)
+            {
+                await SendLoggedWorkoutConfirmationCardAsync(account, activePatient, update.ChatId, trainerRoute.MessageThreadId, logged, detectedLocale, nowUtc, turnCt)
+                    .ConfigureAwait(false);
+                return;
+            }
+        }
+
+        string headerLine = BotLocalizedTextCatalog.FormatPatientContextHeader(detectedLocale, activePatient, currentAge, TopicPurpose.PersonalTrainer);
+        IElicitationBridge elicitationBridge = _elicitationCoordinator.CreateScopedBridge(ActiveTransport, update.ChatId, trainerRoute.MessageThreadId, senderUserId, headerLine);
+        LocalPersonaConsultationHub consultationHub = await CreateConsultationHubAsync(
+            account.UserId, activePatient, update.ChatId, trainerRoute.MessageThreadId, detectedLocale, knownPatientNames, draft, turnCt)
+            .ConfigureAwait(false);
+
+        PersonalTrainerTurnResultDto turnResult = await _trainerOrchestrator
+            .ExecuteTurnAsync(trainerScope, trimmedText, elicitationBridge, knownPatientNames, consultationHub, draft, turnCt)
+            .ConfigureAwait(false);
+
+        await SendPersonalTrainerTurnResultAsync(
+            account, activePatient, currentAge, update.ChatId, trainerRoute.MessageThreadId, turnResult, consultationHub.CompletedConsultations, draft, detectedLocale, nowUtc, turnCt)
+            .ConfigureAwait(false);
     }
 
     [SuppressMessage("Major Code Smell", "S107:Methods should not have too many parameters", Justification = "Internal /trainer subcommand router.")]
@@ -415,12 +457,12 @@ internal sealed partial class BotUpdateDispatcher
     {
         ExactClinicalAge age = patient.GetCurrentAge(_timeProvider);
         string normalized = LanguageMirroringService.NormalizeLocale(locale);
-        string cardText = FormatWorkoutConfirmationText(patient, age, logged, normalized);
+        string cardMarkdown = RichMessageFormatter.FormatWorkoutConfirmationMarkdown(patient, age, logged, normalized);
 
         WorkoutSetRecordDto? primarySet = logged.LoggedSession.Sets.Count > 0 ? logged.LoggedSession.Sets[0] : null;
         if (primarySet is null)
         {
-            _ = await _transport.SendTextMessageAsync(chatId, threadId, cardText, protectContent: true, ct: ct).ConfigureAwait(false);
+            _ = await ActiveTransport.SendRichMessageAsync(chatId, threadId, cardMarkdown, inlineKeyboard: null, protectContent: true, ct: ct).ConfigureAwait(false);
             return;
         }
 
@@ -431,38 +473,9 @@ internal sealed partial class BotUpdateDispatcher
         string token = _stateStore.RegisterWorkoutSetTarget(target);
         IReadOnlyList<IReadOnlyList<BotInlineButton>> buttons = BuildWorkoutActionButtons(normalized, token);
 
-        int messageId = await _transport.SendTextMessageAsync(chatId, threadId, cardText, buttons, protectContent: true, ct: ct)
+        int messageId = await ActiveTransport.SendRichMessageAsync(chatId, threadId, cardMarkdown, buttons, protectContent: true, ct: ct)
             .ConfigureAwait(false);
         _stateStore.AttachConfirmationMessageId(token, messageId);
-    }
-
-    private static string FormatWorkoutConfirmationText(
-        PatientProfile patient,
-        ExactClinicalAge age,
-        WorkoutLogSummaryDto logged,
-        string normalizedLocale)
-    {
-        bool confirmedPediatric = patient.IsDemographicsConfirmed && age.IsPediatric;
-        StringBuilder sb = new();
-        sb.AppendLine(BotLocalizedTextCatalog.FormatPatientContextHeader(normalizedLocale, patient, age, TopicPurpose.PersonalTrainer));
-        if (!string.IsNullOrWhiteSpace(logged.LocalizedSummaryMessage))
-        {
-            sb.AppendLine(logged.LocalizedSummaryMessage);
-        }
-        else
-        {
-            sb.AppendLine(CultureInfo.InvariantCulture, $"- Session Tonnage: {logged.TotalSessionTonnageKg:0.0} kg");
-            if (logged.TopConsensusE1RmKg is decimal topE1Rm && !confirmedPediatric)
-            {
-                sb.AppendLine(CultureInfo.InvariantCulture, $"- Est. 1RM (e1RM): {topE1Rm:0.0} kg");
-            }
-        }
-
-        sb.AppendLine();
-        sb.Append(string.IsNullOrWhiteSpace(logged.DisclaimerText)
-            ? SafetyDisclaimers.GetPersonalTrainerDisclaimer(normalizedLocale, confirmedPediatric)
-            : logged.DisclaimerText);
-        return sb.ToString();
     }
 
     private static IReadOnlyList<IReadOnlyList<BotInlineButton>> BuildWorkoutActionButtons(string normalizedLocale, string token8)
@@ -612,7 +625,7 @@ internal sealed partial class BotUpdateDispatcher
         return sb.ToString().TrimEnd();
     }
 
-    [SuppressMessage("Major Code Smell", "S107:Methods should not have too many parameters", Justification = "Internal trainer turn result presenter.")]
+    [SuppressMessage("Major Code Smell", "S107:Methods should not have too many parameters", Justification = "Internal trainer turn result presenter supporting streaming preview and rich markdown.")]
     private async Task SendPersonalTrainerTurnResultAsync(
         AccountRecord account,
         PatientProfile patient,
@@ -620,6 +633,8 @@ internal sealed partial class BotUpdateDispatcher
         long chatId,
         int threadId,
         PersonalTrainerTurnResultDto result,
+        IReadOnlyList<SpecialistConsultationRecord>? consultations,
+        DraftStreamSession? draft,
         string locale,
         DateTimeOffset nowUtc,
         CancellationToken ct)
@@ -630,69 +645,13 @@ internal sealed partial class BotUpdateDispatcher
             return;
         }
 
-        string formatted = FormatTrainerCoachingAndRoutineText(patient, currentAge, result, locale);
-        _ = await _transport.SendTextMessageAsync(chatId, threadId, formatted, protectContent: true, ct: ct).ConfigureAwait(false);
-    }
-
-    private static string FormatTrainerCoachingAndRoutineText(
-        PatientProfile patient,
-        ExactClinicalAge currentAge,
-        PersonalTrainerTurnResultDto result,
-        string locale)
-    {
-        string normalized = LanguageMirroringService.NormalizeLocale(locale);
-        bool confirmedPediatric = patient.IsDemographicsConfirmed && currentAge.IsPediatric;
-        StringBuilder sb = new();
-        sb.AppendLine(BotLocalizedTextCatalog.FormatPatientContextHeader(normalized, patient, currentAge, TopicPurpose.PersonalTrainer));
-
-        if (result.ExertionalRedFlags.IsTriggered || result.VerifiedRoutineProposal?.ExertionalRedFlagStopTriggered == true)
+        string formattedMarkdown = RichMessageFormatter.FormatTrainerTurnMarkdown(patient, currentAge, result, consultations, locale);
+        if (draft is not null)
         {
-            sb.AppendLine();
-            sb.AppendLine(result.VerifiedRoutineProposal?.ExertionalRedFlagEscalationMessage
-                ?? SafetyDisclaimers.GetExertionalStopBanner(normalized, result.ExertionalRedFlags.TriggerCodes));
-            sb.AppendLine();
-            sb.Append(SafetyDisclaimers.GetPersonalTrainerDisclaimer(normalized, confirmedPediatric));
-            return sb.ToString();
+            await draft.StreamVerifiedPreviewAsync(formattedMarkdown, ct).ConfigureAwait(false);
         }
 
-        if (!string.IsNullOrWhiteSpace(result.CoachingMessageLocalized))
-        {
-            sb.AppendLine();
-            sb.AppendLine(result.CoachingMessageLocalized);
-        }
-
-        if (result.VerifiedRoutineProposal is TrainingRoutineProposalDto proposal && proposal.WorkoutDays.Count > 0)
-        {
-            AppendVerifiedRoutineProposal(sb, proposal);
-        }
-
-        sb.AppendLine();
-        sb.Append(string.IsNullOrWhiteSpace(result.DisclaimerText)
-            ? SafetyDisclaimers.GetPersonalTrainerDisclaimer(normalized, confirmedPediatric)
-            : result.DisclaimerText);
-        return sb.ToString();
-    }
-
-    private static void AppendVerifiedRoutineProposal(StringBuilder sb, TrainingRoutineProposalDto proposal)
-    {
-        sb.AppendLine();
-        sb.AppendLine(CultureInfo.InvariantCulture, $"{proposal.Title} ({proposal.AnalyzedSessionCount} diary sessions reviewed)");
-        foreach (string constraintNote in proposal.AppliedMedicalConstraintNotes)
-        {
-            sb.AppendLine(CultureInfo.InvariantCulture, $"- {constraintNote}");
-        }
-
-        foreach (PrescribedWorkoutDayDto day in proposal.WorkoutDays)
-        {
-            sb.AppendLine();
-            sb.AppendLine(CultureInfo.InvariantCulture, $"[{day.DayTitleLocalized}]");
-            foreach (PrescribedExerciseDto ex in day.Exercises)
-            {
-                string loadNote = ex.TargetLoadKg is decimal kg ? string.Create(CultureInfo.InvariantCulture, $" @ {kg:0.0} kg") : string.Empty;
-                string rpeNote = ex.TargetRpe is decimal rpe ? string.Create(CultureInfo.InvariantCulture, $" (RPE {rpe:0.0})") : string.Empty;
-                sb.AppendLine(CultureInfo.InvariantCulture, $"- {ex.LocalizedDisplayName}: {ex.Sets} x {ex.TargetRepsMin}-{ex.TargetRepsMax}{loadNote}{rpeNote}");
-            }
-        }
+        _ = await ActiveTransport.SendRichMessageAsync(chatId, threadId, formattedMarkdown, inlineKeyboard: null, protectContent: true, ct: ct).ConfigureAwait(false);
     }
 
     [SuppressMessage("Major Code Smell", "S107:Methods should not have too many parameters", Justification = "Internal trainer progression PNG chart builder and sender.")]

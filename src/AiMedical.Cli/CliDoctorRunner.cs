@@ -384,6 +384,14 @@ internal static partial class CliDoctorRunner
 
                 (bool validSchema, int schemaVersion, long accountCount) =
                     await ReadControlPlaneMetadataAndPurgedUsersAsync(connection, purgedUsers, ct).ConfigureAwait(false);
+                if (!validSchema && schemaVersion is > 0 and < ControlPlaneSchemaMigrator.CurrentVersion)
+                {
+                    await ControlPlaneSchemaMigrator.MigrateAsync(connection, timeProvider, ct).ConfigureAwait(false);
+                    purgedUsers.Clear();
+                    (validSchema, schemaVersion, accountCount) =
+                        await ReadControlPlaneMetadataAndPurgedUsersAsync(connection, purgedUsers, ct).ConfigureAwait(false);
+                }
+
                 if (!validSchema)
                 {
                     return (new DoctorCheckItemDto(

@@ -4,7 +4,8 @@ Private Telegram medical and personal-trainer bot that runs on your own machine 
 
 - **Private Telegram medical & personal-trainer bot:** Analyzes lab PDFs/images, tracks clinical history, and coaches strength workouts via `/trainer` in your language.
 - **Per-user encrypted SQLite vaults:** Stores each account's records and documents in an isolated SQLCipher database and encrypted blob vault under `--data-root`.
-- **Dedicated specialist & dependant Forum Topics:** Automatically provisions separate Telegram Forum Topics on onboarding — **General Physician** and **Personal Trainer** — plus dedicated threads for household children/dependants (`/dependant add`) and `/topics` to refresh or migrate existing accounts.
+- **Dedicated specialist Forum Topics & Managed Bots:** Organizes conversations via Telegram Private-Chat Forum Topics (**General Physician**, **Personal Trainer**, **Nutritionist**, **Diabetologist**, plus household dependants via `/dependant add`) with 1-tap topic links (`/topics`) and optional standalone Managed Specialist Bots (`/agents`) where local personas collaborate in-process (`/consult` or automatic consultation).
+- **Native Telegram AI Agent UX:** Streams live "Thinking..." and stage progress drafts (`sendMessageDraft` / `sendRichMessageDraft`) with native Stop cancellation, renders structured Rich Messages (tables & collapsible `<details>` notices), and registers localized `/` menu commands (`setMyCommands`).
 - **Grounded clinical & workout-diary guidance:** Combines deterministic clinical/training math and medical reference citations with logged workout sets, routines, and progress charts.
 
 ## Setup
@@ -38,7 +39,7 @@ AIMED__INFERENCE__MODE=copilot
 # AIMED__INFERENCE__APIKEY=TEST_REDACTED_API_KEY_PLACEHOLDER
 ```
 
-On a headless Linux server (`aimed-svc`), either set `COPILOT_GITHUB_TOKEN` when using `AIMED__INFERENCE__MODE=copilot`, or configure `AIMED__INFERENCE__MODE=openai_compatible` / `azure_foundry`. For Azure AI Foundry with Microsoft Entra ID, set `AIMED__INFERENCE__MODE=azure_foundry` and `AIMED__INFERENCE__AUTH=entra_id` (plus `AZURE_TOKEN_CREDENTIALS=dev` locally or `prod` for Managed Identity).
+On Linux, pass `--service-user <your-linux-user>` to `install-or-update.sh` to reuse your existing `gh` / Copilot CLI login directly (with read-only `/home` sandboxing), or keep the default `aimed-svc` account and set `COPILOT_GITHUB_TOKEN` (or `openai_compatible` / `azure_foundry`). For Azure AI Foundry with Microsoft Entra ID, set `AIMED__INFERENCE__MODE=azure_foundry` and `AIMED__INFERENCE__AUTH=entra_id` (plus `AZURE_TOKEN_CREDENTIALS=dev` locally or `prod` for Managed Identity).
 
 ### Onboard a User (`aimed` CLI)
 
@@ -65,9 +66,9 @@ dotnet run --project src/AiMedical.Bot.Host -c Release -- --data-root ./data
 ### Run on Linux from a GitHub Release
 
 ```bash
-curl -fsSLO https://github.com/arcadiy-magomedov/ai-medical/releases/download/v0.1.0/install-or-update.sh
+curl -fsSLO https://github.com/arcadiy-magomedov/ai-medical/releases/download/v0.1.3/install-or-update.sh
 chmod +x install-or-update.sh
-sudo ./install-or-update.sh --version v0.1.0 --data-root /var/lib/aimed
+sudo ./install-or-update.sh --version v0.1.3 --data-root /var/lib/aimed --service-user "$USER"
 
 sudo nano /etc/aimed/aimed.env          # Set TELEGRAM__BOTTOKEN, TELEGRAM__BOTUSERNAME, and LLM backend
 sudo systemctl enable --now aimed-bot

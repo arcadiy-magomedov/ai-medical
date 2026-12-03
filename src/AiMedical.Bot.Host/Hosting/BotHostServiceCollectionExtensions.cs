@@ -263,7 +263,13 @@ internal static class BotHostServiceCollectionExtensions
                 sp.GetRequiredService<ITelegramBotClient>(),
                 sp.GetRequiredService<BotSecretRedactor>()));
 
+        services.TryAddSingleton<IManagedBotTransportFactory>(sp =>
+            new TelegramManagedBotTransportFactory(
+                sp.GetRequiredService<TelegramHttpClientHolder>().Client,
+                sp.GetRequiredService<BotSecretRedactor>()));
+
         services.TryAddSingleton<IBotUpdateDispatcher, BotUpdateDispatcher>();
+        services.TryAddSingleton<IManagedBotHostManager, ManagedBotHostManager>();
         services.TryAddSingleton<BotHostStartupInitializer>();
         services.AddHostedService<TelegramPollingBackgroundService>();
     }

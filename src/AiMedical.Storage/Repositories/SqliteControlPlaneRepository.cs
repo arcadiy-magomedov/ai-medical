@@ -603,17 +603,41 @@ public sealed class SqliteControlPlaneRepository : IControlPlaneRepository
             await revokeInvites.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
         }
 
-        using SqliteCommand archiveRoutes = connection.CreateCommand();
-        archiveRoutes.Transaction = transaction;
-        archiveRoutes.CommandText = """
-            UPDATE topic_patient_routes
-            SET route_status = 'archived',
+        await ArchiveRoutesAndRevokeManagedBotsSqlAsync(connection, transaction, canonicalUserId, nowIso, ct).ConfigureAwait(false);
+    }
+
+    private static async Task ArchiveRoutesAndRevokeManagedBotsSqlAsync(
+        SqliteConnection connection,
+        SqliteTransaction transaction,
+        string canonicalUserId,
+        string nowIso,
+        CancellationToken ct)
+    {
+        using (SqliteCommand archiveRoutes = connection.CreateCommand())
+        {
+            archiveRoutes.Transaction = transaction;
+            archiveRoutes.CommandText = """
+                UPDATE topic_patient_routes
+                SET route_status = 'archived',
+                    updated_at_utc = $now
+                WHERE user_id = $user_id AND route_status = 'active';
+                """;
+            archiveRoutes.Parameters.AddWithValue("$now", nowIso);
+            archiveRoutes.Parameters.AddWithValue("$user_id", canonicalUserId);
+            await archiveRoutes.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        }
+
+        using SqliteCommand revokeManagedBots = connection.CreateCommand();
+        revokeManagedBots.Transaction = transaction;
+        revokeManagedBots.CommandText = """
+            UPDATE managed_specialist_bots
+            SET status = 'revoked',
                 updated_at_utc = $now
-            WHERE user_id = $user_id AND route_status = 'active';
+            WHERE user_id = $user_id AND status = 'active';
             """;
-        archiveRoutes.Parameters.AddWithValue("$now", nowIso);
-        archiveRoutes.Parameters.AddWithValue("$user_id", canonicalUserId);
-        await archiveRoutes.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        revokeManagedBots.Parameters.AddWithValue("$now", nowIso);
+        revokeManagedBots.Parameters.AddWithValue("$user_id", canonicalUserId);
+        await revokeManagedBots.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
     }
 
     private static async Task ApplyNonRevokedStatusUpdateSqlAsync(
@@ -1387,6 +1411,191 @@ public sealed class SqliteControlPlaneRepository : IControlPlaneRepository
             return await InsertAuditEventInternalAsync(connection, transaction: null, auditEvent, ct).ConfigureAwait(false);
         }
     }
+
+    /// <inheritdoc />
+    public async Task<ManagedSpecialistBotRecord> UpsertManagedSpecialistBotAsync(
+        UpsertManagedSpecialistBotRequest request,
+        CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        string canonicalRecordId = VaultKeyManager.ValidateAndFormatUuidV7(request.BotRecordId, nameof(request));
+        string canonicalUserId = VaultKeyManager.ValidateAndFormatUuidV7(request.UserId, nameof(request));
+        if (request.OwnerTelegramUserId <= 0 || request.ManagedBotUserId <= 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(request), "OwnerTelegramUserId and ManagedBotUserId must be strictly positive.");
+        }
+
+        if (string.IsNullOrWhiteSpace(request.BotUsername) || string.IsNullOrWhiteSpace(request.BotDisplayName))
+        {
+            throw new ArgumentException("BotUsername and BotDisplayName must not be blank.", nameof(request));
+        }
+
+        string normalizedUsername = request.BotUsername.Trim().TrimStart('@');
+        string normalizedName = request.BotDisplayName.Trim();
+        string wirePersona = SqliteValueCodec.ToWireEnum(request.PersonaKind);
+        string nowIso = SqliteValueCodec.FormatUtc(request.TimestampUtc);
+
+        SqliteConnection connection = await _connectionFactory.OpenControlConnectionAsync(ct).ConfigureAwait(false);
+        await using (connection.ConfigureAwait(false))
+        {
+            using (SqliteCommand upsertCmd = connection.CreateCommand())
+            {
+                upsertCmd.CommandText = """
+                    INSERT INTO managed_specialist_bots (
+                        bot_record_id, user_id, owner_telegram_id, managed_bot_user_id,
+                        bot_username, bot_display_name, persona_kind, status, created_at_utc, updated_at_utc
+                    ) VALUES (
+                        $record_id, $user_id, $owner_tg_id, $bot_tg_id,
+                        $username, $display_name, $persona, 'active', $now, $now
+                    )
+                    ON CONFLICT(user_id, persona_kind) DO UPDATE SET
+                        owner_telegram_id = excluded.owner_telegram_id,
+                        managed_bot_user_id = excluded.managed_bot_user_id,
+                        bot_username = excluded.bot_username,
+                        bot_display_name = excluded.bot_display_name,
+                        status = 'active',
+                        updated_at_utc = excluded.updated_at_utc;
+                    """;
+                upsertCmd.Parameters.AddWithValue("$record_id", canonicalRecordId);
+                upsertCmd.Parameters.AddWithValue("$user_id", canonicalUserId);
+                upsertCmd.Parameters.AddWithValue("$owner_tg_id", request.OwnerTelegramUserId);
+                upsertCmd.Parameters.AddWithValue("$bot_tg_id", request.ManagedBotUserId);
+                upsertCmd.Parameters.AddWithValue("$username", normalizedUsername);
+                upsertCmd.Parameters.AddWithValue("$display_name", normalizedName);
+                upsertCmd.Parameters.AddWithValue("$persona", wirePersona);
+                upsertCmd.Parameters.AddWithValue("$now", nowIso);
+                await upsertCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            }
+
+            return await ReadManagedBotByBotUserIdInternalAsync(connection, request.ManagedBotUserId, ct).ConfigureAwait(false)
+                ?? throw new InvalidOperationException("Upserted managed specialist bot could not be reloaded.");
+        }
+    }
+
+    private const string SelectManagedBotsByUserActiveSql = """
+        SELECT bot_record_id, user_id, owner_telegram_id, managed_bot_user_id,
+               bot_username, bot_display_name, persona_kind, status, created_at_utc, updated_at_utc
+        FROM managed_specialist_bots
+        WHERE user_id = $user_id AND status = 'active'
+        ORDER BY created_at_utc ASC;
+        """;
+
+    private const string SelectManagedBotsByUserAllSql = """
+        SELECT bot_record_id, user_id, owner_telegram_id, managed_bot_user_id,
+               bot_username, bot_display_name, persona_kind, status, created_at_utc, updated_at_utc
+        FROM managed_specialist_bots
+        WHERE user_id = $user_id
+        ORDER BY created_at_utc ASC;
+        """;
+
+    private const string SelectManagedBotsActiveSql = """
+        SELECT bot_record_id, user_id, owner_telegram_id, managed_bot_user_id,
+               bot_username, bot_display_name, persona_kind, status, created_at_utc, updated_at_utc
+        FROM managed_specialist_bots
+        WHERE status = 'active'
+        ORDER BY created_at_utc ASC;
+        """;
+
+    private const string SelectManagedBotsAllSql = """
+        SELECT bot_record_id, user_id, owner_telegram_id, managed_bot_user_id,
+               bot_username, bot_display_name, persona_kind, status, created_at_utc, updated_at_utc
+        FROM managed_specialist_bots
+        ORDER BY created_at_utc ASC;
+        """;
+
+    /// <inheritdoc />
+    public async Task<IReadOnlyList<ManagedSpecialistBotRecord>> ListManagedSpecialistBotsAsync(
+        Guid? userId,
+        bool activeOnly,
+        CancellationToken ct)
+    {
+        SqliteConnection connection = await _connectionFactory.OpenControlConnectionAsync(ct).ConfigureAwait(false);
+        await using (connection.ConfigureAwait(false))
+        {
+            using SqliteCommand cmd = connection.CreateCommand();
+            if (userId.HasValue && activeOnly)
+            {
+                cmd.CommandText = SelectManagedBotsByUserActiveSql;
+                cmd.Parameters.AddWithValue("$user_id", VaultKeyManager.ValidateAndFormatUuidV7(userId.Value, nameof(userId)));
+            }
+            else if (userId.HasValue)
+            {
+                cmd.CommandText = SelectManagedBotsByUserAllSql;
+                cmd.Parameters.AddWithValue("$user_id", VaultKeyManager.ValidateAndFormatUuidV7(userId.Value, nameof(userId)));
+            }
+            else if (activeOnly)
+            {
+                cmd.CommandText = SelectManagedBotsActiveSql;
+            }
+            else
+            {
+                cmd.CommandText = SelectManagedBotsAllSql;
+            }
+
+            List<ManagedSpecialistBotRecord> results = [];
+            SqliteDataReader reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+            await using (reader.ConfigureAwait(false))
+            {
+                while (await reader.ReadAsync(ct).ConfigureAwait(false))
+                {
+                    results.Add(MapManagedSpecialistBot(reader));
+                }
+            }
+
+            return results;
+        }
+    }
+
+    /// <inheritdoc />
+    public async Task<ManagedSpecialistBotRecord?> GetManagedSpecialistBotByBotUserIdAsync(
+        long managedBotUserId,
+        CancellationToken ct)
+    {
+        if (managedBotUserId <= 0)
+        {
+            return null;
+        }
+
+        SqliteConnection connection = await _connectionFactory.OpenControlConnectionAsync(ct).ConfigureAwait(false);
+        await using (connection.ConfigureAwait(false))
+        {
+            return await ReadManagedBotByBotUserIdInternalAsync(connection, managedBotUserId, ct).ConfigureAwait(false);
+        }
+    }
+
+    private static async Task<ManagedSpecialistBotRecord?> ReadManagedBotByBotUserIdInternalAsync(
+        SqliteConnection connection,
+        long managedBotUserId,
+        CancellationToken ct)
+    {
+        using SqliteCommand cmd = connection.CreateCommand();
+        cmd.CommandText = """
+            SELECT bot_record_id, user_id, owner_telegram_id, managed_bot_user_id,
+                   bot_username, bot_display_name, persona_kind, status, created_at_utc, updated_at_utc
+            FROM managed_specialist_bots
+            WHERE managed_bot_user_id = $bot_tg_id;
+            """;
+        cmd.Parameters.AddWithValue("$bot_tg_id", managedBotUserId);
+
+        SqliteDataReader reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+        await using (reader.ConfigureAwait(false))
+        {
+            return await reader.ReadAsync(ct).ConfigureAwait(false) ? MapManagedSpecialistBot(reader) : null;
+        }
+    }
+
+    private static ManagedSpecialistBotRecord MapManagedSpecialistBot(SqliteDataReader reader) =>
+        new(
+            BotRecordId: Guid.ParseExact(reader.GetString(0), "D"),
+            UserId: Guid.ParseExact(reader.GetString(1), "D"),
+            OwnerTelegramUserId: reader.GetInt64(2),
+            ManagedBotUserId: reader.GetInt64(3),
+            BotUsername: reader.GetString(4),
+            BotDisplayName: reader.GetString(5),
+            PersonaKind: SqliteValueCodec.ParseWireEnum<SpecialistPersonaKind>(reader.GetString(6)),
+            IsActive: string.Equals(reader.GetString(7), "active", StringComparison.Ordinal),
+            CreatedAtUtc: SqliteValueCodec.ParseUtc(reader.GetString(8)),
+            UpdatedAtUtc: SqliteValueCodec.ParseUtc(reader.GetString(9)));
 
     /// <summary>
     /// Reads the most recent immutable security audit events from <c>control.db.security_audit_events</c>.

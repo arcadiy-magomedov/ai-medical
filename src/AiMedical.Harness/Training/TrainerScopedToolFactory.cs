@@ -4,6 +4,7 @@ using AiMedical.Domain.Clinical;
 using AiMedical.Domain.Ports;
 using AiMedical.Domain.Primitives;
 using AiMedical.Domain.Training;
+using AiMedical.Harness.Abstractions;
 using AiMedical.Harness.Localization;
 using AiMedical.Harness.Security;
 using Microsoft.Extensions.AI;
@@ -28,7 +29,7 @@ public static class TrainerScopedToolFactory
     {
         ArgumentNullException.ThrowIfNull(context);
 
-        return
+        List<AIFunction> tools =
         [
             CreateGetActiveGoalTool(context),
             CreateSetTrainingGoalTool(context),
@@ -38,7 +39,59 @@ public static class TrainerScopedToolFactory
             CreateGetMedicalProfileTool(context),
             CreateSearchSportsEvidenceTool(context),
         ];
+
+        if (context.ConsultationBroker is { } broker && broker.CurrentDepth < broker.MaxDepth)
+        {
+            tools.Add(CreateConsultSpecialistPersonaTool(context, broker));
+        }
+
+        return tools;
     }
+
+    private static AIFunction CreateConsultSpecialistPersonaTool(
+        TrainerScopedToolContext ctx,
+        ISpecialistConsultationBroker broker) =>
+        AIFunctionFactory.Create(
+            async (string targetPersona, string question, CancellationToken ct) =>
+            {
+                if (!SpecialistPersonaPromptCatalog.TryParsePersonaAlias(targetPersona, out SpecialistPersonaKind target))
+                {
+                    return new
+                    {
+                        Status = "invalid_persona",
+                        TargetPersona = string.Empty,
+                        Summary = "Supported local specialist personas: general_physician, nutritionist, diabetologist.",
+                        Citations = (IReadOnlyList<string>)[],
+                    };
+                }
+
+                if (target == SpecialistPersonaKind.PersonalTrainer)
+                {
+                    return new
+                    {
+                        Status = "self_consultation_blocked",
+                        TargetPersona = target.ToString(),
+                        Summary = "Personal Trainer cannot recursively consult itself.",
+                        Citations = (IReadOnlyList<string>)[],
+                    };
+                }
+
+                IReadOnlySet<string> blocklist = ctx.ResolvePatientNameBlocklist();
+                string scrubbedQuestion = ctx.PiiScrubber.Scrub(question, blocklist);
+                SpecialistConsultationRecord record = await broker
+                    .ConsultAsync(SpecialistPersonaKind.PersonalTrainer, target, scrubbedQuestion, ct)
+                    .ConfigureAwait(false);
+
+                return new
+                {
+                    Status = "ok",
+                    TargetPersona = target.ToString(),
+                    Summary = record.VerifiedSummary,
+                    record.Citations,
+                };
+            },
+            name: "consult_specialist_persona",
+            description: "Consults a local medical or nutrition persona (general_physician, diabetologist, or nutritionist) in-process for safety clearance or fueling guidance.");
 
     /// <summary>
     /// Deterministically parses natural-language workout feedback (<c>EN</c>/<c>RU</c>/<c>CS</c>), computes exact

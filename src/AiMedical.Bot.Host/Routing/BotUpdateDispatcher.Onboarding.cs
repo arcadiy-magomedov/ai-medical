@@ -163,15 +163,40 @@ internal sealed partial class BotUpdateDispatcher
 
         if (sendRootDirectoryMessage)
         {
-            _ = await _transport.SendTextMessageAsync(
-                chatId: chatId,
-                messageThreadId: 0,
-                text: BotLocalizedTextCatalog.SpecialistTopicsReadyMessage(normalizedLocale, provisionedTopics),
-                protectContent: true,
-                ct: ct).ConfigureAwait(false);
+            await SendTopicsWorkspaceHubAsync(chatId, messageThreadId: 0, account.UserId, persistedSelf, normalizedLocale, ct)
+                .ConfigureAwait(false);
         }
 
         return activatedAccount;
+    }
+
+    private async Task SendTopicsWorkspaceHubAsync(
+        long chatId,
+        int messageThreadId,
+        Guid userId,
+        PatientProfile selfProfile,
+        string locale,
+        CancellationToken ct)
+    {
+        IReadOnlyList<TopicPatientRouteRecord> routes = await _controlPlane
+            .ListTopicRoutesByUserAsync(userId, ct)
+            .ConfigureAwait(false);
+        IReadOnlyList<ManagedSpecialistBotRecord> managedBots = await _controlPlane
+            .ListManagedSpecialistBotsAsync(userId, activeOnly: true, ct)
+            .ConfigureAwait(false);
+        BotIdentityDto? coordinator = await ResolveCoordinatorIdentityAsync(ct).ConfigureAwait(false);
+
+        (string markdown, IReadOnlyList<IReadOnlyList<BotInlineButton>> keyboard) = RichMessageFormatter.BuildTopicsHubCard(
+            coordinator?.Username ?? string.Empty,
+            selfProfile,
+            routes,
+            managedBots,
+            coordinator?.CanManageBots ?? false,
+            locale);
+
+        _ = await ActiveTransport
+            .SendRichMessageAsync(chatId, messageThreadId, markdown, keyboard.Count > 0 ? keyboard : null, protectContent: true, ct)
+            .ConfigureAwait(false);
     }
 
     private async Task<(int ThreadId, string Title, bool CreatedNew)> EnsureOrCreateGeneralistForumTopicIdAsync(
@@ -184,13 +209,16 @@ internal sealed partial class BotUpdateDispatcher
             .GetTopicRouteByPatientAndPurposeAsync(userId, selfProfile.PatientId, TopicPurpose.Clinical, ct)
             .ConfigureAwait(false);
 
-        string generalistTitle = SpecialistPersonaRegistry.FormatSelfTopicTitle(TopicPurpose.Clinical, selfProfile);
+        SpecialistPersonaDescriptor descriptor = SpecialistPersonaRegistry.GetByPurpose(TopicPurpose.Clinical);
+        string generalistTitle = descriptor.FormatTopicTitle(selfProfile);
         if (existingClinical is { RouteStatus: TopicRouteStatus.Active, MessageThreadId: > 0 })
         {
             return (existingClinical.MessageThreadId, generalistTitle, false);
         }
 
-        int generalistThreadId = await _transport.CreateForumTopicAsync(chatId, generalistTitle, ct).ConfigureAwait(false);
+        int generalistThreadId = await ActiveTransport
+            .CreateForumTopicAsync(chatId, generalistTitle, descriptor.TopicIconColor, ct)
+            .ConfigureAwait(false);
         if (generalistThreadId <= 0)
         {
             throw new InvalidOperationException("CreateForumTopicAsync must return a positive MessageThreadId (> 0) for the General Physician Forum Topic.");
@@ -232,13 +260,14 @@ internal sealed partial class BotUpdateDispatcher
         CancellationToken ct)
     {
         string welcomeMessage = BotLocalizedTextCatalog.OnboardingCompletedMessage(locale, selfProfile, age, generalistThreadId);
-        int sentMsgId = await _transport.SendTextMessageAsync(
+        int sentMsgId = await ActiveTransport.SendRichMessageAsync(
             chatId: chatId,
             messageThreadId: generalistThreadId,
-            text: welcomeMessage,
+            richMarkdown: welcomeMessage,
+            inlineKeyboard: null,
             protectContent: true,
             ct: ct).ConfigureAwait(false);
-        await _transport.PinChatMessageIfPossibleAsync(chatId, sentMsgId, ct).ConfigureAwait(false);
+        await ActiveTransport.PinChatMessageIfPossibleAsync(chatId, sentMsgId, ct).ConfigureAwait(false);
     }
 
     private async Task ProvisionSecondaryOnboardingSpecialistTopicsAsync(
@@ -292,19 +321,15 @@ internal sealed partial class BotUpdateDispatcher
         DateTimeOffset nowUtc,
         CancellationToken ct)
     {
-        (PatientProfile _, List<(string Title, int ThreadId)> selfTopics) = await EnsureSelfPersonasAndLoadProfileAsync(
+        (PatientProfile selfProfile, _) = await EnsureSelfPersonasAndLoadProfileAsync(
             update.ChatId,
             account,
             locale,
             nowUtc,
             ct).ConfigureAwait(false);
 
-        _ = await _transport.SendTextMessageAsync(
-            chatId: update.ChatId,
-            messageThreadId: update.MessageThreadId,
-            text: BotLocalizedTextCatalog.SpecialistTopicsReadyMessage(locale, selfTopics),
-            protectContent: true,
-            ct: ct).ConfigureAwait(false);
+        await SendTopicsWorkspaceHubAsync(update.ChatId, update.MessageThreadId, account.UserId, selfProfile, locale, ct)
+            .ConfigureAwait(false);
     }
 
     private async Task<(PatientProfile SelfProfile, List<(string Title, int ThreadId)> Topics)> EnsureSelfPersonasAndLoadProfileAsync(
@@ -360,8 +385,11 @@ internal sealed partial class BotUpdateDispatcher
             return existingClinical.MessageThreadId;
         }
 
-        string generalistTitle = SpecialistPersonaRegistry.FormatSelfTopicTitle(TopicPurpose.Clinical, selfProfile);
-        int generalistThreadId = await _transport.CreateForumTopicAsync(chatId, generalistTitle, ct).ConfigureAwait(false);
+        SpecialistPersonaDescriptor descriptor = SpecialistPersonaRegistry.GetByPurpose(TopicPurpose.Clinical);
+        string generalistTitle = descriptor.FormatTopicTitle(selfProfile);
+        int generalistThreadId = await ActiveTransport
+            .CreateForumTopicAsync(chatId, generalistTitle, descriptor.TopicIconColor, ct)
+            .ConfigureAwait(false);
         if (generalistThreadId <= 0)
         {
             throw new InvalidOperationException("CreateForumTopicAsync must return a positive MessageThreadId (> 0) for the General Physician Forum Topic.");

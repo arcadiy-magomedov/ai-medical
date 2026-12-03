@@ -105,6 +105,21 @@ internal interface ITelegramBotTransport
         CancellationToken ct = default);
 
     /// <summary>
+    /// Provisions a dedicated Private-Chat Forum Topic with an optional RGB <paramref name="iconColor"/>.
+    /// </summary>
+    /// <param name="chatId">Target private Telegram chat ID.</param>
+    /// <param name="topicTitle">Localized Forum Topic title.</param>
+    /// <param name="iconColor">Optional Telegram Forum Topic RGB icon color.</param>
+    /// <param name="ct">Cancellation token.</param>
+    /// <returns>The newly created positive <c>message_thread_id</c> (<c>&gt; 0</c>).</returns>
+    Task<int> CreateForumTopicAsync(
+        long chatId,
+        string topicTitle,
+        int? iconColor,
+        CancellationToken ct = default) =>
+        CreateForumTopicAsync(chatId, topicTitle, ct);
+
+    /// <summary>
     /// Streams an in-memory PNG chart buffer directly to Telegram without writing any temporary image files to disk.
     /// </summary>
     /// <param name="pngBytes">In-memory PNG byte buffer.</param>
@@ -173,6 +188,107 @@ internal interface ITelegramBotTransport
     Task SendChatActionAsync(
         long chatId,
         int messageThreadId,
+        CancellationToken ct = default) =>
+        Task.CompletedTask;
+
+    /// <summary>
+    /// Sends a structured Telegram Rich Message using Rich Markdown formatting, falling back to plain text if unsupported.
+    /// </summary>
+    /// <param name="chatId">Target private Telegram chat ID.</param>
+    /// <param name="messageThreadId">Target thread ID (<c>0</c> for General; <c>&gt; 0</c> for Forum Topics).</param>
+    /// <param name="richMarkdown">Rich Markdown payload (headings, tables, collapsible details blocks).</param>
+    /// <param name="inlineKeyboard">Optional inline keyboard rows (callback or URL buttons).</param>
+    /// <param name="protectContent">True to set Telegram <c>protect_content = true</c>.</param>
+    /// <param name="ct">Cancellation token.</param>
+    /// <returns>The assigned Telegram <c>message_id</c>.</returns>
+    Task<int> SendRichMessageAsync(
+        long chatId,
+        int messageThreadId,
+        string richMarkdown,
+        IReadOnlyList<IReadOnlyList<BotInlineButton>>? inlineKeyboard = null,
+        bool protectContent = true,
+        CancellationToken ct = default) =>
+        SendTextMessageAsync(chatId, messageThreadId, richMarkdown, inlineKeyboard, forceReply: false, protectContent, ct);
+
+    /// <summary>
+    /// Streams an ephemeral plain-text draft preview (<c>sendMessageDraft</c>). Passing an empty <paramref name="text"/>
+    /// renders Telegram's native "Thinking..." animated placeholder.
+    /// </summary>
+    /// <param name="chatId">Target private Telegram chat ID.</param>
+    /// <param name="draftId">Non-zero draft identifier animated smoothly across updates with the same ID.</param>
+    /// <param name="messageThreadId">Target thread ID (<c>0</c> for General; <c>&gt; 0</c> for Forum Topics).</param>
+    /// <param name="text">Draft text (<c>0..4096</c> chars; empty shows native Thinking placeholder).</param>
+    /// <param name="canStop">True to show a native Stop button emitting <c>StoppedMessageGeneration</c>.</param>
+    /// <param name="keepOnStop">True to keep the draft briefly visible when stopped.</param>
+    /// <param name="ct">Cancellation token.</param>
+    /// <returns>A task representing the best-effort draft update.</returns>
+    Task SendMessageDraftAsync(
+        long chatId,
+        long draftId,
+        int messageThreadId,
+        string text,
+        bool canStop = true,
+        bool keepOnStop = false,
+        CancellationToken ct = default) =>
+        Task.CompletedTask;
+
+    /// <summary>
+    /// Streams an ephemeral Rich Markdown draft preview (<c>sendRichMessageDraft</c>).
+    /// </summary>
+    /// <param name="chatId">Target private Telegram chat ID.</param>
+    /// <param name="draftId">Non-zero draft identifier animated smoothly across updates.</param>
+    /// <param name="messageThreadId">Target thread ID (<c>0</c> for General; <c>&gt; 0</c> for Forum Topics).</param>
+    /// <param name="richMarkdown">Rich Markdown partial draft.</param>
+    /// <param name="canStop">True to show a native Stop button.</param>
+    /// <param name="keepOnStop">True to keep the draft briefly visible when stopped.</param>
+    /// <param name="ct">Cancellation token.</param>
+    /// <returns>A task representing the best-effort rich draft update.</returns>
+    Task SendRichMessageDraftAsync(
+        long chatId,
+        long draftId,
+        int messageThreadId,
+        string richMarkdown,
+        bool canStop = true,
+        bool keepOnStop = false,
+        CancellationToken ct = default) =>
+        SendMessageDraftAsync(chatId, draftId, messageThreadId, richMarkdown, canStop, keepOnStop, ct);
+
+    /// <summary>
+    /// Registers the bot's native Telegram menu command list (<c>setMyCommands</c>) for an optional ISO 639-1 language code.
+    /// </summary>
+    /// <param name="commands">Ordered list of bot menu commands.</param>
+    /// <param name="languageCode">Optional two-letter language code (for example, <c>en</c>, <c>ru</c>, <c>cs</c>), or <see langword="null"/> for default.</param>
+    /// <param name="ct">Cancellation token.</param>
+    /// <returns>A task representing the best-effort command registration.</returns>
+    Task SetMyCommandsAsync(
+        IReadOnlyList<BotMenuCommand> commands,
+        string? languageCode = null,
+        CancellationToken ct = default) =>
+        Task.CompletedTask;
+
+    /// <summary>
+    /// Retrieves the API token of a Telegram Managed Bot owned by this coordinator bot (<c>getManagedBotToken</c>).
+    /// </summary>
+    /// <param name="managedBotUserId">Telegram user ID of the managed bot.</param>
+    /// <param name="ct">Cancellation token.</param>
+    /// <returns>The managed bot API token.</returns>
+    Task<string> GetManagedBotTokenAsync(
+        long managedBotUserId,
+        CancellationToken ct = default) =>
+        throw new NotSupportedException("GetManagedBotTokenAsync is not supported by this transport.");
+
+    /// <summary>
+    /// Configures owner-only access restriction on a Telegram Managed Bot (<c>setManagedBotAccessSettings</c>).
+    /// </summary>
+    /// <param name="managedBotUserId">Telegram user ID of the managed bot.</param>
+    /// <param name="isAccessRestricted">True to restrict access strictly to the owner and <paramref name="addedUserIds"/>.</param>
+    /// <param name="addedUserIds">Optional additional allowed user IDs.</param>
+    /// <param name="ct">Cancellation token.</param>
+    /// <returns>A task representing the access restriction update.</returns>
+    Task SetManagedBotAccessSettingsAsync(
+        long managedBotUserId,
+        bool isAccessRestricted,
+        IReadOnlyList<long>? addedUserIds = null,
         CancellationToken ct = default) =>
         Task.CompletedTask;
 }

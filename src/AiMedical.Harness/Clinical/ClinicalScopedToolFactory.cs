@@ -40,10 +40,65 @@ public static class ClinicalScopedToolFactory
                 or AgentRoleKind.SpecialistDermatology
                 or AgentRoleKind.SpecialistPediatrics =>
                 [.. CreateVaultReadTools(context), .. CreateCalculatorTools(context), CreateBiomedicalSearchTool(context)],
-            AgentRoleKind.ClinicalSynthesis => [.. CreateVaultReadTools(context), CreateBiomedicalSearchTool(context)],
+            AgentRoleKind.ClinicalSynthesis => CreateSynthesisTools(context),
             _ => [],
         };
     }
+
+    private static List<AIFunction> CreateSynthesisTools(ClinicalScopedToolContext ctx)
+    {
+        List<AIFunction> tools = [.. CreateVaultReadTools(ctx), CreateBiomedicalSearchTool(ctx)];
+        if (ctx.ConsultationBroker is { } broker && broker.CurrentDepth < broker.MaxDepth)
+        {
+            tools.Add(CreateConsultSpecialistPersonaTool(ctx, broker));
+        }
+
+        return tools;
+    }
+
+    private static AIFunction CreateConsultSpecialistPersonaTool(
+        ClinicalScopedToolContext ctx,
+        ISpecialistConsultationBroker broker) =>
+        AIFunctionFactory.Create(
+            async (string targetPersona, string question, CancellationToken ct) =>
+            {
+                if (!SpecialistPersonaPromptCatalog.TryParsePersonaAlias(targetPersona, out SpecialistPersonaKind target))
+                {
+                    return new
+                    {
+                        Status = "invalid_persona",
+                        TargetPersona = string.Empty,
+                        Summary = "Supported local specialist personas: general_physician, personal_trainer, nutritionist, diabetologist.",
+                        Citations = (IReadOnlyList<string>)[],
+                    };
+                }
+
+                if (target == ctx.ActivePersona)
+                {
+                    return new
+                    {
+                        Status = "self_consultation_blocked",
+                        TargetPersona = target.ToString(),
+                        Summary = "Cannot consult the currently active persona recursively.",
+                        Citations = (IReadOnlyList<string>)[],
+                    };
+                }
+
+                string scrubbedQuestion = ctx.PiiScrubber.Scrub(question, ctx.KnownPatientNames);
+                SpecialistConsultationRecord record = await broker
+                    .ConsultAsync(ctx.ActivePersona, target, scrubbedQuestion, ct)
+                    .ConfigureAwait(false);
+
+                return new
+                {
+                    Status = "ok",
+                    TargetPersona = target.ToString(),
+                    Summary = record.VerifiedSummary,
+                    record.Citations,
+                };
+            },
+            name: "consult_specialist_persona",
+            description: "Consults another local specialist persona (general_physician, personal_trainer, nutritionist, or diabetologist) in-process for cross-specialty coordination.");
 
     private static List<AIFunction> CreateTriageVaultReadTools(ClinicalScopedToolContext ctx) =>
     [

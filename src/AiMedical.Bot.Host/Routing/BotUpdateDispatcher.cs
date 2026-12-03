@@ -44,8 +44,12 @@ internal sealed partial class BotUpdateDispatcher : IBotUpdateDispatcher, IDispo
     private readonly KeyedChatTurnGate _chatIngressGate = new();
     private readonly KeyedChatTurnGate _chatTurnGate = new();
     private readonly PendingElicitationCoordinator _elicitationCoordinator;
+    private readonly DraftGenerationCoordinator _draftCoordinator;
+    private readonly AsyncLocal<ITelegramBotTransport?> _activeTransportOverride = new();
     private readonly BotSessionStateStore _stateStore = new();
     private readonly DeterministicPdfExtractor _pdfExtractor;
+
+    private ITelegramBotTransport ActiveTransport => _activeTransportOverride.Value ?? _transport;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="BotUpdateDispatcher"/> class.
@@ -104,19 +108,35 @@ internal sealed partial class BotUpdateDispatcher : IBotUpdateDispatcher, IDispo
         _secretRedactor = secretRedactor ?? new BotSecretRedactor();
         _logger = logger ?? NullLogger<BotUpdateDispatcher>.Instance;
         _elicitationCoordinator = new PendingElicitationCoordinator(_timeProvider);
+        _draftCoordinator = new DraftGenerationCoordinator(_timeProvider);
         _pdfExtractor = new DeterministicPdfExtractor(_catalog, _timeProvider);
     }
 
     /// <inheritdoc />
+    public Task DispatchUpdateAsync(BotInboundUpdate update, CancellationToken ct = default) =>
+        DispatchUpdateAsync(update, transportOverride: null, ct);
+
+    /// <inheritdoc />
     [SuppressMessage("Design", "CA1031:Do not catch general exception types", Justification = "Per-update fault boundary logs redacted diagnostics without crashing the long-polling background worker.")]
     [SuppressMessage("Usage", "VSTHRD003:Avoid awaiting foreign Tasks", Justification = "Turn-gate WaitAsync is synchronously enqueued inside _chatIngressGate before releasing the ingress lock so FIFO turn ordering is preserved without blocking elicitation fast-path answers.")]
-    public async Task DispatchUpdateAsync(BotInboundUpdate update, CancellationToken ct = default)
+    public async Task DispatchUpdateAsync(
+        BotInboundUpdate update,
+        ITelegramBotTransport? transportOverride,
+        CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(update);
         DateTimeOffset nowUtc = _timeProvider.GetUtcNow();
+        ITelegramBotTransport? previousTransport = _activeTransportOverride.Value;
+        _activeTransportOverride.Value = transportOverride;
 
         try
         {
+            if (update.StoppedGeneration is { } stopped)
+            {
+                _ = _draftCoordinator.TryStopGeneration(stopped.ChatId, stopped.MessageThreadId, stopped.DraftId);
+                return;
+            }
+
             QueuedChatTurn? queuedTurn = await EvaluateIngressAndEnqueueTurnAsync(update, nowUtc, ct).ConfigureAwait(false);
             if (queuedTurn is null)
             {
@@ -138,11 +158,16 @@ internal sealed partial class BotUpdateDispatcher : IBotUpdateDispatcher, IDispo
             LogUpdateHandlingFailure(_logger, update.UpdateId, ex.GetType().Name, _secretRedactor.RedactException(ex));
             throw;
         }
+        finally
+        {
+            _activeTransportOverride.Value = previousTransport;
+        }
     }
 
     /// <inheritdoc />
     public void Dispose()
     {
+        _draftCoordinator.Dispose();
         _elicitationCoordinator.CancelAll();
         _chatIngressGate.Dispose();
         _chatTurnGate.Dispose();
@@ -189,16 +214,44 @@ internal sealed partial class BotUpdateDispatcher : IBotUpdateDispatcher, IDispo
                 return null;
             }
 
-            if (await _elicitationCoordinator.TryResolveFastPathAsync(update, _transport, ct).ConfigureAwait(false))
+            if (await _elicitationCoordinator.TryResolveFastPathAsync(update, ActiveTransport, ct).ConfigureAwait(false))
             {
                 return null;
             }
 
-            Task<IAsyncDisposable> turnLeaseTask = _chatTurnGate.AcquireAsync(update.ChatId, ct).AsTask();
-            return new QueuedChatTurn(
-                turnLeaseTask,
-                token => ExecuteAuthorizedTurnWithErrorBoundaryAsync(update, senderUserId, account, nowUtc, token));
+            if (update.ManagedBotUpdate is { } managedPayload)
+            {
+                return CreateQueuedManagedBotTurn(update, managedPayload, account, nowUtc, ct);
+            }
+
+            return CreateQueuedAuthorizedTurn(update, senderUserId, account, nowUtc, ct);
         }
+    }
+
+    private QueuedChatTurn CreateQueuedManagedBotTurn(
+        BotInboundUpdate update,
+        ManagedBotUpdatePayload managedPayload,
+        AccountRecord account,
+        DateTimeOffset nowUtc,
+        CancellationToken ct)
+    {
+        Task<IAsyncDisposable> leaseTask = _chatTurnGate.AcquireAsync(update.ChatId, ct).AsTask();
+        return new QueuedChatTurn(
+            leaseTask,
+            token => HandleManagedBotUpdatedAsync(update, managedPayload, account, ResolveTurnLocale(update, account.PreferredLanguageTag), nowUtc, token));
+    }
+
+    private QueuedChatTurn CreateQueuedAuthorizedTurn(
+        BotInboundUpdate update,
+        long senderUserId,
+        AccountRecord account,
+        DateTimeOffset nowUtc,
+        CancellationToken ct)
+    {
+        Task<IAsyncDisposable> leaseTask = _chatTurnGate.AcquireAsync(update.ChatId, ct).AsTask();
+        return new QueuedChatTurn(
+            leaseTask,
+            token => ExecuteAuthorizedTurnWithErrorBoundaryAsync(update, senderUserId, account, nowUtc, token));
     }
 
     private async Task<QueuedChatTurn?> TryEnqueueUnboundInviteTurnAsync(
@@ -340,8 +393,15 @@ internal sealed partial class BotUpdateDispatcher : IBotUpdateDispatcher, IDispo
         }
 
         string trimmedText = update.Text?.Trim() ?? string.Empty;
-        if (await TryDispatchGlobalCommandOrWizardAsync(update, account, detectedLocale, trimmedText, nowUtc, ct).ConfigureAwait(false))
+        if (await TryDispatchGlobalCommandOrWizardAsync(update, senderUserId, account, detectedLocale, trimmedText, nowUtc, ct).ConfigureAwait(false))
         {
+            return;
+        }
+
+        if (update.DedicatedBotPersona is SpecialistPersonaKind dedicatedPersona)
+        {
+            await DispatchDedicatedManagedBotTurnAsync(update, senderUserId, account, dedicatedPersona, detectedLocale, trimmedText, nowUtc, ct)
+                .ConfigureAwait(false);
             return;
         }
 
@@ -369,7 +429,7 @@ internal sealed partial class BotUpdateDispatcher : IBotUpdateDispatcher, IDispo
         {
             if (!string.IsNullOrWhiteSpace(update.CallbackQueryId))
             {
-                await _transport.AnswerCallbackQueryAsync(update.CallbackQueryId, ct: ct).ConfigureAwait(false);
+                await ActiveTransport.AnswerCallbackQueryAsync(update.CallbackQueryId, ct: ct).ConfigureAwait(false);
             }
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -383,7 +443,7 @@ internal sealed partial class BotUpdateDispatcher : IBotUpdateDispatcher, IDispo
 
         try
         {
-            _ = await _transport.SendTextMessageAsync(
+            _ = await ActiveTransport.SendTextMessageAsync(
                 chatId: update.ChatId,
                 messageThreadId: update.MessageThreadId,
                 text: BotLocalizedTextCatalog.TurnProcessingErrorMessage(locale),
@@ -402,6 +462,7 @@ internal sealed partial class BotUpdateDispatcher : IBotUpdateDispatcher, IDispo
 
     private async Task<bool> TryDispatchGlobalCommandOrWizardAsync(
         BotInboundUpdate update,
+        long senderUserId,
         AccountRecord account,
         string detectedLocale,
         string trimmedText,
@@ -419,14 +480,33 @@ internal sealed partial class BotUpdateDispatcher : IBotUpdateDispatcher, IDispo
             return true;
         }
 
+        if (IsCommandMatch(trimmedText, "/help"))
+        {
+            await HandleHelpCommandAsync(update, detectedLocale, ct).ConfigureAwait(false);
+            return true;
+        }
+
+        if (IsCommandMatch(trimmedText, "/agents"))
+        {
+            await HandleAgentsCommandAsync(update, account, detectedLocale, ct).ConfigureAwait(false);
+            return true;
+        }
+
+        if (StartsWithCommand(trimmedText, "/consult"))
+        {
+            await HandleConsultCommandAsync(update, senderUserId, account, detectedLocale, trimmedText, nowUtc, ct).ConfigureAwait(false);
+            return true;
+        }
+
         if (IsCommandMatch(trimmedText, "/patients"))
         {
             await HandlePatientsListCommandAsync(update, account, detectedLocale, nowUtc, ct).ConfigureAwait(false);
             return true;
         }
 
-        if (IsCommandMatch(trimmedText, "/topics")
-            || (update.MessageThreadId == 0 && IsCommandMatch(trimmedText, "/start")))
+        if (update.DedicatedBotPersona is null
+            && (IsCommandMatch(trimmedText, "/topics")
+                || (update.MessageThreadId == 0 && IsCommandMatch(trimmedText, "/start"))))
         {
             await HandleEnsureSpecialistTopicsCommandAsync(update, account, detectedLocale, nowUtc, ct).ConfigureAwait(false);
             return true;
@@ -490,7 +570,8 @@ internal sealed partial class BotUpdateDispatcher : IBotUpdateDispatcher, IDispo
             return;
         }
 
-        await HandleClinicalTopicTurnAsync(update, senderUserId, account, activePatient, activeRoute, detectedLocale, trimmedText, nowUtc, ct)
+        SpecialistPersonaKind activePersona = SpecialistPersonaRegistry.GetByPurpose(activeRoute.TopicPurpose).PersonaKind;
+        await HandleClinicalTopicTurnAsync(update, senderUserId, account, activePatient, activeRoute, activePersona, detectedLocale, trimmedText, nowUtc, ct)
             .ConfigureAwait(false);
     }
 
@@ -507,6 +588,12 @@ internal sealed partial class BotUpdateDispatcher : IBotUpdateDispatcher, IDispo
             .ConfigureAwait(false);
 
         string data = update.CallbackData!;
+
+        if (data.StartsWith("topic:add:", StringComparison.Ordinal))
+        {
+            await HandleTopicAddCallbackAsync(update, account, detectedLocale, data, nowUtc, ct).ConfigureAwait(false);
+            return;
+        }
 
         if (data.StartsWith("dep:", StringComparison.Ordinal))
         {

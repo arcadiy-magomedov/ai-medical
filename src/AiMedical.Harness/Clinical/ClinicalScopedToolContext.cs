@@ -1,6 +1,8 @@
 using AiMedical.Domain.Clinical;
 using AiMedical.Domain.Ports;
+using AiMedical.Domain.Primitives;
 using AiMedical.Grounding.Security;
+using AiMedical.Harness.Abstractions;
 using AiMedical.Harness.Security;
 
 namespace AiMedical.Harness.Clinical;
@@ -29,4 +31,19 @@ public sealed record ClinicalScopedToolContext(
     /// Gets or initializes the optional multilingual LOINC and RxNorm ontology lookup catalog.
     /// </summary>
     public ILoincRxNormCatalog? OntologyCatalog { get; init; }
+
+    /// <summary>
+    /// Gets or initializes the active local specialist persona (defaults to <see cref="SpecialistPersonaKind.GeneralPhysician"/>).
+    /// </summary>
+    public SpecialistPersonaKind ActivePersona { get; init; } = SpecialistPersonaKind.GeneralPhysician;
+
+    /// <summary>
+    /// Gets or initializes the optional bounded local persona consultation broker for specialist-to-specialist collaboration.
+    /// </summary>
+    public ISpecialistConsultationBroker? ConsultationBroker { get; init; }
+
+    /// <summary>
+    /// Gets or initializes the optional real-time streaming progress sink.
+    /// </summary>
+    public ITurnProgressSink? ProgressSink { get; init; }
 }

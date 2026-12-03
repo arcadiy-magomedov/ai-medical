@@ -22,4 +22,16 @@ public enum TopicPurpose
     /// </summary>
     [JsonStringEnumMemberName("personal_trainer")]
     PersonalTrainer = 1,
+
+    /// <summary>
+    /// Dedicated Clinical Nutritionist Forum Topic scope (always <c>message_thread_id &gt; 0</c>).
+    /// </summary>
+    [JsonStringEnumMemberName("nutritionist")]
+    Nutritionist = 2,
+
+    /// <summary>
+    /// Dedicated Diabetologist Forum Topic scope (always <c>message_thread_id &gt; 0</c>).
+    /// </summary>
+    [JsonStringEnumMemberName("diabetologist")]
+    Diabetologist = 3,
 }

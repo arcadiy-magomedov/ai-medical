@@ -12,11 +12,12 @@ namespace AiMedical.Storage.Migrations;
 public static class ControlPlaneSchemaMigrator
 {
     /// <summary>
-    /// Baseline control-plane schema migration version.
+    /// Current control-plane schema migration version.
     /// </summary>
-    public const int CurrentVersion = 1;
+    public const int CurrentVersion = 2;
 
     private const string MigrationNameV1 = "0001_control_plane_strict_baseline";
+    private const string MigrationNameV2 = "0002_managed_specialist_bots";
 
     private const string BootstrapSchemaMigrationsSql = """
         CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -234,6 +235,68 @@ public static class ControlPlaneSchemaMigrator
         END;
         """;
 
+    private const string MigrationV2Sql = """
+        CREATE TABLE IF NOT EXISTS managed_specialist_bots (
+            bot_record_id       TEXT    NOT NULL PRIMARY KEY
+                                CHECK (length(bot_record_id) = 36 AND bot_record_id = lower(bot_record_id)),
+            user_id             TEXT    NOT NULL,
+            owner_telegram_id   INTEGER NOT NULL CHECK (owner_telegram_id > 0),
+            managed_bot_user_id INTEGER NOT NULL UNIQUE CHECK (managed_bot_user_id > 0),
+            bot_username        TEXT    NOT NULL CHECK (length(trim(bot_username)) > 0),
+            bot_display_name    TEXT    NOT NULL CHECK (length(trim(bot_display_name)) > 0),
+            persona_kind        TEXT    NOT NULL
+                                CHECK (persona_kind IN ('general_physician', 'personal_trainer', 'nutritionist', 'diabetologist')),
+            status              TEXT    NOT NULL DEFAULT 'active'
+                                CHECK (status IN ('active', 'revoked')),
+            created_at_utc      TEXT    NOT NULL,
+            updated_at_utc      TEXT    NOT NULL,
+            UNIQUE (user_id, persona_kind),
+            FOREIGN KEY (user_id) REFERENCES accounts(user_id) ON DELETE RESTRICT
+        ) STRICT;
+
+        CREATE INDEX IF NOT EXISTS ix_managed_specialist_bots_active
+            ON managed_specialist_bots(status, user_id);
+
+        CREATE TABLE topic_patient_routes_v2 (
+            route_id           TEXT    NOT NULL PRIMARY KEY
+                               CHECK (length(route_id) = 36 AND route_id = lower(route_id)),
+            user_id            TEXT    NOT NULL,
+            telegram_chat_id   INTEGER NOT NULL,
+            message_thread_id  INTEGER NOT NULL CHECK (message_thread_id >= 0),
+            patient_id         TEXT    NOT NULL
+                               CHECK (length(patient_id) = 36 AND patient_id = lower(patient_id)),
+            topic_purpose      TEXT    NOT NULL DEFAULT 'clinical'
+                               CHECK (topic_purpose IN ('clinical', 'personal_trainer', 'nutritionist', 'diabetologist')),
+            route_status       TEXT    NOT NULL DEFAULT 'active'
+                               CHECK (route_status IN ('active', 'archived')),
+            created_at_utc     TEXT    NOT NULL,
+            updated_at_utc     TEXT    NOT NULL,
+            CHECK (topic_purpose = 'clinical' OR message_thread_id > 0),
+            UNIQUE (telegram_chat_id, message_thread_id),
+            UNIQUE (user_id, patient_id, topic_purpose),
+            FOREIGN KEY (user_id, telegram_chat_id)
+                REFERENCES telegram_bindings(user_id, telegram_chat_id) ON DELETE RESTRICT
+        ) STRICT;
+
+        INSERT INTO topic_patient_routes_v2 (
+            route_id, user_id, telegram_chat_id, message_thread_id,
+            patient_id, topic_purpose, route_status, created_at_utc, updated_at_utc
+        )
+        SELECT
+            route_id, user_id, telegram_chat_id, message_thread_id,
+            patient_id, topic_purpose, route_status, created_at_utc, updated_at_utc
+        FROM topic_patient_routes;
+
+        DROP TABLE topic_patient_routes;
+        ALTER TABLE topic_patient_routes_v2 RENAME TO topic_patient_routes;
+
+        CREATE INDEX IF NOT EXISTS ix_topic_patient_routes_patient_purpose
+            ON topic_patient_routes(user_id, patient_id, topic_purpose, route_status);
+
+        CREATE INDEX IF NOT EXISTS ix_topic_patient_routes_lookup
+            ON topic_patient_routes(telegram_chat_id, message_thread_id, route_status, topic_purpose);
+        """;
+
     /// <summary>
     /// Opens <c>{DataRoot}/control.db</c> via <paramref name="connectionFactory"/> and applies all pending <c>STRICT</c> schema migrations idempotently.
     /// </summary>
@@ -277,18 +340,35 @@ public static class ControlPlaneSchemaMigrator
             await bootstrap.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
         }
 
-        string expectedChecksum = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(MigrationV1Sql)));
+        await ApplyMigrationIfNeededAsync(connection, 1, MigrationNameV1, timeProvider, ct).ConfigureAwait(false);
+        await ApplyMigrationIfNeededAsync(connection, 2, MigrationNameV2, timeProvider, ct).ConfigureAwait(false);
+    }
+
+    private static async Task ApplyMigrationIfNeededAsync(
+        SqliteConnection connection,
+        int version,
+        string migrationName,
+        TimeProvider timeProvider,
+        CancellationToken ct)
+    {
+        string migrationSql = version switch
+        {
+            1 => MigrationV1Sql,
+            2 => MigrationV2Sql,
+            _ => throw new ArgumentOutOfRangeException(nameof(version), version, "Unsupported control-plane migration version."),
+        };
+        string expectedChecksum = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(migrationSql)));
 
         using (SqliteCommand checkCmd = connection.CreateCommand())
         {
             checkCmd.CommandText = "SELECT checksum_sha256 FROM schema_migrations WHERE version = $version;";
-            checkCmd.Parameters.AddWithValue("$version", CurrentVersion);
+            checkCmd.Parameters.AddWithValue("$version", version);
             object? existing = await checkCmd.ExecuteScalarAsync(ct).ConfigureAwait(false);
             if (existing is string recordedChecksum)
             {
                 if (!string.Equals(recordedChecksum, expectedChecksum, StringComparison.Ordinal))
                 {
-                    throw new InvalidOperationException("Control-plane schema migration v1 checksum mismatch detected.");
+                    throw new InvalidOperationException($"Control-plane schema migration v{version} checksum mismatch detected.");
                 }
 
                 return;
@@ -301,7 +381,15 @@ public static class ControlPlaneSchemaMigrator
             using (SqliteCommand ddlCmd = connection.CreateCommand())
             {
                 ddlCmd.Transaction = (SqliteTransaction)transaction;
-                ddlCmd.CommandText = MigrationV1Sql;
+                if (version == 1)
+                {
+                    ddlCmd.CommandText = MigrationV1Sql;
+                }
+                else
+                {
+                    ddlCmd.CommandText = MigrationV2Sql;
+                }
+
                 await ddlCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
             }
 
@@ -312,8 +400,8 @@ public static class ControlPlaneSchemaMigrator
                     INSERT INTO schema_migrations (version, name, checksum_sha256, applied_at_utc)
                     VALUES ($version, $name, $checksum, $applied_at);
                     """;
-                recordCmd.Parameters.AddWithValue("$version", CurrentVersion);
-                recordCmd.Parameters.AddWithValue("$name", MigrationNameV1);
+                recordCmd.Parameters.AddWithValue("$version", version);
+                recordCmd.Parameters.AddWithValue("$name", migrationName);
                 recordCmd.Parameters.AddWithValue("$checksum", expectedChecksum);
                 recordCmd.Parameters.AddWithValue("$applied_at", SqliteValueCodec.FormatUtc(timeProvider.GetUtcNow()));
                 await recordCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);

@@ -18,6 +18,8 @@ internal sealed class TelegramBotClientAdapter : ITelegramBotTransport
     [
         UpdateType.Message,
         UpdateType.CallbackQuery,
+        UpdateType.ManagedBot,
+        UpdateType.StoppedMessageGeneration,
     ];
 
     private readonly ITelegramBotClient _botClient;
@@ -44,7 +46,8 @@ internal sealed class TelegramBotClientAdapter : ITelegramBotTransport
                 return new BotIdentityDto(
                     BotId: me.Id,
                     Username: me.Username ?? string.Empty,
-                    HasTopicsEnabled: me.HasTopicsEnabled);
+                    HasTopicsEnabled: me.HasTopicsEnabled,
+                    CanManageBots: me.CanManageBots);
             },
             ct);
 
@@ -178,6 +181,14 @@ internal sealed class TelegramBotClientAdapter : ITelegramBotTransport
     public Task<int> CreateForumTopicAsync(
         long chatId,
         string topicTitle,
+        CancellationToken ct = default) =>
+        CreateForumTopicAsync(chatId, topicTitle, iconColor: null, ct);
+
+    /// <inheritdoc />
+    public Task<int> CreateForumTopicAsync(
+        long chatId,
+        string topicTitle,
+        int? iconColor,
         CancellationToken ct = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(topicTitle);
@@ -188,10 +199,223 @@ internal sealed class TelegramBotClientAdapter : ITelegramBotTransport
                 ForumTopic topic = await _botClient.CreateForumTopic(
                     chatId: new ChatId(chatId),
                     name: topicTitle.Trim(),
+                    iconColor: iconColor,
                     cancellationToken: token).ConfigureAwait(false);
                 return topic.MessageThreadId;
             },
             ct);
+    }
+
+    /// <inheritdoc />
+    [SuppressMessage("Design", "CA1031:Do not catch general exception types", Justification = "Falls back cleanly to standard SendMessage if rich formatting is rejected by a client or API constraint.")]
+    public async Task<int> SendRichMessageAsync(
+        long chatId,
+        int messageThreadId,
+        string richMarkdown,
+        IReadOnlyList<IReadOnlyList<BotInlineButton>>? inlineKeyboard = null,
+        bool protectContent = true,
+        CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(richMarkdown);
+        ReplyMarkup? markup = BuildInlineKeyboard(inlineKeyboard);
+        int? threadArg = NormalizeThreadArgument(messageThreadId);
+
+        try
+        {
+            return await ExecuteRedactedAsync(
+                async token =>
+                {
+                    Message sent = await _botClient.SendRichMessage(
+                        chatId: new ChatId(chatId),
+                        richMessage: new InputRichMessage { Markdown = richMarkdown },
+                        replyMarkup: markup,
+                        messageThreadId: threadArg,
+                        protectContent: protectContent,
+                        cancellationToken: token).ConfigureAwait(false);
+                    return sent.MessageId;
+                },
+                ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch
+        {
+            return await SendTextMessageAsync(
+                chatId,
+                messageThreadId,
+                richMarkdown,
+                inlineKeyboard,
+                forceReply: false,
+                protectContent,
+                ct).ConfigureAwait(false);
+        }
+    }
+
+    /// <inheritdoc />
+    [SuppressMessage("Design", "CA1031:Do not catch general exception types", Justification = "Best-effort ephemeral streaming drafts must never abort final clinical or trainer delivery.")]
+    public async Task SendMessageDraftAsync(
+        long chatId,
+        long draftId,
+        int messageThreadId,
+        string text,
+        bool canStop = true,
+        bool keepOnStop = false,
+        CancellationToken ct = default)
+    {
+        if (draftId == 0)
+        {
+            return;
+        }
+
+        int? threadArg = NormalizeThreadArgument(messageThreadId);
+        string safeText = text ?? string.Empty;
+        if (safeText.Length > 4096)
+        {
+            safeText = safeText[..4096];
+        }
+
+        try
+        {
+            await _botClient.SendMessageDraft(
+                chatId: chatId,
+                draftId: draftId,
+                text: safeText,
+                messageThreadId: threadArg,
+                canStop: canStop,
+                keepOnStop: keepOnStop,
+                cancellationToken: ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch
+        {
+            // Ephemeral draft delivery is best-effort.
+        }
+    }
+
+    /// <inheritdoc />
+    [SuppressMessage("Design", "CA1031:Do not catch general exception types", Justification = "Best-effort rich streaming drafts fall back to plain drafts without disrupting turn completion.")]
+    public async Task SendRichMessageDraftAsync(
+        long chatId,
+        long draftId,
+        int messageThreadId,
+        string richMarkdown,
+        bool canStop = true,
+        bool keepOnStop = false,
+        CancellationToken ct = default)
+    {
+        if (draftId == 0)
+        {
+            return;
+        }
+
+        if (string.IsNullOrWhiteSpace(richMarkdown))
+        {
+            await SendMessageDraftAsync(chatId, draftId, messageThreadId, string.Empty, canStop, keepOnStop, ct).ConfigureAwait(false);
+            return;
+        }
+
+        int? threadArg = NormalizeThreadArgument(messageThreadId);
+        try
+        {
+            await _botClient.SendRichMessageDraft(
+                chatId: chatId,
+                draftId: draftId,
+                richMessage: new InputRichMessage { Markdown = richMarkdown },
+                messageThreadId: threadArg,
+                canStop: canStop,
+                keepOnStop: keepOnStop,
+                cancellationToken: ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch
+        {
+            await SendMessageDraftAsync(chatId, draftId, messageThreadId, richMarkdown, canStop, keepOnStop, ct).ConfigureAwait(false);
+        }
+    }
+
+    /// <inheritdoc />
+    [SuppressMessage("Design", "CA1031:Do not catch general exception types", Justification = "Best-effort menu command registration must never prevent polling startup.")]
+    public async Task SetMyCommandsAsync(
+        IReadOnlyList<BotMenuCommand> commands,
+        string? languageCode = null,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(commands);
+        BotCommand[] mapped = commands
+            .Select(static c => new BotCommand { Command = c.Command, Description = c.Description })
+            .ToArray();
+
+        try
+        {
+            await _botClient.SetMyCommands(
+                commands: mapped,
+                languageCode: languageCode,
+                cancellationToken: ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch
+        {
+            // Menu command registration is best-effort.
+        }
+    }
+
+    /// <inheritdoc />
+    public Task<string> GetManagedBotTokenAsync(
+        long managedBotUserId,
+        CancellationToken ct = default)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(managedBotUserId, 0);
+
+        return ExecuteRedactedAsync(
+            async token =>
+            {
+                string managedToken = await _botClient.GetManagedBotToken(managedBotUserId, token).ConfigureAwait(false);
+                _redactor.RegisterDynamicSecret(managedToken);
+                return managedToken;
+            },
+            ct);
+    }
+
+    /// <inheritdoc />
+    [SuppressMessage("Design", "CA1031:Do not catch general exception types", Justification = "Best-effort managed bot access lockdown logs/continues if API flags are not yet supported on an older bot configuration.")]
+    public async Task SetManagedBotAccessSettingsAsync(
+        long managedBotUserId,
+        bool isAccessRestricted,
+        IReadOnlyList<long>? addedUserIds = null,
+        CancellationToken ct = default)
+    {
+        if (managedBotUserId <= 0)
+        {
+            return;
+        }
+
+        try
+        {
+            await _botClient.SetManagedBotAccessSettings(
+                userId: managedBotUserId,
+                isAccessRestricted: isAccessRestricted,
+                addedUserIds: addedUserIds,
+                cancellationToken: ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch
+        {
+            // Owner-only access enforcement is also guaranteed fail-closed in BotUpdateDispatcher.
+        }
     }
 
     /// <inheritdoc />
@@ -355,7 +579,46 @@ internal sealed class TelegramBotClientAdapter : ITelegramBotTransport
             return MapCallbackUpdate(update.Id, callback);
         }
 
+        if (update.ManagedBot is ManagedBotUpdated managedBot)
+        {
+            return MapManagedBotUpdate(update.Id, managedBot);
+        }
+
+        if (update.StoppedMessageGeneration is MessageGenerationStopped stopped)
+        {
+            return MapStoppedGenerationUpdate(update.Id, stopped);
+        }
+
         return null;
+    }
+
+    private static BotInboundUpdate MapManagedBotUpdate(int updateId, ManagedBotUpdated managedBot) =>
+        new(
+            UpdateId: updateId,
+            ChatId: managedBot.User.Id,
+            IsPrivateChat: true,
+            SenderUserId: managedBot.User.Id,
+            MessageThreadId: 0,
+            SenderLanguageCode: managedBot.User.LanguageCode,
+            ManagedBotUpdate: new ManagedBotUpdatePayload(
+                OwnerTelegramUserId: managedBot.User.Id,
+                ManagedBotUserId: managedBot.Bot.Id,
+                BotUsername: managedBot.Bot.Username ?? string.Empty,
+                BotDisplayName: managedBot.Bot.FirstName));
+
+    private static BotInboundUpdate MapStoppedGenerationUpdate(int updateId, MessageGenerationStopped stopped)
+    {
+        int normalizedThreadId = stopped.MessageThreadId is > 0 ? stopped.MessageThreadId.Value : 0;
+        return new BotInboundUpdate(
+            UpdateId: updateId,
+            ChatId: stopped.Chat.Id,
+            IsPrivateChat: stopped.Chat.Type == ChatType.Private,
+            SenderUserId: stopped.Chat.Id,
+            MessageThreadId: normalizedThreadId,
+            StoppedGeneration: new StoppedGenerationUpdatePayload(
+                ChatId: stopped.Chat.Id,
+                MessageThreadId: normalizedThreadId,
+                DraftId: stopped.DraftId));
     }
 
     private static BotInboundUpdate MapMessageUpdate(int updateId, Message message)
@@ -474,7 +737,9 @@ internal sealed class TelegramBotClientAdapter : ITelegramBotTransport
             List<InlineKeyboardButton> buttonRow = new(row.Count);
             foreach (BotInlineButton button in row)
             {
-                buttonRow.Add(InlineKeyboardButton.WithCallbackData(button.Text, button.CallbackData));
+                buttonRow.Add(button.IsUrlButton
+                    ? InlineKeyboardButton.WithUrl(button.Text, button.Url!)
+                    : InlineKeyboardButton.WithCallbackData(button.Text, button.CallbackData));
             }
 
             mappedRows.Add(buttonRow);

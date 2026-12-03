@@ -28,13 +28,14 @@ internal sealed partial class BotUpdateDispatcher
     private static ReadOnlySpan<byte> TiffLeMagic => [0x49, 0x49, 0x2A, 0x00];
     private static ReadOnlySpan<byte> TiffBeMagic => [0x4D, 0x4D, 0x00, 0x2A];
 
-    [SuppressMessage("Major Code Smell", "S107:Methods should not have too many parameters", Justification = "Internal clinical turn router binding verified patient, route, locale, and timestamp.")]
+    [SuppressMessage("Major Code Smell", "S107:Methods should not have too many parameters", Justification = "Internal clinical turn router binding verified patient, route, persona, locale, and timestamp.")]
     private async Task HandleClinicalTopicTurnAsync(
         BotInboundUpdate update,
         long senderUserId,
         AccountRecord account,
         PatientProfile activePatient,
         TopicPatientRouteRecord activeRoute,
+        SpecialistPersonaKind activePersona,
         string detectedLocale,
         string trimmedText,
         DateTimeOffset nowUtc,
@@ -71,7 +72,7 @@ internal sealed partial class BotUpdateDispatcher
 
         if (!string.IsNullOrWhiteSpace(trimmedText))
         {
-            await RunClinicalConsultationTurnAsync(update.ChatId, activeRoute.MessageThreadId, senderUserId, activePatient, clinicalScope, trimmedText, detectedLocale, nowUtc, ct)
+            await RunSpecialtyClinicalTurnAsync(update.ChatId, activeRoute.MessageThreadId, senderUserId, account.UserId, activePatient, activePersona, trimmedText, detectedLocale, nowUtc, ct)
                 .ConfigureAwait(false);
         }
     }
@@ -107,53 +108,87 @@ internal sealed partial class BotUpdateDispatcher
         return _transport.SendTextMessageAsync(chatId, threadId, hint, ct: ct);
     }
 
-    [SuppressMessage("Major Code Smell", "S107:Methods should not have too many parameters", Justification = "Internal clinical consultation helper forwarding verified thread, patient, scope, and clock.")]
-    private async Task RunClinicalConsultationTurnAsync(
+    [SuppressMessage("Major Code Smell", "S107:Methods should not have too many parameters", Justification = "Internal clinical/specialty turn helper binding verified thread, patient, persona, streaming draft, and local consultation hub.")]
+    private async Task RunSpecialtyClinicalTurnAsync(
         long chatId,
         int threadId,
         long senderUserId,
+        Guid userId,
         PatientProfile activePatient,
-        SqlitePatientClinicalScope clinicalScope,
+        SpecialistPersonaKind activePersona,
         string trimmedText,
         string detectedLocale,
         DateTimeOffset nowUtc,
         CancellationToken ct)
     {
-        TypingIndicatorLease typing = await StartTypingPulseAsync(chatId, threadId, ct).ConfigureAwait(false);
-        await using (typing.ConfigureAwait(false))
+        SqlitePatientClinicalScope clinicalScope = CreateClinicalScope(userId, activePatient, chatId, threadId, detectedLocale);
+        DraftStreamSession draft = await _draftCoordinator
+            .StartDraftSessionAsync(ActiveTransport, chatId, threadId, ct)
+            .ConfigureAwait(false);
+        await using (draft.ConfigureAwait(false))
         {
-            IReadOnlySet<string> knownPatientNames = await ResolveKnownPatientNamesAsync(
-                clinicalScope.ExecutionScope.UserId,
-                activePatient,
-                ct).ConfigureAwait(false);
-            ExactClinicalAge initialAge = activePatient.GetCurrentAge(_timeProvider);
-            string headerLine = BotLocalizedTextCatalog.FormatPatientContextHeader(detectedLocale, activePatient, initialAge, TopicPurpose.Clinical);
-            IElicitationBridge elicitationBridge = _elicitationCoordinator.CreateScopedBridge(_transport, chatId, threadId, senderUserId, headerLine);
-
-            ClinicalTurnResultDto turnResult = await _clinicalOrchestrator
-                .ExecuteTurnAsync(clinicalScope, trimmedText, elicitationBridge, knownPatientNames, ct)
-                .ConfigureAwait(false);
-
-            PatientProfile latestPatient = await clinicalScope.GetPatientProfileAsync(ct).ConfigureAwait(false);
-            ExactClinicalAge latestAge = latestPatient.GetCurrentAge(_timeProvider);
-            string formattedReply = FormatClinicalTurnReply(latestPatient, latestAge, turnResult, detectedLocale);
-            _ = await _transport.SendTextMessageAsync(chatId, threadId, formattedReply, protectContent: true, ct: ct).ConfigureAwait(false);
-
-            if (turnResult.Advice.RequestedCharts is { Count: > 0 } requestedCharts)
+            TypingIndicatorLease typing = await StartTypingPulseAsync(chatId, threadId, draft.TurnToken).ConfigureAwait(false);
+            await using (typing.ConfigureAwait(false))
             {
-                SqlitePatientClinicalScope chartScope = CreateClinicalScope(
-                    clinicalScope.ExecutionScope.UserId,
-                    latestPatient,
-                    chatId,
-                    threadId,
-                    detectedLocale);
-                foreach (ClinicalChartRequestDto chartReq in requestedCharts)
+                try
                 {
-                    if (chartReq.LoincCode is LoincCode reqLoinc)
-                    {
-                        await RenderAndSendClinicalBiomarkerChartAsync(chatId, threadId, latestPatient, chartScope, reqLoinc.Value, detectedLocale, nowUtc, ct)
-                            .ConfigureAwait(false);
-                    }
+                    await ExecuteStreamedClinicalTurnCoreAsync(
+                        chatId, threadId, senderUserId, userId, activePatient, clinicalScope, activePersona, trimmedText, detectedLocale, nowUtc, draft)
+                        .ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (draft.WasStoppedByUser && !ct.IsCancellationRequested)
+                {
+                    _ = await ActiveTransport
+                        .SendTextMessageAsync(chatId, threadId, FormatGenerationStoppedNotice(detectedLocale), protectContent: true, ct: ct)
+                        .ConfigureAwait(false);
+                }
+            }
+        }
+    }
+
+    [SuppressMessage("Major Code Smell", "S107:Methods should not have too many parameters", Justification = "Streams live progress drafts, runs local specialist consultations, and persists rich clinical guidance.")]
+    private async Task ExecuteStreamedClinicalTurnCoreAsync(
+        long chatId,
+        int threadId,
+        long senderUserId,
+        Guid userId,
+        PatientProfile activePatient,
+        SqlitePatientClinicalScope clinicalScope,
+        SpecialistPersonaKind activePersona,
+        string trimmedText,
+        string detectedLocale,
+        DateTimeOffset nowUtc,
+        DraftStreamSession draft)
+    {
+        CancellationToken turnCt = draft.TurnToken;
+        IReadOnlySet<string> knownPatientNames = await ResolveKnownPatientNamesAsync(userId, activePatient, turnCt).ConfigureAwait(false);
+        ExactClinicalAge initialAge = activePatient.GetCurrentAge(_timeProvider);
+        string headerLine = BotLocalizedTextCatalog.FormatPatientContextHeader(detectedLocale, activePatient, initialAge, TopicPurpose.Clinical);
+        IElicitationBridge elicitationBridge = _elicitationCoordinator.CreateScopedBridge(ActiveTransport, chatId, threadId, senderUserId, headerLine);
+        LocalPersonaConsultationHub consultationHub = await CreateConsultationHubAsync(
+            userId, activePatient, chatId, threadId, detectedLocale, knownPatientNames, draft, turnCt).ConfigureAwait(false);
+
+        ClinicalTurnResultDto turnResult = await _clinicalOrchestrator
+            .ExecuteTurnAsync(clinicalScope, trimmedText, elicitationBridge, knownPatientNames, activePersona, consultationHub, draft, turnCt)
+            .ConfigureAwait(false);
+
+        PatientProfile latestPatient = await clinicalScope.GetPatientProfileAsync(turnCt).ConfigureAwait(false);
+        ExactClinicalAge latestAge = latestPatient.GetCurrentAge(_timeProvider);
+        string formattedMarkdown = RichMessageFormatter.FormatClinicalTurnMarkdown(
+            activePersona, latestPatient, latestAge, turnResult, consultationHub.CompletedConsultations, detectedLocale);
+
+        await draft.StreamVerifiedPreviewAsync(formattedMarkdown, turnCt).ConfigureAwait(false);
+        _ = await ActiveTransport.SendRichMessageAsync(chatId, threadId, formattedMarkdown, inlineKeyboard: null, protectContent: true, ct: turnCt).ConfigureAwait(false);
+
+        if (turnResult.Advice.RequestedCharts is { Count: > 0 } requestedCharts)
+        {
+            SqlitePatientClinicalScope chartScope = CreateClinicalScope(userId, latestPatient, chatId, threadId, detectedLocale);
+            foreach (ClinicalChartRequestDto chartReq in requestedCharts)
+            {
+                if (chartReq.LoincCode is LoincCode reqLoinc)
+                {
+                    await RenderAndSendClinicalBiomarkerChartAsync(chatId, threadId, latestPatient, chartScope, reqLoinc.Value, detectedLocale, nowUtc, turnCt)
+                        .ConfigureAwait(false);
                 }
             }
         }
@@ -344,18 +379,14 @@ internal sealed partial class BotUpdateDispatcher
             string? captionQuestion = update.Text?.Trim();
             if (!string.IsNullOrWhiteSpace(captionQuestion) && !captionQuestion.StartsWith('/') && senderUserId > 0)
             {
-                SqlitePatientClinicalScope refreshedScope = CreateClinicalScope(
-                    account.UserId,
-                    committedPatient,
-                    update.ChatId,
-                    update.MessageThreadId,
-                    detectedLocale);
-                await RunClinicalConsultationTurnAsync(
+                SpecialistPersonaKind captionPersona = update.DedicatedBotPersona ?? SpecialistPersonaKind.GeneralPhysician;
+                await RunSpecialtyClinicalTurnAsync(
                     update.ChatId,
                     update.MessageThreadId,
                     senderUserId,
+                    account.UserId,
                     committedPatient,
-                    refreshedScope,
+                    captionPersona,
                     captionQuestion,
                     detectedLocale,
                     nowUtc,
@@ -413,13 +444,13 @@ internal sealed partial class BotUpdateDispatcher
         await AppendDocumentVerifiedAuditAsync(account.UserId, chatId, targetThreadId, targetPatient.PatientId, matchMode, nowUtc, ct).ConfigureAwait(false);
 
         ExactClinicalAge age = targetPatient.GetCurrentAge(_timeProvider);
-        string summaryText = FormatDocumentIngestionSummary(targetPatient, age, extracted, observations, locale);
+        string summaryMarkdown = RichMessageFormatter.FormatDocumentIngestionMarkdown(targetPatient, age, extracted, observations, locale);
         LoincCode? primaryLoinc = observations.Select(static o => o.LoincCode).FirstOrDefault(static c => c is not null);
         IReadOnlyList<IReadOnlyList<BotInlineButton>>? chartButtons = primaryLoinc is null
             ? null
             : [[new BotInlineButton(TrendChartButtonLabel(locale), $"chart:{primaryLoinc.Value}")]];
 
-        _ = await _transport.SendTextMessageAsync(chatId, targetThreadId, summaryText, inlineKeyboard: chartButtons, protectContent: true, ct: ct)
+        _ = await ActiveTransport.SendRichMessageAsync(chatId, targetThreadId, summaryMarkdown, inlineKeyboard: chartButtons, protectContent: true, ct: ct)
             .ConfigureAwait(false);
 
         return targetPatient;
@@ -1463,136 +1494,6 @@ internal sealed partial class BotUpdateDispatcher
             .ToList();
 
         return filtered.Count > 0 ? (resolvedLoinc, filtered) : (null, []);
-    }
-
-    private static string FormatDocumentIngestionSummary(
-        PatientProfile patient,
-        ExactClinicalAge age,
-        ExtractedClinicalPdfDocument extracted,
-        IReadOnlyList<LabObservationRecord> observations,
-        string locale)
-    {
-        string normalized = LanguageMirroringService.NormalizeLocale(locale);
-        bool confirmedPediatric = patient.IsDemographicsConfirmed && age.IsPediatric;
-        string header = BotLocalizedTextCatalog.FormatPatientContextHeader(normalized, patient, age, TopicPurpose.Clinical);
-        StringBuilder sb = new();
-        sb.AppendLine(header);
-
-        if (observations.Count > 0)
-        {
-            AppendStructuredBiomarkerSummaryLines(sb, observations, normalized);
-        }
-        else
-        {
-            sb.AppendLine(FormatNonLaboratoryDocumentSummaryLine(extracted.RedactedLines.Count, normalized));
-        }
-
-        sb.AppendLine();
-        sb.Append(SafetyDisclaimers.GetClinicalDisclaimer(normalized, confirmedPediatric));
-        return sb.ToString();
-    }
-
-    private static void AppendStructuredBiomarkerSummaryLines(
-        StringBuilder sb,
-        IReadOnlyList<LabObservationRecord> observations,
-        string normalizedLocale)
-    {
-        string obsCountText = observations.Count.ToString(CultureInfo.InvariantCulture);
-        string summaryLine = normalizedLocale switch
-        {
-            LanguageMirroringService.RussianLocale => $"Клинический отчёт проверен и сохранён в зашифрованной карте. Извлечено лабораторных показателей: {obsCountText}.",
-            LanguageMirroringService.CzechLocale => $"Klinická zpráva byla ověřena a uložena v šifrované dokumentaci. Extrahováno laboratorních položek: {obsCountText}.",
-            _ => $"Clinical report verified and stored in the encrypted record. Normalized laboratory observations: {obsCountText}.",
-        };
-        sb.AppendLine(summaryLine);
-
-        foreach (LabObservationRecord obs in observations.Take(10))
-        {
-            string label = obs.CanonicalAnalyteNameEn ?? obs.RawAnalyteName;
-            string val = obs.NumericValueCanonical?.ToString("0.###", CultureInfo.InvariantCulture) ?? obs.QualitativeValue ?? "-";
-            string unit = obs.CanonicalUcumUnit?.Value ?? obs.RawUnit ?? string.Empty;
-            string unitPart = string.IsNullOrWhiteSpace(unit) ? string.Empty : $" {unit}";
-            string flag = obs.EvaluatedAbnormalFlag == LabAbnormalityClassification.Normal
-                ? "Normal"
-                : obs.EvaluatedAbnormalFlag.ToString();
-            sb.AppendLine(CultureInfo.InvariantCulture, $"- {label}: {val}{unitPart} ({flag})");
-        }
-    }
-
-    private static string FormatNonLaboratoryDocumentSummaryLine(int redactedLineCount, string normalizedLocale)
-    {
-        if (redactedLineCount > 0)
-        {
-            string lineCountText = redactedLineCount.ToString(CultureInfo.InvariantCulture);
-            return normalizedLocale switch
-            {
-                LanguageMirroringService.RussianLocale =>
-                    $"Клинический документ ({lineCountText} строк текста) сохранён в вашей зашифрованной медицинской карте. Вы можете задать любые вопросы по содержанию этого заключения.",
-                LanguageMirroringService.CzechLocale =>
-                    $"Klinický dokument ({lineCountText} řádků textu) byl uložen do vaší šifrované zdravotní dokumentace. Můžete se zeptat na libovolné podrobnosti z této zprávy.",
-                _ =>
-                    $"Clinical document text ({lineCountText} lines) has been stored in your encrypted medical record. You may ask any questions about its findings.",
-            };
-        }
-
-        return normalizedLocale switch
-        {
-            LanguageMirroringService.RussianLocale =>
-                "Клинический файл сохранён в вашей зашифрованной медицинской карте (структурированные лабораторные строки или текстовый слой не обнаружены). Вы можете задать вопрос или уточнить контекст исследования.",
-            LanguageMirroringService.CzechLocale =>
-                "Klinický soubor byl uložen do vaší šifrované zdravotní dokumentace (nebyly nalezeny strukturované laboratorní položky ani textová vrstva). Můžete položit dotaz nebo doplnit kontext vyšetření.",
-            _ =>
-                "Clinical file has been stored in your encrypted medical record (no structured laboratory rows or text lines were extracted). Feel free to ask any questions or share clinical context.",
-        };
-    }
-
-    private static string FormatClinicalTurnReply(
-        PatientProfile patient,
-        ExactClinicalAge age,
-        ClinicalTurnResultDto result,
-        string locale)
-    {
-        string normalized = LanguageMirroringService.NormalizeLocale(locale);
-        bool confirmedPediatric = patient.IsDemographicsConfirmed && age.IsPediatric;
-        StringBuilder sb = new();
-        sb.AppendLine(BotLocalizedTextCatalog.FormatPatientContextHeader(normalized, patient, age, TopicPurpose.Clinical));
-
-        if (result.Advice.EmergencyEscalationTriggered)
-        {
-            sb.AppendLine();
-            sb.AppendLine(result.Advice.EmergencyEscalationBanner ?? SafetyDisclaimers.GetEmergencyClinicalBanner(normalized, result.RedFlags.TriggerCodes));
-        }
-
-        if (result.Advice.PremiseEvaluation is UserPremiseEvaluationDto premise)
-        {
-            sb.AppendLine();
-            sb.AppendLine(CultureInfo.InvariantCulture, $"- {premise.ExplanationLocalized}");
-        }
-
-        if (result.Advice.Claims.Count > 0)
-        {
-            sb.AppendLine();
-            foreach (ClinicalClaimDto claim in result.Advice.Claims)
-            {
-                sb.AppendLine(CultureInfo.InvariantCulture, $"- {claim.Statement}");
-            }
-        }
-
-        if (result.Advice.ClarifyingQuestions.Count > 0)
-        {
-            sb.AppendLine();
-            foreach (string q in result.Advice.ClarifyingQuestions)
-            {
-                sb.AppendLine(CultureInfo.InvariantCulture, $"- {q}");
-            }
-        }
-
-        sb.AppendLine();
-        string disclaimer = string.IsNullOrWhiteSpace(result.Advice.DisclaimerText)
-            ? SafetyDisclaimers.GetClinicalDisclaimer(normalized, confirmedPediatric)
-            : result.Advice.DisclaimerText;
-        sb.Append(disclaimer);
-        return sb.ToString();
     }
 
     private static string TrendChartButtonLabel(string locale) =>

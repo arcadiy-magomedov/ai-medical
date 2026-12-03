@@ -34,6 +34,7 @@ internal sealed partial class TelegramPollingBackgroundService : BackgroundServi
     private readonly TimeProvider _timeProvider;
     private readonly BotSecretRedactor _redactor;
     private readonly IHostApplicationLifetime? _appLifetime;
+    private readonly IManagedBotHostManager? _managedBotHostManager;
     private readonly ILogger<TelegramPollingBackgroundService> _logger;
     private readonly ConcurrentDictionary<long, Task> _inFlightDispatches = new();
     private long _nextDispatchSequence;
@@ -50,7 +51,8 @@ internal sealed partial class TelegramPollingBackgroundService : BackgroundServi
     /// <param name="redactor">Optional secret redactor.</param>
     /// <param name="appLifetime">Optional host application lifetime used to stop on fatal configuration mismatch.</param>
     /// <param name="logger">Optional PHI-safe logger.</param>
-    [SuppressMessage("Major Code Smell", "S107:Methods should not have too many parameters", Justification = "Hosted worker service receiving transport, dispatcher, control-plane, startup initializer, options, clock, and lifetime.")]
+    /// <param name="managedBotHostManager">Optional managed specialist bot worker coordinator.</param>
+    [SuppressMessage("Major Code Smell", "S107:Methods should not have too many parameters", Justification = "Hosted worker service receiving transport, dispatcher, control-plane, startup initializer, options, clock, lifetime, and managed bot coordinator.")]
     public TelegramPollingBackgroundService(
         ITelegramBotTransport transport,
         IBotUpdateDispatcher dispatcher,
@@ -60,7 +62,8 @@ internal sealed partial class TelegramPollingBackgroundService : BackgroundServi
         TimeProvider? timeProvider = null,
         BotSecretRedactor? redactor = null,
         IHostApplicationLifetime? appLifetime = null,
-        ILogger<TelegramPollingBackgroundService>? logger = null)
+        ILogger<TelegramPollingBackgroundService>? logger = null,
+        IManagedBotHostManager? managedBotHostManager = null)
     {
         ArgumentNullException.ThrowIfNull(transport);
         ArgumentNullException.ThrowIfNull(dispatcher);
@@ -77,6 +80,11 @@ internal sealed partial class TelegramPollingBackgroundService : BackgroundServi
         _redactor = redactor ?? new BotSecretRedactor(telegramOptions.Value);
         _appLifetime = appLifetime;
         _logger = logger ?? NullLogger<TelegramPollingBackgroundService>.Instance;
+        _managedBotHostManager = managedBotHostManager;
+        if (_managedBotHostManager is not null && _dispatcher is BotUpdateDispatcher concreteDispatcher)
+        {
+            concreteDispatcher.AttachManagedBotHostManager(_managedBotHostManager);
+        }
     }
 
     /// <summary>
@@ -106,13 +114,30 @@ internal sealed partial class TelegramPollingBackgroundService : BackgroundServi
     {
         await _startupInitializer.InitializeAsync(stoppingToken).ConfigureAwait(false);
 
-        if (!await CompleteStartupHandshakeAsync(stoppingToken).ConfigureAwait(false))
+        BotIdentityDto? verifiedIdentity = await CompleteStartupHandshakeAsync(stoppingToken).ConfigureAwait(false);
+        if (verifiedIdentity is null)
         {
             _appLifetime?.StopApplication();
             return;
         }
 
-        await RunPollingLoopAsync(stoppingToken).ConfigureAwait(false);
+        if (_managedBotHostManager is not null)
+        {
+            await _managedBotHostManager.InitializeCoordinatorAsync(verifiedIdentity, stoppingToken).ConfigureAwait(false);
+        }
+
+        try
+        {
+            await RunPollingLoopAsync(stoppingToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            if (_managedBotHostManager is not null)
+            {
+                await _managedBotHostManager.DisposeAsync().ConfigureAwait(false);
+            }
+        }
+
         LogPollingLoopStopped(_logger);
     }
 
@@ -248,7 +273,7 @@ internal sealed partial class TelegramPollingBackgroundService : BackgroundServi
         return DelaySafelyAsync(delay, stoppingToken);
     }
 
-    private async Task<bool> CompleteStartupHandshakeAsync(CancellationToken stoppingToken)
+    private async Task<BotIdentityDto?> CompleteStartupHandshakeAsync(CancellationToken stoppingToken)
     {
         TelegramOptions options = _telegramOptions.Value;
         int consecutiveFailures = 0;
@@ -270,20 +295,20 @@ internal sealed partial class TelegramPollingBackgroundService : BackgroundServi
                     && !string.Equals(me.Username.TrimStart('@'), options.NormalizedBotUsername, StringComparison.OrdinalIgnoreCase))
                 {
                     LogCriticalIdentityMismatch(_logger, options.NormalizedBotUsername);
-                    return false;
+                    return null;
                 }
 
-                if (options.RequireTopicsEnabled && !me.HasTopicsEnabled)
+                if (options.RequireTopicsEnabled && !me.HasTopicsEnabled && !me.CanManageBots)
                 {
                     LogCriticalTopicsDisabled(_logger, options.NormalizedBotUsername);
-                    return false;
+                    return null;
                 }
 
-                return true;
+                return me;
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
             {
-                return false;
+                return null;
             }
             catch (TelegramTransportException ex) when (ex.StatusCode == 401)
             {
@@ -293,7 +318,7 @@ internal sealed partial class TelegramPollingBackgroundService : BackgroundServi
                     LogUnauthorizedCircuitBreaker(_logger, redactedError);
                 }
 
-                return false;
+                return null;
             }
             catch (TelegramTransportException ex)
             {
@@ -304,7 +329,7 @@ internal sealed partial class TelegramPollingBackgroundService : BackgroundServi
             }
         }
 
-        return false;
+        return null;
     }
 
     private async Task<DateTimeOffset> MaybePruneProcessedUpdatesAsync(

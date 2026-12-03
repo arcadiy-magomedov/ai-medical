@@ -5,19 +5,27 @@
 set -euo pipefail
 
 readonly AIMED_SERVICE_USER="aimed-svc"
+readonly AIMED_SERVICE_USER_DROPIN="/etc/systemd/system/aimed-bot.service.d/service-user.conf"
 readonly AIMED_ENV_FILE="/etc/aimed/aimed.env"
 readonly AIMED_BIN="/opt/aimed/current/bin/aimed"
 
-if [[ "$(id -un)" != "${AIMED_SERVICE_USER}" ]]; then
+EFFECTIVE_SERVICE_USER="${AIMED_SERVICE_USER}"
+if [[ -r "${AIMED_SERVICE_USER_DROPIN}" ]]; then
+    _configured_user="$(sed -n -E 's/^[[:space:]]*User=([A-Za-z0-9._-]+)[[:space:]]*$/\1/p' "${AIMED_SERVICE_USER_DROPIN}" | tail -n 1 || true)"
+    if [[ -n "${_configured_user}" ]]; then
+        EFFECTIVE_SERVICE_USER="${_configured_user}"
+    fi
+fi
+
+if [[ "$(id -un)" != "${EFFECTIVE_SERVICE_USER}" ]]; then
     if ! command -v sudo >/dev/null 2>&1; then
-        echo "error: 'sudo' is required when running 'aimed' as '$(id -un)' (must run as '${AIMED_SERVICE_USER}')." >&2
+        echo "error: 'sudo' is required when running 'aimed' as '$(id -un)' (must run as '${EFFECTIVE_SERVICE_USER}')." >&2
         exit 1
     fi
     SELF_SCRIPT="$(readlink -f -- "$0")"
-    # Re-enter this launcher as 'aimed-svc' before exec-ing /opt/aimed/current/bin/aimed
-    # because /etc/aimed (0700) and /etc/aimed/aimed.env (0600) are readable only by 'aimed-svc'
-    # and sudo resets caller environment variables by default.
-    exec sudo -H -u "${AIMED_SERVICE_USER}" -- "${SELF_SCRIPT}" "$@"
+    # Re-enter this launcher as the configured vault owner before exec-ing /opt/aimed/current/bin/aimed
+    # because /etc/aimed (0700) and /etc/aimed/aimed.env (0600) are readable only by that account.
+    exec sudo -H -u "${EFFECTIVE_SERVICE_USER}" -- "${SELF_SCRIPT}" "$@"
 fi
 
 if [[ ! -x "${AIMED_BIN}" ]]; then

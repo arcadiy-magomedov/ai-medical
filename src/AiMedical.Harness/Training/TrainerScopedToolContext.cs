@@ -1,6 +1,7 @@
 using AiMedical.Domain.Ports;
 using AiMedical.Domain.Training;
 using AiMedical.Grounding.Security;
+using AiMedical.Harness.Abstractions;
 using AiMedical.Harness.Security;
 
 namespace AiMedical.Harness.Training;
@@ -27,6 +28,17 @@ public sealed record TrainerScopedToolContext(
     TimeProvider TimeProvider,
     IReadOnlyCollection<string>? KnownPatientNames = null)
 {
+    /// <summary>
+    /// Gets or initializes the optional bounded local persona consultation broker so Personal Trainer can consult
+    /// General Physician, Diabetologist, or Nutritionist locally without acquiring clinical write access.
+    /// </summary>
+    public ISpecialistConsultationBroker? ConsultationBroker { get; init; }
+
+    /// <summary>
+    /// Gets or initializes the optional real-time streaming progress sink.
+    /// </summary>
+    public ITurnProgressSink? ProgressSink { get; init; }
+
     /// <summary>
     /// Resolves the case-insensitive patient-name blocklist combining <see cref="LlmPromptPiiScrubber.BaselineKnownNames"/> and <see cref="KnownPatientNames"/>.
     /// </summary>

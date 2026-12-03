@@ -1,4 +1,5 @@
 using AiMedical.Domain.Clinical;
+using AiMedical.Domain.Primitives;
 using AiMedical.Harness.Abstractions;
 
 namespace AiMedical.Harness.Clinical;
@@ -40,5 +41,37 @@ public interface IClinicalHarnessOrchestrator
         string userMessage,
         IElicitationBridge? elicitationBridge,
         IReadOnlyCollection<string>? knownPatientNames,
+        CancellationToken ct = default) =>
+        ExecuteTurnAsync(
+            scope,
+            userMessage,
+            elicitationBridge,
+            knownPatientNames,
+            SpecialistPersonaKind.GeneralPhysician,
+            consultationBroker: null,
+            progressSink: null,
+            ct);
+
+    /// <summary>
+    /// Executes a complete, PII-scrubbed, citation-verified clinical/specialty turn for a chosen local <see cref="SpecialistPersonaKind"/>
+    /// (for example, General Physician, Diabetologist, or Nutritionist) with optional local specialist consultation and live draft streaming.
+    /// </summary>
+    /// <param name="scope">Server-verified patient clinical scope (zero cross-patient access).</param>
+    /// <param name="userMessage">Raw user message in English, Russian, or Czech.</param>
+    /// <param name="elicitationBridge">Optional interactive clarification callback.</param>
+    /// <param name="knownPatientNames">Optional household and verified document header names to scrub and blocklist.</param>
+    /// <param name="activePersona">Active local specialist persona framing the consultation.</param>
+    /// <param name="consultationBroker">Optional bounded local specialist-to-specialist consultation broker.</param>
+    /// <param name="progressSink">Optional real-time draft streaming progress sink.</param>
+    /// <param name="ct">Cancellation token.</param>
+    /// <returns>A verified <see cref="ClinicalTurnResultDto"/> ready for localized presentation.</returns>
+    Task<ClinicalTurnResultDto> ExecuteTurnAsync(
+        IPatientClinicalScope scope,
+        string userMessage,
+        IElicitationBridge? elicitationBridge,
+        IReadOnlyCollection<string>? knownPatientNames,
+        SpecialistPersonaKind activePersona,
+        ISpecialistConsultationBroker? consultationBroker = null,
+        ITurnProgressSink? progressSink = null,
         CancellationToken ct = default);
 }

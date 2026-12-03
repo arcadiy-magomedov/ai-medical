@@ -692,6 +692,9 @@ public sealed class StorageAndCliTests : IDisposable
         Assert.Contains("--rollback", installerText, StringComparison.Ordinal);
         Assert.Contains("SHA256SUMS.txt", installerText, StringComparison.Ordinal);
         Assert.Contains("copilot-state", installerText, StringComparison.Ordinal);
+        Assert.Contains("--service-user", installerText, StringComparison.Ordinal);
+        Assert.Contains("ProtectHome=", installerText, StringComparison.Ordinal);
+        Assert.Contains("service-user.conf", launcherText, StringComparison.Ordinal);
     }
 
     private async Task<(Guid UserId, string InviteToken)> CreateUserViaCliJsonAsync(

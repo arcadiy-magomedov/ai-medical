@@ -219,4 +219,36 @@ public interface IControlPlaneRepository
     /// <param name="ct">Cancellation token.</param>
     /// <returns>The assigned <c>event_id</c>.</returns>
     Task<long> AppendSecurityAuditEventAsync(NewSecurityAuditEvent auditEvent, CancellationToken ct);
+
+    /// <summary>
+    /// Inserts or updates a managed specialist bot binding for a tenant account in <c>control.db.managed_specialist_bots</c>.
+    /// </summary>
+    /// <param name="request">Managed bot registration parameters.</param>
+    /// <param name="ct">Cancellation token.</param>
+    /// <returns>The persisted <see cref="ManagedSpecialistBotRecord"/>.</returns>
+    Task<ManagedSpecialistBotRecord> UpsertManagedSpecialistBotAsync(
+        UpsertManagedSpecialistBotRequest request,
+        CancellationToken ct);
+
+    /// <summary>
+    /// Lists managed specialist bots registered in <c>control.db.managed_specialist_bots</c>.
+    /// </summary>
+    /// <param name="userId">Optional owning account UUIDv7 filter; <see langword="null"/> returns all accounts.</param>
+    /// <param name="activeOnly">True to return only active managed bots.</param>
+    /// <param name="ct">Cancellation token.</param>
+    /// <returns>Ordered list of matching <see cref="ManagedSpecialistBotRecord"/> rows.</returns>
+    Task<IReadOnlyList<ManagedSpecialistBotRecord>> ListManagedSpecialistBotsAsync(
+        Guid? userId,
+        bool activeOnly,
+        CancellationToken ct);
+
+    /// <summary>
+    /// Retrieves a managed specialist bot binding by its Telegram bot user ID.
+    /// </summary>
+    /// <param name="managedBotUserId">Positive Telegram bot user ID.</param>
+    /// <param name="ct">Cancellation token.</param>
+    /// <returns>The matching <see cref="ManagedSpecialistBotRecord"/>, or <see langword="null"/> if not registered.</returns>
+    Task<ManagedSpecialistBotRecord?> GetManagedSpecialistBotByBotUserIdAsync(
+        long managedBotUserId,
+        CancellationToken ct);
 }

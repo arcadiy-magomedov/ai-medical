@@ -24,6 +24,28 @@ public interface IPersonalTrainerHarnessOrchestrator
         string userMessage,
         IElicitationBridge? elicitationBridge = null,
         IReadOnlyCollection<string>? knownPatientNames = null,
+        CancellationToken ct = default) =>
+        ExecuteTurnAsync(scope, userMessage, elicitationBridge, knownPatientNames, consultationBroker: null, progressSink: null, ct);
+
+    /// <summary>
+    /// Executes a complete, PII-scrubbed, safety-gated Personal Trainer turn with optional local specialist consultation
+    /// (General Physician, Diabetologist, Nutritionist) and live streaming draft progress reporting.
+    /// </summary>
+    /// <param name="scope">Least-privilege Personal Trainer patient scope.</param>
+    /// <param name="userMessage">Raw user message in English, Russian, or Czech.</param>
+    /// <param name="elicitationBridge">Optional interactive clarification callback.</param>
+    /// <param name="knownPatientNames">Optional patient display/legal names and aliases to scrub and blocklist.</param>
+    /// <param name="consultationBroker">Optional bounded local specialist-to-specialist consultation broker.</param>
+    /// <param name="progressSink">Optional real-time draft streaming progress sink.</param>
+    /// <param name="ct">Cancellation token.</param>
+    /// <returns>A verified <see cref="PersonalTrainerTurnResultDto"/>.</returns>
+    Task<PersonalTrainerTurnResultDto> ExecuteTurnAsync(
+        ITrainerPatientScope scope,
+        string userMessage,
+        IElicitationBridge? elicitationBridge,
+        IReadOnlyCollection<string>? knownPatientNames,
+        ISpecialistConsultationBroker? consultationBroker,
+        ITurnProgressSink? progressSink = null,
         CancellationToken ct = default);
 
     /// <summary>

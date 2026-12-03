@@ -80,7 +80,7 @@ public sealed class SessionInferenceOptionsFactory
         "COPILOT_GITHUB_TOKEN",
         "GH_TOKEN",
         "GITHUB_TOKEN",
-        "COPILOT_CLI_PATH",
+        "GH_CONFIG_DIR",
     }.ToFrozenSet(StringComparer.OrdinalIgnoreCase);
 
     private static readonly string[] _gitHubTokenEnvVariableNames =
@@ -138,7 +138,7 @@ public sealed class SessionInferenceOptionsFactory
             : null;
 
         ClientGitHubOptions gitHubOptions = BuildClientGitHubOptions(harnessOptions.Inference.Mode, gitHubToken);
-        string? effectiveBaseDirectory = ResolveEffectiveBaseDirectory(harnessOptions.Inference.Mode, gitHubToken, runtimeStateDir);
+        string effectiveBaseDirectory = ResolveEffectiveBaseDirectory(runtimeStateDir);
         IReadOnlyDictionary<string, string> childEnvironment = BuildChildRuntimeEnvironment(gitHubToken ?? harnessOptions.GitHubToken, environmentOverride);
         int idleSeconds = Math.Max(60, (int)Math.Ceiling(harnessOptions.SessionIdleTtl.TotalSeconds));
         RuntimeConnection runtime = BuildRuntimeConnection(harnessOptions, childEnvironment, effectiveBaseDirectory, idleSeconds);
@@ -542,10 +542,8 @@ public sealed class SessionInferenceOptionsFactory
         };
     }
 
-    private static string? ResolveEffectiveBaseDirectory(LlmInferenceMode mode, string? gitHubToken, string runtimeStateDir) =>
-        mode == LlmInferenceMode.Copilot && string.IsNullOrWhiteSpace(gitHubToken)
-            ? null
-            : runtimeStateDir;
+    private static string ResolveEffectiveBaseDirectory(string runtimeStateDir) =>
+        runtimeStateDir;
 
     private static FrozenDictionary<string, string> BuildChildRuntimeEnvironment(
         string? explicitGitHubToken = null,

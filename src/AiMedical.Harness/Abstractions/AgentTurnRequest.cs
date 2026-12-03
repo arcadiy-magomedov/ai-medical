@@ -15,6 +15,7 @@ namespace AiMedical.Harness.Abstractions;
 /// <param name="ElicitationBridge">Optional interactive user clarification bridge.</param>
 /// <param name="Timeout">Optional per-turn execution timeout.</param>
 /// <param name="KnownPatientNames">Optional patient display/legal names and aliases scrubbed from interactive elicitation answers.</param>
+/// <param name="ProgressSink">Optional real-time progress sink for streaming status drafts.</param>
 public sealed record AgentTurnRequest(
     AgentRoleKind Role,
     AgentModelSlot ModelSlot,
@@ -25,4 +26,5 @@ public sealed record AgentTurnRequest(
     string? SessionId = null,
     IElicitationBridge? ElicitationBridge = null,
     TimeSpan? Timeout = null,
-    IReadOnlyCollection<string>? KnownPatientNames = null);
+    IReadOnlyCollection<string>? KnownPatientNames = null,
+    ITurnProgressSink? ProgressSink = null);

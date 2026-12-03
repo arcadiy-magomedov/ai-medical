@@ -170,6 +170,7 @@ public sealed partial class CopilotSdkAgentTransport : ICopilotAgentTransport
             CopilotSession session = await client.CreateSessionAsync(sessionOptions, ct).ConfigureAwait(false);
             await using (session.ConfigureAwait(false))
             {
+                using IDisposable? progressSub = AttachToolProgressSubscription(session, request);
                 TResponse? response = await session
                     .SendAndWaitAsync<TResponse>(
                         request.ScrubbedUserPrompt,
@@ -233,6 +234,40 @@ public sealed partial class CopilotSdkAgentTransport : ICopilotAgentTransport
             }
 
             return parsed;
+        }
+    }
+
+    private static IDisposable? AttachToolProgressSubscription(CopilotSession session, AgentTurnRequest request)
+    {
+        ITurnProgressSink? sink = request.ProgressSink;
+        if (sink is null)
+        {
+            return null;
+        }
+
+        return session.On<ToolExecutionStartEvent>(evt =>
+        {
+            string? toolName = evt.Data?.ToolName;
+            if (string.IsNullOrWhiteSpace(toolName))
+            {
+                return;
+            }
+
+            string stageLabel = SpecialistPersonaPromptCatalog.FormatToolStageLabel(toolName, request.TargetLocale);
+            _ = DispatchToolProgressSafelyAsync(sink, stageLabel);
+        });
+    }
+
+    [System.Diagnostics.CodeAnalysis.SuppressMessage("Design", "CA1031:Do not catch general exception types", Justification = "Best-effort streaming draft progress must never fault an in-flight Copilot session.")]
+    private static async Task DispatchToolProgressSafelyAsync(ITurnProgressSink sink, string stageLabel)
+    {
+        try
+        {
+            await sink.ReportStageAsync(stageLabel, CancellationToken.None).ConfigureAwait(false);
+        }
+        catch
+        {
+            // Best-effort draft notification only.
         }
     }
 
