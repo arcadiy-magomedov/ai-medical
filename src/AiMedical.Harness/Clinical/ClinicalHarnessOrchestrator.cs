@@ -6,10 +6,13 @@ using AiMedical.ClinicalEngine.ReferenceRanges;
 using AiMedical.Domain.Clinical;
 using AiMedical.Domain.Ports;
 using AiMedical.Domain.Primitives;
+using AiMedical.Domain.Standardization;
+using AiMedical.Domain.Steward;
 using AiMedical.Grounding.Security;
 using AiMedical.Harness.Abstractions;
 using AiMedical.Harness.Localization;
 using AiMedical.Harness.Security;
+using AiMedical.Harness.Steward;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 
@@ -111,7 +114,8 @@ public sealed partial class ClinicalHarnessOrchestrator : IClinicalHarnessOrches
         string scrubbedMessage = _piiScrubber.Scrub(userMessage, knownNames);
 
         var ledger = new ClinicalTurnLedger();
-        await HydrateDeterministicTurnBaselineAsync(scope, profile, docs, currentAge, nowUtc, ledger, _piiScrubber, knownNames, ct).ConfigureAwait(false);
+        (ClinicalDataDomainAvailability dataAvailability, StewardClinicalPassportDto stewardPassport) =
+            await HydrateDeterministicTurnBaselineAsync(scope, profile, docs, currentAge, nowUtc, ledger, _piiScrubber, knownNames, ct).ConfigureAwait(false);
         await EnsureSessionBindingCurrentAsync(scope, currentAge, detectedLocale, nowUtc, ct).ConfigureAwait(false);
 
         ClinicalRedFlagDetectionResult redFlags = ClinicalRedFlagDetector.Detect(
@@ -131,6 +135,8 @@ public sealed partial class ClinicalHarnessOrchestrator : IClinicalHarnessOrches
             ActivePersona = activePersona,
             ConsultationBroker = consultationBroker,
             ProgressSink = progressSink,
+            AvailableDataDomains = dataAvailability,
+            StewardPassport = stewardPassport,
         };
 
         return await RunMarcPipelineAsync(
@@ -267,7 +273,7 @@ public sealed partial class ClinicalHarnessOrchestrator : IClinicalHarnessOrches
         return new ClinicalTurnResultDto(safeFallback, revisedVerdict, redFlags, specialists, true, 1);
     }
 
-    private static async Task HydrateDeterministicTurnBaselineAsync(
+    private static async Task<(ClinicalDataDomainAvailability Availability, StewardClinicalPassportDto Passport)> HydrateDeterministicTurnBaselineAsync(
         IPatientClinicalScope scope,
         PatientProfile profile,
         IReadOnlyList<ClinicalDocumentRecord> docs,
@@ -284,6 +290,8 @@ public sealed partial class ClinicalHarnessOrchestrator : IClinicalHarnessOrches
         IReadOnlyList<MedicationRegimenRecord> meds = await scope.GetMedicationsAsync(false, nowUtc, ct).ConfigureAwait(false);
         IReadOnlyList<AnthropometricEntry> anthro = await scope.GetAnthropometricsAsync(null, null, 20, ct).ConfigureAwait(false);
         IReadOnlyList<SymptomEpisodeRecord> symptoms = await scope.GetSymptomEpisodesAsync(true, 20, ct).ConfigureAwait(false);
+        IReadOnlyList<ActiveSeriesObservationRecord> v3Series = await scope.QueryActiveSeriesObservationsAsync(null, null, null, 5, ct).ConfigureAwait(false);
+        IReadOnlyList<TimelineEventRecord> v3Events = await scope.QueryTimelineEventsAsync(null, null, null, 5, ct).ConfigureAwait(false);
 
         ledger.RecordObservations(labs);
         ledger.RecordDocuments(docs.Take(10));
@@ -292,6 +300,17 @@ public sealed partial class ClinicalHarnessOrchestrator : IClinicalHarnessOrches
         ledger.RecordSymptoms(symptoms);
 
         PrecomputeBaselineCalculations(profile, currentAge, labs, meds, anthro, ledger, piiScrubber, knownNames);
+        StewardClinicalPassportDto passport = await StewardPassportCompiler
+            .GetOrCompileCurrentPassportAsync(scope, profile, piiScrubber, nowUtc, ct)
+            .ConfigureAwait(false);
+        ledger.RecordStewardPassport(passport);
+
+        var avail = new ClinicalDataDomainAvailability(
+            HasHealthIndicators: labs.Count > 0 || symptoms.Count > 0 || v3Series.Count > 0,
+            HasMedications: meds.Count > 0,
+            HasTimelineEvents: v3Events.Count > 0,
+            HasClinicalDocuments: docs.Count > 0);
+        return (avail, passport);
     }
 
     private static void PrecomputeBaselineCalculations(
@@ -714,6 +733,7 @@ public sealed partial class ClinicalHarnessOrchestrator : IClinicalHarnessOrches
             ScrubbedUserPrompt: sb.ToString(),
             AllowedTools: ClinicalScopedToolFactory.CreateToolsForRole(AgentRoleKind.ClinicalSynthesis, ctx),
             TargetLocale: locale,
+            Timeout: TimeSpan.FromMinutes(5),
             KnownPatientNames: ctx.KnownPatientNames,
             ProgressSink: ctx.ProgressSink);
 
@@ -751,6 +771,11 @@ public sealed partial class ClinicalHarnessOrchestrator : IClinicalHarnessOrches
         }
 
         sb.AppendLine(CultureInfo.InvariantCulture, $"UserMessage: {scrubbedMessage}");
+        if (ledger.StewardPassport is { VerifiedFacts.Count: > 0 } steward)
+        {
+            sb.AppendLine("StewardClinicalPassport: " + string.Join("; ", steward.VerifiedFacts.Select(static f => $"[{f.SourceRid}] {f.SummaryClause}")));
+        }
+
         sb.AppendLine("AvailableLabObservationIds: " + string.Join(", ", ledger.ObservationsById.Values.Select(o =>
             FormatObservationLedgerSummary(o, piiScrubber, knownPatientNames))));
 

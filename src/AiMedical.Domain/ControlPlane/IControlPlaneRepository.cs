@@ -251,4 +251,38 @@ public interface IControlPlaneRepository
     Task<ManagedSpecialistBotRecord?> GetManagedSpecialistBotByBotUserIdAsync(
         long managedBotUserId,
         CancellationToken ct);
+
+    /// <summary>
+    /// Inserts a durable relay envelope into <c>control.db.inbound_update_inbox</c> for an already-accepted update (<c>SPEC-11</c> H13).
+    /// </summary>
+    /// <param name="request">Inbox persistence payload.</param>
+    /// <param name="ct">Cancellation token.</param>
+    /// <returns>The persisted <see cref="InboundUpdateInboxRecord"/>.</returns>
+    Task<InboundUpdateInboxRecord> RecordInboundInboxAsync(
+        EnqueueInboundInboxRequest request,
+        CancellationToken ct);
+
+    /// <summary>
+    /// Lists pending <c>inbound_update_inbox</c> entries (<see cref="InboundInboxRelayStatus.AcceptedPendingDispatch"/>) in FIFO order for crash recovery.
+    /// </summary>
+    /// <param name="maxResults">Maximum rows to retrieve (<c>&gt; 0</c>).</param>
+    /// <param name="ct">Cancellation token.</param>
+    /// <returns>Ordered pending <see cref="InboundUpdateInboxRecord"/> rows.</returns>
+    Task<IReadOnlyList<InboundUpdateInboxRecord>> ListPendingInboundInboxAsync(
+        int maxResults,
+        CancellationToken ct);
+
+    /// <summary>
+    /// Transitions an <c>inbound_update_inbox</c> row to <see cref="InboundInboxRelayStatus.Dispatched"/> or <see cref="InboundInboxRelayStatus.AbortedRevoked"/>.
+    /// </summary>
+    /// <param name="inboxId">Target inbox ID.</param>
+    /// <param name="newStatus">Target <see cref="InboundInboxRelayStatus"/>.</param>
+    /// <param name="updatedAtUtc">UTC update timestamp.</param>
+    /// <param name="ct">Cancellation token.</param>
+    /// <returns>A task representing the asynchronous update.</returns>
+    Task UpdateInboundInboxStatusAsync(
+        long inboxId,
+        InboundInboxRelayStatus newStatus,
+        DateTimeOffset updatedAtUtc,
+        CancellationToken ct);
 }

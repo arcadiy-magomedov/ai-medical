@@ -1650,6 +1650,155 @@ public sealed class SqliteControlPlaneRepository : IControlPlaneRepository
             PatientId: SqliteValueCodec.ReadNullableGuid(reader, 9),
             DetailsJson: reader.GetString(10));
 
+    /// <inheritdoc />
+    public async Task<InboundUpdateInboxRecord> RecordInboundInboxAsync(
+        EnqueueInboundInboxRequest request,
+        CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        SqliteValueCodec.EnsureJsonObject(request.EnvelopeJson, nameof(request));
+
+        string canonicalUserId = VaultKeyManager.ValidateAndFormatUuidV7(request.UserId, nameof(request));
+        string canonicalPatientId = VaultKeyManager.ValidateAndFormatUuidV7(request.PatientId, nameof(request));
+        string? canonicalRouteId = request.RouteId.HasValue
+            ? VaultKeyManager.ValidateAndFormatUuidV7(request.RouteId.Value, nameof(request))
+            : null;
+        string wirePurpose = SqliteValueCodec.ToWireEnum(request.TopicPurpose);
+        string nowIso = SqliteValueCodec.FormatUtc(request.ReceivedAtUtc);
+
+        SqliteConnection connection = await _connectionFactory.OpenControlConnectionAsync(ct).ConfigureAwait(false);
+        await using (connection.ConfigureAwait(false))
+        {
+            using SqliteCommand cmd = connection.CreateCommand();
+            cmd.CommandText = """
+                INSERT OR IGNORE INTO inbound_update_inbox (
+                    inbox_id, user_id, patient_id, route_id, topic_purpose,
+                    allowlist_revision, envelope_json, relay_status, created_at_utc, updated_at_utc
+                )
+                VALUES (
+                    $inbox_id, $user_id, $patient_id, $route_id, $purpose,
+                    $rev, $envelope, 'accepted_pending_dispatch', $now, $now
+                );
+                """;
+            cmd.Parameters.AddWithValue("$inbox_id", request.UpdateId);
+            cmd.Parameters.AddWithValue("$user_id", canonicalUserId);
+            cmd.Parameters.AddWithValue("$patient_id", canonicalPatientId);
+            cmd.Parameters.AddWithValue("$route_id", SqliteValueCodec.FormatNullableString(canonicalRouteId));
+            cmd.Parameters.AddWithValue("$purpose", wirePurpose);
+            cmd.Parameters.AddWithValue("$rev", Math.Max(1L, request.AllowlistRevision));
+            cmd.Parameters.AddWithValue("$envelope", request.EnvelopeJson);
+            cmd.Parameters.AddWithValue("$now", nowIso);
+            _ = await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+
+            return await ReadInboundInboxByIdAsync(connection, request.UpdateId, ct).ConfigureAwait(false)
+                ?? throw new InvalidOperationException("Recorded inbound_update_inbox entry could not be reloaded.");
+        }
+    }
+
+    /// <inheritdoc />
+    public async Task<IReadOnlyList<InboundUpdateInboxRecord>> ListPendingInboundInboxAsync(
+        int maxResults,
+        CancellationToken ct)
+    {
+        int clamped = Math.Clamp(maxResults <= 0 ? 50 : maxResults, 1, 500);
+        SqliteConnection connection = await _connectionFactory.OpenControlConnectionAsync(ct).ConfigureAwait(false);
+        await using (connection.ConfigureAwait(false))
+        {
+            using SqliteCommand cmd = connection.CreateCommand();
+            cmd.CommandText = """
+                SELECT inbox_id, user_id, patient_id, route_id, topic_purpose,
+                       allowlist_revision, envelope_json, relay_status, created_at_utc, updated_at_utc
+                FROM inbound_update_inbox
+                WHERE relay_status = 'accepted_pending_dispatch'
+                ORDER BY created_at_utc ASC, inbox_id ASC
+                LIMIT $limit;
+                """;
+            cmd.Parameters.AddWithValue("$limit", clamped);
+
+            List<InboundUpdateInboxRecord> rows = [];
+            SqliteDataReader reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+            await using (reader.ConfigureAwait(false))
+            {
+                while (await reader.ReadAsync(ct).ConfigureAwait(false))
+                {
+                    rows.Add(MapInboundInboxRecord(reader));
+                }
+            }
+
+            return rows;
+        }
+    }
+
+    /// <inheritdoc />
+    public async Task UpdateInboundInboxStatusAsync(
+        long inboxId,
+        InboundInboxRelayStatus newStatus,
+        DateTimeOffset updatedAtUtc,
+        CancellationToken ct)
+    {
+        string wireStatus = newStatus switch
+        {
+            InboundInboxRelayStatus.AcceptedPendingDispatch => "accepted_pending_dispatch",
+            InboundInboxRelayStatus.Dispatched => "dispatched",
+            InboundInboxRelayStatus.AbortedRevoked => "aborted_revoked",
+            _ => throw new ArgumentOutOfRangeException(nameof(newStatus), newStatus, "Unsupported inbox relay status."),
+        };
+
+        SqliteConnection connection = await _connectionFactory.OpenControlConnectionAsync(ct).ConfigureAwait(false);
+        await using (connection.ConfigureAwait(false))
+        {
+            using SqliteCommand cmd = connection.CreateCommand();
+            cmd.CommandText = """
+                UPDATE inbound_update_inbox
+                SET relay_status = $status, updated_at_utc = $now
+                WHERE inbox_id = $inbox_id;
+                """;
+            cmd.Parameters.AddWithValue("$status", wireStatus);
+            cmd.Parameters.AddWithValue("$now", SqliteValueCodec.FormatUtc(updatedAtUtc));
+            cmd.Parameters.AddWithValue("$inbox_id", inboxId);
+            _ = await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        }
+    }
+
+    private static async Task<InboundUpdateInboxRecord?> ReadInboundInboxByIdAsync(
+        SqliteConnection connection,
+        long inboxId,
+        CancellationToken ct)
+    {
+        using SqliteCommand cmd = connection.CreateCommand();
+        cmd.CommandText = """
+            SELECT inbox_id, user_id, patient_id, route_id, topic_purpose,
+                   allowlist_revision, envelope_json, relay_status, created_at_utc, updated_at_utc
+            FROM inbound_update_inbox
+            WHERE inbox_id = $inbox_id;
+            """;
+        cmd.Parameters.AddWithValue("$inbox_id", inboxId);
+
+        SqliteDataReader reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+        await using (reader.ConfigureAwait(false))
+        {
+            return await reader.ReadAsync(ct).ConfigureAwait(false) ? MapInboundInboxRecord(reader) : null;
+        }
+    }
+
+    private static InboundUpdateInboxRecord MapInboundInboxRecord(SqliteDataReader reader) =>
+        new(
+            InboxId: reader.GetInt64(0),
+            UserId: Guid.ParseExact(reader.GetString(1), "D"),
+            PatientId: Guid.ParseExact(reader.GetString(2), "D"),
+            RouteId: SqliteValueCodec.ReadNullableGuid(reader, 3),
+            TopicPurpose: SqliteValueCodec.ParseWireEnum<TopicPurpose>(reader.GetString(4)),
+            AllowlistRevision: reader.GetInt64(5),
+            EnvelopeJson: reader.GetString(6),
+            RelayStatus: reader.GetString(7) switch
+            {
+                "dispatched" => InboundInboxRelayStatus.Dispatched,
+                "aborted_revoked" => InboundInboxRelayStatus.AbortedRevoked,
+                _ => InboundInboxRelayStatus.AcceptedPendingDispatch,
+            },
+            CreatedAtUtc: SqliteValueCodec.ParseUtc(reader.GetString(8)),
+            UpdatedAtUtc: SqliteValueCodec.ParseUtc(reader.GetString(9)));
+
     private static OnboardingInviteRecord? FindInviteConstantTime(
         List<OnboardingInviteRecord> invites,
         ReadOnlySpan<byte> candidateDigest)

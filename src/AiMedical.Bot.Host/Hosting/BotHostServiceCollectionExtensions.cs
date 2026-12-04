@@ -1,9 +1,11 @@
 using AiMedical.Bot.Host.Configuration;
+using AiMedical.Bot.Host.Jobs;
 using AiMedical.Bot.Host.Observability;
 using AiMedical.Bot.Host.Routing;
 using AiMedical.Bot.Host.Transport;
 using AiMedical.Domain.Configuration;
 using AiMedical.Domain.ControlPlane;
+using AiMedical.Domain.Jobs;
 using AiMedical.Domain.Ports;
 using AiMedical.Grounding.Orchestration;
 using AiMedical.Grounding.Security;
@@ -182,6 +184,11 @@ internal static class BotHostServiceCollectionExtensions
         services.TryAddSingleton<SqlCipherConnectionFactory>();
         services.TryAddSingleton<IControlPlaneRepository, SqliteControlPlaneRepository>();
         services.TryAddSingleton<SqliteMedicalVaultRepository>();
+        services.TryAddSingleton<IBackgroundJobRepository>(sp =>
+            new SqliteBackgroundJobRepository(
+                sp.GetRequiredService<SqlCipherConnectionFactory>(),
+                sp.GetRequiredService<IControlPlaneRepository>(),
+                sp.GetRequiredService<TimeProvider>()));
         services.TryAddSingleton<IEncryptedBlobStore, AesGcmEncryptedBlobStore>();
         services.TryAddSingleton<ILoincRxNormCatalog, EmbeddedLoincRxNormCatalog>();
         services.TryAddSingleton<IClinicalChartRenderer, InMemoryClinicalChartRenderer>();
@@ -245,7 +252,10 @@ internal static class BotHostServiceCollectionExtensions
                 sp.GetRequiredService<IOutboundPhiQueryFirewall>(),
                 sp.GetRequiredService<LlmPromptPiiScrubber>(),
                 sp.GetRequiredService<LanguageMirroringService>(),
-                sp.GetService<ILogger<PersonalTrainerHarnessOrchestrator>>()));
+                sp.GetService<ILogger<PersonalTrainerHarnessOrchestrator>>())
+            {
+                PrehydratePrerequisites = true,
+            });
     }
 
     private static void RegisterTelegramTransportAndWorker(IServiceCollection services)
@@ -272,6 +282,7 @@ internal static class BotHostServiceCollectionExtensions
         services.TryAddSingleton<IManagedBotHostManager, ManagedBotHostManager>();
         services.TryAddSingleton<BotHostStartupInitializer>();
         services.AddHostedService<TelegramPollingBackgroundService>();
+        services.AddHostedService<DurableJobRecoveryService>();
     }
 
     internal static HttpClient CreateHardenedOutboundHttpClient(TimeSpan timeout)

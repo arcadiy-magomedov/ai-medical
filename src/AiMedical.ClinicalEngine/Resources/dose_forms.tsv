@@ -1,0 +1,18 @@
+# UCUM countable medication dose-form annotations (EN / RU / CS). Apache-2.0.
+ucum	aliases
+{tablet}	tablet,tablets,tab,tabs,tbl,таблетка,таблетки,таблеток,таб,табл,tableta,tablety
+{capsule}	capsule,capsules,cap,caps,kps,капсула,капсулы,капсул,капс,kapsle,tobolka,tobolky
+{drop}	drop,drops,gtt,капля,капли,капель,кап,kapka,kapky
+{puff}	puff,puffs,inhalation,inhalations,вдох,вдоха,вдохов,ингаляция,ингаляции,vdech,vdechy
+{actuat}	actuat,actuation,actuations,нажатие,нажатия,stisk
+{spray}	spray,sprays,впрыск,впрыска,впрыскивание,vstřik,vstrik
+{patch}	patch,patches,пластырь,пластыря,náplast,naplast
+{sachet}	sachet,sachets,packet,packets,саше,пакетик,пакетика,sáček,sacek
+{suppository}	suppository,suppositories,свеча,свечи,суппозиторий,čípek,cipek
+{ampule}	ampule,ampoule,ampoules,ампула,ампулы,ампул,ampulka
+{vial}	vial,vials,флакон,флакона,lahvička,lahvicka
+{pill}	pill,pills,пилюля,пилюли,pilulka,pilulky
+{lozenge}	lozenge,lozenges,пастилка,пастилки,леденец,pastilka,pastilky
+{scoop}	scoop,scoops,мерная ложка,ложка,odměrka,odmerka
+{dose}	dose,doses,доза,дозы,dávka,davka
+{application}	application,applications,нанесение,аппликация,aplikace

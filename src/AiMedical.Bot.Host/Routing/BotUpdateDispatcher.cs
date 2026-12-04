@@ -1,9 +1,11 @@
 using System.Diagnostics.CodeAnalysis;
 using System.Text.RegularExpressions;
+using AiMedical.Bot.Host.Jobs;
 using AiMedical.Bot.Host.Observability;
 using AiMedical.Bot.Host.Transport;
 using AiMedical.Domain.Clinical;
 using AiMedical.Domain.ControlPlane;
+using AiMedical.Domain.Jobs;
 using AiMedical.Domain.Ports;
 using AiMedical.Domain.Primitives;
 using AiMedical.Harness.Clinical;
@@ -48,6 +50,7 @@ internal sealed partial class BotUpdateDispatcher : IBotUpdateDispatcher, IDispo
     private readonly AsyncLocal<ITelegramBotTransport?> _activeTransportOverride = new();
     private readonly BotSessionStateStore _stateStore = new();
     private readonly DeterministicPdfExtractor _pdfExtractor;
+    private readonly SqliteBackgroundJobRepository _jobRepository;
 
     private ITelegramBotTransport ActiveTransport => _activeTransportOverride.Value ?? _transport;
 
@@ -110,6 +113,7 @@ internal sealed partial class BotUpdateDispatcher : IBotUpdateDispatcher, IDispo
         _elicitationCoordinator = new PendingElicitationCoordinator(_timeProvider);
         _draftCoordinator = new DraftGenerationCoordinator(_timeProvider);
         _pdfExtractor = new DeterministicPdfExtractor(_catalog, _timeProvider);
+        _jobRepository = new SqliteBackgroundJobRepository(_connectionFactory, _controlPlane, _timeProvider);
     }
 
     /// <inheritdoc />
@@ -134,6 +138,7 @@ internal sealed partial class BotUpdateDispatcher : IBotUpdateDispatcher, IDispo
             if (update.StoppedGeneration is { } stopped)
             {
                 _ = _draftCoordinator.TryStopGeneration(stopped.ChatId, stopped.MessageThreadId, stopped.DraftId);
+                await CancelActiveJobsForStoppedDraftAsync(stopped.ChatId, stopped.MessageThreadId, nowUtc, ct).ConfigureAwait(false);
                 return;
             }
 
@@ -610,6 +615,12 @@ internal sealed partial class BotUpdateDispatcher : IBotUpdateDispatcher, IDispo
         if (data.StartsWith("qdoc:", StringComparison.Ordinal))
         {
             await HandleQuarantinedDocumentCallbackAsync(update, senderUserId, account, detectedLocale, data, nowUtc, ct).ConfigureAwait(false);
+            return;
+        }
+
+        if (data.StartsWith("hitl:", StringComparison.Ordinal))
+        {
+            await HandleHitlExtractionCallbackAsync(update, account, detectedLocale, data, nowUtc, ct).ConfigureAwait(false);
             return;
         }
 

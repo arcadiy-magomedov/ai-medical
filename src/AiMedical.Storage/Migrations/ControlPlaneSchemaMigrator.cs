@@ -14,10 +14,11 @@ public static class ControlPlaneSchemaMigrator
     /// <summary>
     /// Current control-plane schema migration version.
     /// </summary>
-    public const int CurrentVersion = 2;
+    public const int CurrentVersion = 3;
 
     private const string MigrationNameV1 = "0001_control_plane_strict_baseline";
     private const string MigrationNameV2 = "0002_managed_specialist_bots";
+    private const string MigrationNameV3 = "0003_inbound_update_inbox";
 
     private const string BootstrapSchemaMigrationsSql = """
         CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -297,6 +298,25 @@ public static class ControlPlaneSchemaMigrator
             ON topic_patient_routes(telegram_chat_id, message_thread_id, route_status, topic_purpose);
         """;
 
+    private const string MigrationV3Sql = """
+        CREATE TABLE IF NOT EXISTS inbound_update_inbox (
+            inbox_id           INTEGER NOT NULL PRIMARY KEY,
+            user_id            TEXT    NOT NULL REFERENCES accounts(user_id) ON DELETE CASCADE,
+            patient_id         TEXT    NOT NULL CHECK (length(patient_id) = 36 AND patient_id = lower(patient_id)),
+            route_id           TEXT    CHECK (route_id IS NULL OR (length(route_id) = 36 AND route_id = lower(route_id))),
+            topic_purpose      TEXT    NOT NULL CHECK (topic_purpose IN ('clinical', 'personal_trainer', 'nutritionist', 'diabetologist')),
+            allowlist_revision INTEGER NOT NULL CHECK (allowlist_revision >= 1),
+            envelope_json      TEXT    NOT NULL CHECK (json_valid(envelope_json)),
+            relay_status       TEXT    NOT NULL CHECK (relay_status IN ('accepted_pending_dispatch', 'dispatched', 'aborted_revoked')),
+            created_at_utc     TEXT    NOT NULL,
+            updated_at_utc     TEXT    NOT NULL
+        ) STRICT;
+
+        CREATE INDEX IF NOT EXISTS ix_inbound_update_inbox_pending
+            ON inbound_update_inbox(relay_status, created_at_utc ASC)
+            WHERE relay_status = 'accepted_pending_dispatch';
+        """;
+
     /// <summary>
     /// Opens <c>{DataRoot}/control.db</c> via <paramref name="connectionFactory"/> and applies all pending <c>STRICT</c> schema migrations idempotently.
     /// </summary>
@@ -342,6 +362,7 @@ public static class ControlPlaneSchemaMigrator
 
         await ApplyMigrationIfNeededAsync(connection, 1, MigrationNameV1, timeProvider, ct).ConfigureAwait(false);
         await ApplyMigrationIfNeededAsync(connection, 2, MigrationNameV2, timeProvider, ct).ConfigureAwait(false);
+        await ApplyMigrationIfNeededAsync(connection, 3, MigrationNameV3, timeProvider, ct).ConfigureAwait(false);
     }
 
     private static async Task ApplyMigrationIfNeededAsync(
@@ -351,28 +372,12 @@ public static class ControlPlaneSchemaMigrator
         TimeProvider timeProvider,
         CancellationToken ct)
     {
-        string migrationSql = version switch
-        {
-            1 => MigrationV1Sql,
-            2 => MigrationV2Sql,
-            _ => throw new ArgumentOutOfRangeException(nameof(version), version, "Unsupported control-plane migration version."),
-        };
+        string migrationSql = ResolveControlPlaneMigrationSql(version);
         string expectedChecksum = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(migrationSql)));
 
-        using (SqliteCommand checkCmd = connection.CreateCommand())
+        if (await IsControlMigrationAppliedAsync(connection, version, expectedChecksum, ct).ConfigureAwait(false))
         {
-            checkCmd.CommandText = "SELECT checksum_sha256 FROM schema_migrations WHERE version = $version;";
-            checkCmd.Parameters.AddWithValue("$version", version);
-            object? existing = await checkCmd.ExecuteScalarAsync(ct).ConfigureAwait(false);
-            if (existing is string recordedChecksum)
-            {
-                if (!string.Equals(recordedChecksum, expectedChecksum, StringComparison.Ordinal))
-                {
-                    throw new InvalidOperationException($"Control-plane schema migration v{version} checksum mismatch detected.");
-                }
-
-                return;
-            }
+            return;
         }
 
         System.Data.Common.DbTransaction transaction = await connection.BeginTransactionAsync(ct).ConfigureAwait(false);
@@ -385,9 +390,13 @@ public static class ControlPlaneSchemaMigrator
                 {
                     ddlCmd.CommandText = MigrationV1Sql;
                 }
-                else
+                else if (version == 2)
                 {
                     ddlCmd.CommandText = MigrationV2Sql;
+                }
+                else
+                {
+                    ddlCmd.CommandText = MigrationV3Sql;
                 }
 
                 await ddlCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
@@ -409,5 +418,37 @@ public static class ControlPlaneSchemaMigrator
 
             await transaction.CommitAsync(ct).ConfigureAwait(false);
         }
+    }
+
+    private static string ResolveControlPlaneMigrationSql(int version) =>
+        version switch
+        {
+            1 => MigrationV1Sql,
+            2 => MigrationV2Sql,
+            3 => MigrationV3Sql,
+            _ => throw new ArgumentOutOfRangeException(nameof(version), version, "Unsupported control-plane migration version."),
+        };
+
+    private static async Task<bool> IsControlMigrationAppliedAsync(
+        SqliteConnection connection,
+        int version,
+        string expectedChecksum,
+        CancellationToken ct)
+    {
+        using SqliteCommand checkCmd = connection.CreateCommand();
+        checkCmd.CommandText = "SELECT checksum_sha256 FROM schema_migrations WHERE version = $version;";
+        checkCmd.Parameters.AddWithValue("$version", version);
+        object? existing = await checkCmd.ExecuteScalarAsync(ct).ConfigureAwait(false);
+        if (existing is not string recordedChecksum)
+        {
+            return false;
+        }
+
+        if (!string.Equals(recordedChecksum, expectedChecksum, StringComparison.Ordinal))
+        {
+            throw new InvalidOperationException($"Control-plane schema migration v{version} checksum mismatch detected.");
+        }
+
+        return true;
     }
 }

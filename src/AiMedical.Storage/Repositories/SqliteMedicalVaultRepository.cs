@@ -1,3 +1,5 @@
+using System.Security.Cryptography;
+using System.Text;
 using AiMedical.Domain.Clinical;
 using AiMedical.Domain.Primitives;
 using AiMedical.Storage.Internal;
@@ -578,6 +580,190 @@ public sealed class SqliteMedicalVaultRepository
             """;
         BindLabObservationParameters(cmd, canonicalObsId, canonicalPatientId, obs);
         await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        await MirrorLabObservationToV3TablesAsync(connection, transaction, canonicalObsId, canonicalPatientId, obs, ct).ConfigureAwait(false);
+    }
+
+    private static async Task MirrorLabObservationToV3TablesAsync(
+        SqliteConnection connection,
+        SqliteTransaction? transaction,
+        string canonicalObsId,
+        string canonicalPatientId,
+        LabObservationRecord obs,
+        CancellationToken ct)
+    {
+        using (SqliteCommand checkCmd = connection.CreateCommand())
+        {
+            checkCmd.Transaction = transaction;
+            checkCmd.CommandText = "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'observations';";
+            if (await checkCmd.ExecuteScalarAsync(ct).ConfigureAwait(false) is null)
+            {
+                return;
+            }
+        }
+
+        await InsertMirroredV3ObservationRowAsync(connection, transaction, canonicalObsId, canonicalPatientId, obs, ct).ConfigureAwait(false);
+        await InsertMirroredV3CodingRowAsync(connection, transaction, canonicalObsId, canonicalPatientId, obs, ct).ConfigureAwait(false);
+
+        using SqliteCommand bumpSeq = connection.CreateCommand();
+        bumpSeq.Transaction = transaction;
+        bumpSeq.CommandText = "UPDATE patients SET vault_mutation_seq = vault_mutation_seq + 1 WHERE patient_id = $patient_id;";
+        bumpSeq.Parameters.AddWithValue("$patient_id", canonicalPatientId);
+        _ = await bumpSeq.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+    }
+
+    private static async Task InsertMirroredV3ObservationRowAsync(
+        SqliteConnection connection,
+        SqliteTransaction? transaction,
+        string canonicalObsId,
+        string canonicalPatientId,
+        LabObservationRecord obs,
+        CancellationToken ct)
+    {
+        string specIso = SqliteValueCodec.FormatUtc(obs.SpecimenCollectedAtUtc);
+        decimal? rawDec = obs.NumericValueRaw ?? obs.NumericValueCanonical;
+        bool isQty = obs.NumericValueCanonical.HasValue;
+        string valText = rawDec?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? obs.QualitativeValue ?? string.Empty;
+        string cmp = string.IsNullOrWhiteSpace(obs.ValueComparator) || string.Equals(obs.ValueComparator, "=", StringComparison.Ordinal)
+            ? string.Empty
+            : obs.ValueComparator;
+        string flag = MapAbnormalFlagWire(obs.EvaluatedAbnormalFlag);
+        string fp = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes($"{canonicalObsId}|{obs.RawAnalyteName}|{valText}")));
+
+        using SqliteCommand cmd = connection.CreateCommand();
+        cmd.Transaction = transaction;
+        cmd.CommandText = InsertMirroredV3ObservationSql;
+        BindMirroredV3ObservationParameters(cmd, canonicalObsId, canonicalPatientId, obs, specIso, rawDec, isQty, valText, cmp, flag, fp);
+        _ = await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+    }
+
+    private const string InsertMirroredV3ObservationSql = """
+        INSERT OR IGNORE INTO observations (
+            observation_id, patient_id, lineage_root_id, revision_seq, supersedes_observation_id,
+            extraction_id, source_document_id, source_page_number, source_row_index,
+            kind, modality, panel_heading_text, observed_at_utc, observed_end_utc,
+            local_date, timezone_id, grain, name_text, value_text, unit_text,
+            ref_range_text, printed_flag_text, method_text, specimen_text, source_facility_text,
+            name_key, value_kind, comparator, value_decimal_text, value_num,
+            unit_ucum, canonical_value_text, canonical_value_num, canonical_unit_ucum,
+            canonical_ref_low_num, canonical_ref_high_num, computed_flag,
+            assertion_polarity, source_priority_class, fingerprint_sha256, record_status, created_at_utc
+        ) VALUES (
+            $obs_id, $patient_id, $obs_id, 1, NULL,
+            NULL, $doc_id, NULL, 0,
+            'measurement', 'lab_report', '', $spec_utc, $spec_utc,
+            $local_date, 'UTC', 'instant', $name_text, $val_text, $unit_text,
+            $ref_text, '', $method_text, $spec_text, '',
+            $name_key, $val_kind, $cmp, $val_dec, $val_num,
+            $unit_ucum, $canon_dec, $canon_num, $canon_ucum,
+            $ref_lo, $ref_hi, $flag,
+            'present', 'lab_verified', $fp, 'final', $created_utc
+        );
+        """;
+
+    private static void BindMirroredV3ObservationParameters(
+        SqliteCommand cmd,
+        string canonicalObsId,
+        string canonicalPatientId,
+        LabObservationRecord obs,
+        string specIso,
+        decimal? rawDec,
+        bool isQty,
+        string valText,
+        string cmp,
+        string flag,
+        string fp)
+    {
+        cmd.Parameters.AddWithValue("$obs_id", canonicalObsId);
+        cmd.Parameters.AddWithValue("$patient_id", canonicalPatientId);
+        cmd.Parameters.AddWithValue("$doc_id", SqliteValueCodec.FormatNullableGuid(obs.DocumentId));
+        cmd.Parameters.AddWithValue("$spec_utc", specIso);
+        cmd.Parameters.AddWithValue("$local_date", specIso[..10]);
+        cmd.Parameters.AddWithValue("$name_text", obs.RawAnalyteName);
+        cmd.Parameters.AddWithValue("$val_text", valText);
+        cmd.Parameters.AddWithValue("$unit_text", obs.RawUnit ?? obs.CanonicalUcumUnit?.Value ?? string.Empty);
+        cmd.Parameters.AddWithValue("$ref_text", obs.LabReferenceRangeRawText ?? string.Empty);
+        cmd.Parameters.AddWithValue("$method_text", obs.AssayMethodology.HasValue ? SqliteValueCodec.ToWireEnum(obs.AssayMethodology.Value) : string.Empty);
+        cmd.Parameters.AddWithValue("$spec_text", SqliteValueCodec.ToWireEnum(obs.SpecimenMatrix));
+        cmd.Parameters.AddWithValue("$name_key", ToLowerKey(obs.RawAnalyteName.Trim()));
+        cmd.Parameters.AddWithValue("$val_kind", isQty ? "quantity" : "nominal");
+        cmd.Parameters.AddWithValue("$cmp", cmp);
+        cmd.Parameters.AddWithValue("$val_dec", isQty ? valText : DBNull.Value);
+        cmd.Parameters.AddWithValue("$val_num", SqliteValueCodec.FormatNullableDecimalAsReal(rawDec));
+        cmd.Parameters.AddWithValue("$unit_ucum", obs.CanonicalUcumUnit?.Value ?? string.Empty);
+        cmd.Parameters.AddWithValue("$canon_dec", obs.NumericValueCanonical?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? (object)DBNull.Value);
+        cmd.Parameters.AddWithValue("$canon_num", SqliteValueCodec.FormatNullableDecimalAsReal(obs.NumericValueCanonical));
+        cmd.Parameters.AddWithValue("$canon_ucum", obs.CanonicalUcumUnit?.Value ?? string.Empty);
+        cmd.Parameters.AddWithValue("$ref_lo", SqliteValueCodec.FormatNullableDecimalAsReal(obs.EffectiveReferenceRangeLow));
+        cmd.Parameters.AddWithValue("$ref_hi", SqliteValueCodec.FormatNullableDecimalAsReal(obs.EffectiveReferenceRangeHigh));
+        cmd.Parameters.AddWithValue("$flag", flag);
+        cmd.Parameters.AddWithValue("$fp", fp);
+        cmd.Parameters.AddWithValue("$created_utc", SqliteValueCodec.FormatUtc(obs.CreatedAtUtc));
+    }
+
+    private static string MapAbnormalFlagWire(LabAbnormalityClassification flag) =>
+        flag switch
+        {
+            LabAbnormalityClassification.Normal => "N",
+            LabAbnormalityClassification.Low => "L",
+            LabAbnormalityClassification.CriticalPanicLow => "LL",
+            LabAbnormalityClassification.High => "H",
+            LabAbnormalityClassification.CriticalPanicHigh => "HH",
+            _ => string.Empty,
+        };
+
+    internal static string ToLowerKey(string value) =>
+        string.Create(value.Length, value, static (span, src) =>
+        {
+            for (int i = 0; i < src.Length; i++)
+            {
+                span[i] = char.ToLowerInvariant(src[i]);
+            }
+        });
+
+    private static async Task InsertMirroredV3CodingRowAsync(
+        SqliteConnection connection,
+        SqliteTransaction? transaction,
+        string canonicalObsId,
+        string canonicalPatientId,
+        LabObservationRecord obs,
+        CancellationToken ct)
+    {
+        bool isCoded = obs.LoincCode is not null;
+        string seriesSys = obs.SpecimenMatrix switch
+        {
+            SpecimenMatrix.UrineSpot or SpecimenMatrix.Urine24Hour => "Urine",
+            SpecimenMatrix.WholeBlood or SpecimenMatrix.VenousBlood or SpecimenMatrix.CapillaryBlood => "Bld",
+            _ => "Ser/Plas",
+        };
+        string compStem = ToLowerKey((obs.CanonicalAnalyteNameEn ?? obs.LoincCode?.Value ?? obs.RawAnalyteName).Trim());
+        string seriesId = isCoded
+            ? $"loinc:{compStem}|{seriesSys}|Pt|Qn|QCnc"
+            : $"local:{ToLowerKey(obs.RawAnalyteName.Trim())}|{obs.CanonicalUcumUnit?.Value ?? string.Empty}";
+
+        using SqliteCommand cmd = connection.CreateCommand();
+        cmd.Transaction = transaction;
+        cmd.CommandText = """
+            INSERT OR IGNORE INTO observation_codings (
+                observation_id, patient_id, coding_outcome, code_system, code_value,
+                display_name_en, series_id, method_equivalence_key, reason_kind, reason_detail,
+                bundle_version, decided_by_rule, updated_at_utc
+            ) VALUES (
+                $obs_id, $patient_id, $outcome, $sys, $code,
+                $disp, $series_id, $method_key, $reason, '',
+                'v3-mirrored', 'lab_ingest_mirror', $updated_utc
+            );
+            """;
+        cmd.Parameters.AddWithValue("$obs_id", canonicalObsId);
+        cmd.Parameters.AddWithValue("$patient_id", canonicalPatientId);
+        cmd.Parameters.AddWithValue("$outcome", isCoded ? "coded" : "needs_input");
+        cmd.Parameters.AddWithValue("$sys", isCoded ? "loinc" : "local");
+        cmd.Parameters.AddWithValue("$code", obs.LoincCode?.Value ?? string.Empty);
+        cmd.Parameters.AddWithValue("$disp", obs.CanonicalAnalyteNameEn ?? string.Empty);
+        cmd.Parameters.AddWithValue("$series_id", seriesId);
+        cmd.Parameters.AddWithValue("$method_key", obs.AssayMethodology.HasValue ? SqliteValueCodec.ToWireEnum(obs.AssayMethodology.Value) : "methodless_or_standard");
+        cmd.Parameters.AddWithValue("$reason", isCoded ? string.Empty : "engine:no-match");
+        cmd.Parameters.AddWithValue("$updated_utc", SqliteValueCodec.FormatUtc(obs.CreatedAtUtc));
+        _ = await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
     }
 
     private static void BindLabObservationParameters(

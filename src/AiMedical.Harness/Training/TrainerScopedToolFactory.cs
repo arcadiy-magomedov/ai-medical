@@ -391,7 +391,7 @@ public static class TrainerScopedToolFactory
             PainNotes = setRecord.PainNotes is null ? null : scrubber.Scrub(setRecord.PainNotes, knownPatientNames),
         };
 
-    private static TrainingDiaryAnalysisDto ScrubDiaryAnalysis(
+    internal static TrainingDiaryAnalysisDto ScrubDiaryAnalysis(
         TrainingDiaryAnalysisDto analysis,
         LlmPromptPiiScrubber scrubber,
         IEnumerable<string>? knownPatientNames) =>
@@ -444,7 +444,7 @@ public static class TrainerScopedToolFactory
             Notes: null);
     }
 
-    private static ReadOnlyMedicalTrainingProfileDto ScrubMedicalTrainingProfile(
+    internal static ReadOnlyMedicalTrainingProfileDto ScrubMedicalTrainingProfile(
         ReadOnlyMedicalTrainingProfileDto profile,
         TrainerScopedToolContext ctx)
     {

@@ -2,10 +2,12 @@ using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
 using System.Text;
 using System.Text.RegularExpressions;
+using AiMedical.Bot.Host.Jobs;
 using AiMedical.Bot.Host.Transport;
 using AiMedical.ClinicalEngine.Training;
 using AiMedical.Domain.Clinical;
 using AiMedical.Domain.ControlPlane;
+using AiMedical.Domain.Jobs;
 using AiMedical.Domain.Ports;
 using AiMedical.Domain.Primitives;
 using AiMedical.Domain.Training;
@@ -262,6 +264,9 @@ internal sealed partial class BotUpdateDispatcher
                 }
                 catch (OperationCanceledException) when (draft.WasStoppedByUser && !ct.IsCancellationRequested)
                 {
+                    _ = await _jobRepository
+                        .CancelActiveJobsInThreadAsync(account.UserId, update.ChatId, trainerRoute.MessageThreadId, _timeProvider.GetUtcNow(), ct)
+                        .ConfigureAwait(false);
                     _ = await ActiveTransport
                         .SendTextMessageAsync(update.ChatId, trainerRoute.MessageThreadId, FormatGenerationStoppedNotice(detectedLocale), protectContent: true, ct: ct)
                         .ConfigureAwait(false);
@@ -291,18 +296,35 @@ internal sealed partial class BotUpdateDispatcher
 
         if (!forceOrchestratorTurn
             && !ExertionalRedFlagDetector.Detect(trimmedText).IsTriggered
-            && ShouldUseDeterministicWorkoutLogFastPath(trimmedText))
+            && ShouldUseDeterministicWorkoutLogFastPath(trimmedText)
+            && await TryHandleFastWorkoutLogAsync(account, activePatient, update.ChatId, trainerRoute.MessageThreadId, trainerScope, trimmedText, knownPatientNames, detectedLocale, nowUtc, turnCt).ConfigureAwait(false))
         {
-            WorkoutLogSummaryDto? logged = await _trainerOrchestrator
-                .LogWorkoutFeedbackAsync(trainerScope, trimmedText, routineId: null, knownPatientNames, turnCt)
-                .ConfigureAwait(false);
+            return;
+        }
 
-            if (logged is not null)
-            {
-                await SendLoggedWorkoutConfirmationCardAsync(account, activePatient, update.ChatId, trainerRoute.MessageThreadId, logged, detectedLocale, nowUtc, turnCt)
-                    .ConfigureAwait(false);
-                return;
-            }
+        Guid? persistedTrainerRouteId = update.DedicatedBotPersona is null && trainerRoute.MessageThreadId > 0
+            ? trainerRoute.RouteId
+            : null;
+        DurableTurnEnvelope envelope = new(
+            SourceUpdateId: update.UpdateId,
+            UserId: account.UserId,
+            PatientId: activePatient.PatientId,
+            SenderUserId: senderUserId,
+            TelegramChatId: update.ChatId,
+            MessageThreadId: trainerRoute.MessageThreadId,
+            RouteId: persistedTrainerRouteId,
+            TopicPurpose: TopicPurpose.PersonalTrainer,
+            ActivePersona: SpecialistPersonaKind.PersonalTrainer,
+            DetectedLocale: detectedLocale,
+            PromptText: trimmedText,
+            ForceTrainerOrchestrator: forceOrchestratorTurn,
+            ReceivedAtUtc: nowUtc);
+
+        BackgroundJobRecord? claimedJob = await AcceptRelayAndClaimLiveTurnJobAsync(envelope, BackgroundJobKind.TrainerCoaching, turnCt)
+            .ConfigureAwait(false);
+        if (claimedJob is null)
+        {
+            return;
         }
 
         string headerLine = BotLocalizedTextCatalog.FormatPatientContextHeader(detectedLocale, activePatient, currentAge, TopicPurpose.PersonalTrainer);
@@ -315,9 +337,35 @@ internal sealed partial class BotUpdateDispatcher
             .ExecuteTurnAsync(trainerScope, trimmedText, elicitationBridge, knownPatientNames, consultationHub, draft, turnCt)
             .ConfigureAwait(false);
 
-        await SendPersonalTrainerTurnResultAsync(
-            account, activePatient, currentAge, update.ChatId, trainerRoute.MessageThreadId, turnResult, consultationHub.CompletedConsultations, draft, detectedLocale, nowUtc, turnCt)
+        await DeliverDurableTrainerTurnResultAsync(
+            account, activePatient, currentAge, claimedJob, turnResult, consultationHub.CompletedConsultations, draft, detectedLocale, nowUtc, turnCt)
             .ConfigureAwait(false);
+    }
+
+    [SuppressMessage("Major Code Smell", "S107:Methods should not have too many parameters", Justification = "Internal fast-path deterministic workout logger.")]
+    private async Task<bool> TryHandleFastWorkoutLogAsync(
+        AccountRecord account,
+        PatientProfile activePatient,
+        long chatId,
+        int threadId,
+        SqliteTrainerPatientScope trainerScope,
+        string trimmedText,
+        IReadOnlySet<string> knownPatientNames,
+        string detectedLocale,
+        DateTimeOffset nowUtc,
+        CancellationToken ct)
+    {
+        WorkoutLogSummaryDto? logged = await _trainerOrchestrator
+            .LogWorkoutFeedbackAsync(trainerScope, trimmedText, routineId: null, knownPatientNames, ct)
+            .ConfigureAwait(false);
+        if (logged is null)
+        {
+            return false;
+        }
+
+        await SendLoggedWorkoutConfirmationCardAsync(account, activePatient, chatId, threadId, logged, detectedLocale, nowUtc, ct)
+            .ConfigureAwait(false);
+        return true;
     }
 
     [SuppressMessage("Major Code Smell", "S107:Methods should not have too many parameters", Justification = "Internal /trainer subcommand router.")]
@@ -625,13 +673,12 @@ internal sealed partial class BotUpdateDispatcher
         return sb.ToString().TrimEnd();
     }
 
-    [SuppressMessage("Major Code Smell", "S107:Methods should not have too many parameters", Justification = "Internal trainer turn result presenter supporting streaming preview and rich markdown.")]
-    private async Task SendPersonalTrainerTurnResultAsync(
+    [SuppressMessage("Major Code Smell", "S107:Methods should not have too many parameters", Justification = "Internal trainer turn result presenter supporting durable outbox staging, streaming preview, and rich markdown.")]
+    private async Task DeliverDurableTrainerTurnResultAsync(
         AccountRecord account,
         PatientProfile patient,
         ExactClinicalAge currentAge,
-        long chatId,
-        int threadId,
+        BackgroundJobRecord claimedJob,
         PersonalTrainerTurnResultDto result,
         IReadOnlyList<SpecialistConsultationRecord>? consultations,
         DraftStreamSession? draft,
@@ -641,17 +688,21 @@ internal sealed partial class BotUpdateDispatcher
     {
         if (result.LoggedWorkout is WorkoutLogSummaryDto loggedWorkout && result.VerifiedRoutineProposal is null)
         {
-            await SendLoggedWorkoutConfirmationCardAsync(account, patient, chatId, threadId, loggedWorkout, locale, nowUtc, ct).ConfigureAwait(false);
+            await SendLoggedWorkoutConfirmationCardAsync(account, patient, claimedJob.TelegramChatId, claimedJob.MessageThreadId, loggedWorkout, locale, nowUtc, ct)
+                .ConfigureAwait(false);
+            _ = await _jobRepository
+                .TryMarkCompletedAsync(account.UserId, claimedJob.JobId, claimedJob.LeaseGeneration, deliveredMessageId: null, _timeProvider.GetUtcNow(), ct)
+                .ConfigureAwait(false);
             return;
         }
 
         string formattedMarkdown = RichMessageFormatter.FormatTrainerTurnMarkdown(patient, currentAge, result, consultations, locale);
-        if (draft is not null)
-        {
-            await draft.StreamVerifiedPreviewAsync(formattedMarkdown, ct).ConfigureAwait(false);
-        }
-
-        _ = await ActiveTransport.SendRichMessageAsync(chatId, threadId, formattedMarkdown, inlineKeyboard: null, protectContent: true, ct: ct).ConfigureAwait(false);
+        _ = await StageAndDeliverOutboxAsync(
+            account.UserId,
+            claimedJob,
+            new DurableOutboxPayload(formattedMarkdown, []),
+            draft,
+            ct).ConfigureAwait(false);
     }
 
     [SuppressMessage("Major Code Smell", "S107:Methods should not have too many parameters", Justification = "Internal trainer progression PNG chart builder and sender.")]

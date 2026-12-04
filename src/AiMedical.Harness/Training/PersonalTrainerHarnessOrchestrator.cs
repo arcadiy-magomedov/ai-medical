@@ -72,6 +72,12 @@ public sealed partial class PersonalTrainerHarnessOrchestrator : IPersonalTraine
     /// </summary>
     public IReadOnlyCollection<string>? KnownPatientNames { get; init; }
 
+    /// <summary>
+    /// Gets or initializes a value indicating whether server-side training diary analytics and read-only medical safety constraints
+    /// are pre-hydrated into <see cref="TrainerTurnLedger"/> and the initial coach prompt prior to model dispatch (<c>SPEC-11</c> W0-2 / H17).
+    /// </summary>
+    public bool PrehydratePrerequisites { get; init; }
+
     /// <inheritdoc />
     public Task<PersonalTrainerTurnResultDto> ExecuteTurnAsync(
         ITrainerPatientScope scope,
@@ -109,26 +115,13 @@ public sealed partial class PersonalTrainerHarnessOrchestrator : IPersonalTraine
             return await BuildExertionalRedFlagStopResultAsync(scope, currentAge, detectedLocale, nowUtc, redFlags, ct).ConfigureAwait(false);
         }
 
-        var ledger = new TrainerTurnLedger();
-        TrainingGoalDto? activeGoal = await scope.GetActiveTrainingGoalAsync(ct).ConfigureAwait(false);
-        TrainingGoalDto? scrubbedGoal = activeGoal is null
-            ? null
-            : TrainerScopedToolFactory.ScrubTrainingGoal(activeGoal, _piiScrubber, blocklist);
-        ledger.RecordActiveGoal(scrubbedGoal);
-
-        var toolContext = new TrainerScopedToolContext(
+        TrainerScopedToolContext toolContext = await CreateInitializedToolContextAsync(
             scope,
-            ledger,
-            _evidenceProvider,
-            _phiFirewall,
-            _piiScrubber,
             detectedLocale,
-            _timeProvider,
-            blocklist)
-        {
-            ConsultationBroker = consultationBroker,
-            ProgressSink = progressSink,
-        };
+            blocklist,
+            consultationBroker,
+            progressSink,
+            ct).ConfigureAwait(false);
 
         await ReportTrainerStageAsync(progressSink, detectedLocale, "coaching", ct).ConfigureAwait(false);
         PersonalTrainerAgentDraftDto initialDraft = SanitizeTrainerDraftEmojis(await RunCoachTurnAsync(
@@ -359,10 +352,20 @@ public sealed partial class PersonalTrainerHarnessOrchestrator : IPersonalTraine
         IElicitationBridge? elicitationBridge,
         CancellationToken ct)
     {
-        var sb = new StringBuilder(1536);
+        var sb = new StringBuilder(2048);
         sb.AppendLine(CultureInfo.InvariantCulture, $"DetectedUserLocale: {locale}");
         sb.AppendLine(CultureInfo.InvariantCulture, $"AthleteAgeYears: {currentAge.Years} (IsPediatricYouthAthlete={currentAge.IsPediatric})");
         sb.AppendLine("ActiveTrainingGoal: " + (ctx.Ledger.ActiveGoal is null ? "none" : JsonSerializer.Serialize(ctx.Ledger.ActiveGoal)));
+        if (ctx.Ledger.LatestDiaryAnalysis is { } preloadedDiary)
+        {
+            sb.AppendLine("VerifiedInTurnTrainingDiaryAnalysis: " + JsonSerializer.Serialize(preloadedDiary));
+        }
+
+        if (ctx.Ledger.LatestMedicalProfile is { } preloadedMedical)
+        {
+            sb.AppendLine("VerifiedInTurnMedicalTrainingSafetyProfile: " + JsonSerializer.Serialize(preloadedMedical));
+        }
+
         sb.AppendLine(CultureInfo.InvariantCulture, $"RequiredDisclaimer: {SafetyDisclaimers.GetPersonalTrainerDisclaimer(locale, currentAge.IsPediatric)}");
         sb.AppendLine(CultureInfo.InvariantCulture, $"UserMessage: {scrubbedMessage}");
 
@@ -381,18 +384,74 @@ public sealed partial class PersonalTrainerHarnessOrchestrator : IPersonalTraine
                 SpecialistPersonaPromptCatalog.GetPersonaSystemFraming(SpecialistPersonaKind.PersonalTrainer) +
                 "If the user states or updates their goal, weekly frequency, session duration, or available equipment in natural language, call 'set_training_goal' directly (and 'get_active_training_goal' when checking current goals). " +
                 "If the user reports completed sets, reps, or loads, call 'log_workout_feedback' (or 'update_workout_set' for set/pain edits) and never compute mental math. " +
-                "Before proposing ANY TrainingRoutineProposalDto, you MUST call BOTH 'get_training_diary_analysis' AND 'get_readonly_medical_training_profile' " +
+                "Before proposing ANY TrainingRoutineProposalDto, ensure BOTH training diary analysis and medical safety profile are present (or call 'get_training_diary_analysis' and 'get_readonly_medical_training_profile') " +
                 "and echo exact BasedOnDiaryThroughUtc and AnalyzedSessionCount. " +
                 "For youth (<18y), prohibit 1RM/<6RM tests and enforce 8..15 reps, RPE <= 8.0, RIR >= 2. " +
                 SafetyDisclaimers.ProfessionalPlainTextToneRule,
             ScrubbedUserPrompt: sb.ToString(),
             AllowedTools: TrainerScopedToolFactory.CreateCoachTools(ctx),
             TargetLocale: locale,
+            Timeout: TimeSpan.FromMinutes(5),
             ElicitationBridge: elicitationBridge,
             KnownPatientNames: blocklist,
             ProgressSink: ctx.ProgressSink);
 
         return _transport.ExecuteStructuredTurnAsync<PersonalTrainerAgentDraftDto>(req, ct);
+    }
+
+    private async Task<TrainerScopedToolContext> CreateInitializedToolContextAsync(
+        ITrainerPatientScope scope,
+        string detectedLocale,
+        IReadOnlySet<string> blocklist,
+        ISpecialistConsultationBroker? consultationBroker,
+        ITurnProgressSink? progressSink,
+        CancellationToken ct)
+    {
+        var ledger = new TrainerTurnLedger();
+        TrainingGoalDto? activeGoal = await scope.GetActiveTrainingGoalAsync(ct).ConfigureAwait(false);
+        TrainingGoalDto? scrubbedGoal = activeGoal is null
+            ? null
+            : TrainerScopedToolFactory.ScrubTrainingGoal(activeGoal, _piiScrubber, blocklist);
+        ledger.RecordActiveGoal(scrubbedGoal);
+
+        var toolContext = new TrainerScopedToolContext(
+            scope,
+            ledger,
+            _evidenceProvider,
+            _phiFirewall,
+            _piiScrubber,
+            detectedLocale,
+            _timeProvider,
+            blocklist)
+        {
+            ConsultationBroker = consultationBroker,
+            ProgressSink = progressSink,
+        };
+
+        if (PrehydratePrerequisites)
+        {
+            await HydrateTrainerPrerequisitesAsync(toolContext, ct).ConfigureAwait(false);
+        }
+
+        return toolContext;
+    }
+
+    private static async Task HydrateTrainerPrerequisitesAsync(
+        TrainerScopedToolContext ctx,
+        CancellationToken ct)
+    {
+        IReadOnlySet<string> blocklist = ctx.ResolvePatientNameBlocklist();
+        TrainingDiaryAnalysisDto rawDiary = await ctx.Scope
+            .GetTrainingDiaryAnalysisAsync(28, ct)
+            .ConfigureAwait(false);
+        TrainingDiaryAnalysisDto scrubbedDiary = TrainerScopedToolFactory.ScrubDiaryAnalysis(rawDiary, ctx.PiiScrubber, blocklist);
+        ctx.Ledger.RecordDiaryAnalysis(scrubbedDiary);
+
+        ReadOnlyMedicalTrainingProfileDto rawMedical = await ctx.Scope
+            .GetReadOnlyMedicalTrainingProfileAsync(ct)
+            .ConfigureAwait(false);
+        ReadOnlyMedicalTrainingProfileDto scrubbedMedical = TrainerScopedToolFactory.ScrubMedicalTrainingProfile(rawMedical, ctx);
+        ctx.Ledger.RecordMedicalProfile(scrubbedMedical);
     }
 
     private static ValueTask ReportTrainerStageAsync(

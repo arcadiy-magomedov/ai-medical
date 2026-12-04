@@ -26,8 +26,9 @@ internal sealed partial class ManagedBotHostManager : IManagedBotHostManager
     private readonly BotSecretRedactor _redactor;
     private readonly ILogger<ManagedBotHostManager> _logger;
     private readonly ConcurrentDictionary<long, ManagedBotWorkerEntry> _workers = new();
-    private CancellationTokenSource _shutdownCts = new();
+    private readonly CancellationTokenSource _shutdownCts = new();
     private BotIdentityDto? _coordinatorIdentity;
+    private int _disposed;
 
     [SuppressMessage("Major Code Smell", "S107:Methods should not have too many parameters", Justification = "Composition-root manager wiring coordinator transport, factory, control-plane, dispatcher, options, redactor, and logger.")]
     public ManagedBotHostManager(
@@ -63,10 +64,8 @@ internal sealed partial class ManagedBotHostManager : IManagedBotHostManager
     public async Task InitializeCoordinatorAsync(BotIdentityDto coordinatorIdentity, CancellationToken stoppingToken)
     {
         ArgumentNullException.ThrowIfNull(coordinatorIdentity);
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         Volatile.Write(ref _coordinatorIdentity, coordinatorIdentity);
-
-        CancellationTokenSource oldCts = Interlocked.Exchange(ref _shutdownCts, CancellationTokenSource.CreateLinkedTokenSource(stoppingToken));
-        oldCts.Dispose();
 
         await RegisterLocalizedMenuCommandsAsync(_coordinatorTransport, isDedicatedSpecialistBot: false, stoppingToken).ConfigureAwait(false);
 
@@ -134,11 +133,23 @@ internal sealed partial class ManagedBotHostManager : IManagedBotHostManager
     /// <inheritdoc />
     public async ValueTask DisposeAsync()
     {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            return;
+        }
+
         await _shutdownCts.CancelAsync().ConfigureAwait(false);
         Task[] tasks = _workers.Values.Select(static w => w.PollingTask).ToArray();
         if (tasks.Length > 0)
         {
-            await Task.WhenAll(tasks).ConfigureAwait(false);
+            try
+            {
+                await Task.WhenAll(tasks).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                // Expected during cooperative worker shutdown.
+            }
         }
 
         _workers.Clear();

@@ -10,7 +10,7 @@ namespace AiMedical.Storage.Repositories;
 /// Closure-bound SQLCipher implementation of <see cref="IPatientClinicalScope"/> pinned strictly to a single
 /// verified <c>(UserId, PatientId)</c> pair in <c>{DataRoot}/users/{userId}/medical.db</c> (ADR-003 &amp; ADR-007).
 /// </summary>
-public sealed class SqlitePatientClinicalScope : IPatientClinicalScope
+public sealed partial class SqlitePatientClinicalScope : IPatientClinicalScope
 {
     private readonly SqlCipherConnectionFactory _connectionFactory;
     private readonly TimeProvider _timeProvider;
@@ -338,6 +338,7 @@ public sealed class SqlitePatientClinicalScope : IPatientClinicalScope
                 SqliteTransaction sqliteTx = (SqliteTransaction)transaction;
                 await EnsureRegimenOwnedOrAbsentAsync(connection, sqliteTx, canonicalRegimenId, ct).ConfigureAwait(false);
                 await ExecuteMedicationUpsertSqlAsync(connection, sqliteTx, canonicalRegimenId, washoutUntilUtc, request, ct).ConfigureAwait(false);
+                await MirrorMedicationPlanToV3InternalAsync(connection, sqliteTx, canonicalRegimenId, request, ct).ConfigureAwait(false);
                 MedicationRegimenRecord persisted = await ReloadMedicationRegimenAsync(connection, sqliteTx, canonicalRegimenId, ct).ConfigureAwait(false);
                 await transaction.CommitAsync(ct).ConfigureAwait(false);
                 return persisted;
