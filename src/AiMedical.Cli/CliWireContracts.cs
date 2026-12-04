@@ -69,4 +69,19 @@ internal static class CliWireContracts
         [property: JsonPropertyName("failedCount")] int FailedCount,
         [property: JsonPropertyName("totalChecks")] int TotalChecks,
         [property: JsonPropertyName("checks")] IReadOnlyList<DoctorCheckItemDto> Checks);
+
+    internal sealed record VocabularyVerifyJsonResponseDto(
+        [property: JsonPropertyName("ok")] bool Ok,
+        [property: JsonPropertyName("bundleVersion")] string BundleVersion,
+        [property: JsonPropertyName("loincCodeCount")] int LoincCodeCount,
+        [property: JsonPropertyName("aliasKeyCount")] int AliasKeyCount,
+        [property: JsonPropertyName("icpc3Count")] int Icpc3Count,
+        [property: JsonPropertyName("molarAnalyteCount")] int MolarAnalyteCount,
+        [property: JsonPropertyName("biologicalVariationCount")] int BiologicalVariationCount);
+
+    internal sealed record RecodeJsonResponseDto(
+        [property: JsonPropertyName("ok")] bool Ok,
+        [property: JsonPropertyName("bundleVersion")] string BundleVersion,
+        [property: JsonPropertyName("vaultCount")] int VaultCount,
+        [property: JsonPropertyName("recodedObservationCount")] int RecodedObservationCount);
 }

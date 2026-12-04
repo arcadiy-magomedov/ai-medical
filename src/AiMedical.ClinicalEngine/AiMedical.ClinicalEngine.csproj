@@ -5,4 +5,7 @@
   <ItemGroup>
     <ProjectReference Include="..\AiMedical.Domain\AiMedical.Domain.csproj" />
   </ItemGroup>
+  <ItemGroup>
+    <EmbeddedResource Include="Resources\**\*" />
+  </ItemGroup>
 </Project>

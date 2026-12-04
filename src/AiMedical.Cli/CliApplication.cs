@@ -172,8 +172,30 @@ internal static class CliApplication
         rootCommand.Subcommands.Add(BuildUserCommand(CreateContext));
         rootCommand.Subcommands.Add(BuildInviteCommand(CreateContext));
         rootCommand.Subcommands.Add(BuildDoctorCommand(CreateContext));
+        rootCommand.Subcommands.Add(BuildVocabularyCommand(CreateContext));
+        rootCommand.Subcommands.Add(BuildRecodeCommand(CreateContext));
 
         return (rootCommand, jsonOption);
+    }
+
+    private static Command BuildVocabularyCommand(Func<ParseResult, CliInvocationContext> contextFactory)
+    {
+        Command vocabCommand = new("vocabulary", "Inspect and verify embedded LOINC 2.83, UCUM 2.2, ICPC-3, and molar-mass bundles.");
+        vocabCommand.SetAction((Action<ParseResult>)(static _ => throw new CliCommandException(
+            CliExitCode.InvalidUsage,
+            "Missing subcommand for 'vocabulary' (expected 'verify').")));
+
+        Command verifyCmd = new("verify", "Verify UCUM 2.2 SHA-256 integrity, terminology indexes, and cross-unit series unification");
+        verifyCmd.SetAction((parseResult, ct) => CliVocabularyCommands.ExecuteVocabularyVerifyAsync(contextFactory(parseResult), ct));
+        vocabCommand.Subcommands.Add(verifyCmd);
+        return vocabCommand;
+    }
+
+    private static Command BuildRecodeCommand(Func<ParseResult, CliInvocationContext> contextFactory)
+    {
+        Command recodeCmd = new("recode", "Replay StandardizationEngine across stored observations in all user vaults");
+        recodeCmd.SetAction((parseResult, ct) => CliVocabularyCommands.ExecuteRecodeVaultsAsync(contextFactory(parseResult), ct));
+        return recodeCmd;
     }
 
     private static Command BuildUserCommand(Func<ParseResult, CliInvocationContext> contextFactory)

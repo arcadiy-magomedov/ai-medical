@@ -1,4 +1,6 @@
 using AiMedical.Domain.Primitives;
+using AiMedical.Domain.Standardization;
+using AiMedical.Domain.Steward;
 
 namespace AiMedical.Domain.Clinical;
 
@@ -182,4 +184,105 @@ public interface IPatientClinicalScope
         string lastUserLanguageTag,
         DateTimeOffset timestampUtc,
         CancellationToken ct);
+
+    /// <summary>
+    /// Queries active unified series observations from <c>v_active_observations</c> for the bound patient (<c>SPEC-09</c> &amp; <c>SPEC-11</c>).
+    /// </summary>
+    /// <param name="seriesFilter">Optional exact <c>series_id</c> list.</param>
+    /// <param name="startDate">Optional inclusive start local date.</param>
+    /// <param name="endDate">Optional inclusive end local date.</param>
+    /// <param name="maxResults">Maximum rows to return.</param>
+    /// <param name="ct">Cancellation token.</param>
+    /// <returns>Chronologically ordered active observations.</returns>
+    Task<IReadOnlyList<ActiveSeriesObservationRecord>> QueryActiveSeriesObservationsAsync(
+        IReadOnlyCollection<string>? seriesFilter,
+        DateOnly? startDate,
+        DateOnly? endDate,
+        int maxResults,
+        CancellationToken ct) =>
+        Task.FromResult<IReadOnlyList<ActiveSeriesObservationRecord>>([]);
+
+    /// <summary>
+    /// Appends one or more standardized observations (or linear amendments) atomically to <c>observations</c> and <c>observation_codings</c>.
+    /// </summary>
+    /// <param name="requests">Observations to commit.</param>
+    /// <param name="ct">Cancellation token.</param>
+    /// <returns>Persisted <see cref="ActiveSeriesObservationRecord"/> items.</returns>
+    Task<IReadOnlyList<ActiveSeriesObservationRecord>> AppendSeriesObservationsAsync(
+        IReadOnlyList<WriteSeriesObservationRequest> requests,
+        CancellationToken ct) =>
+        Task.FromResult<IReadOnlyList<ActiveSeriesObservationRecord>>([]);
+
+    /// <summary>
+    /// Queries medication and supplement courses from <c>medication_plans</c> for the bound patient (<c>SPEC-09</c> &amp; <c>SPEC-11</c>).
+    /// </summary>
+    /// <param name="startDate">Optional window start date.</param>
+    /// <param name="endDate">Optional window end date.</param>
+    /// <param name="activeInWindowOnly">True for <c>plan</c> view; false for full <c>history</c>.</param>
+    /// <param name="ct">Cancellation token.</param>
+    /// <returns>Matching <see cref="MedicationPlanRecord"/> courses.</returns>
+    Task<IReadOnlyList<MedicationPlanRecord>> QueryMedicationPlansAsync(
+        DateOnly? startDate,
+        DateOnly? endDate,
+        bool activeInWindowOnly,
+        CancellationToken ct) =>
+        Task.FromResult<IReadOnlyList<MedicationPlanRecord>>([]);
+
+    /// <summary>
+    /// Queries indexed cross-modal events from <c>clinical_timeline_events</c> (<c>SPEC-09</c> &amp; <c>SPEC-11</c>).
+    /// </summary>
+    /// <param name="startDate">Optional inclusive start date.</param>
+    /// <param name="endDate">Optional inclusive end date.</param>
+    /// <param name="eventKinds">Optional event kind filter.</param>
+    /// <param name="maxResults">Maximum events to return.</param>
+    /// <param name="ct">Cancellation token.</param>
+    /// <returns>Ordered <see cref="TimelineEventRecord"/> items.</returns>
+    Task<IReadOnlyList<TimelineEventRecord>> QueryTimelineEventsAsync(
+        DateOnly? startDate,
+        DateOnly? endDate,
+        IReadOnlyCollection<string>? eventKinds,
+        int maxResults,
+        CancellationToken ct) =>
+        Task.FromResult<IReadOnlyList<TimelineEventRecord>>([]);
+
+    /// <summary>
+    /// Appends verified cross-modal timeline events to <c>clinical_timeline_events</c>.
+    /// </summary>
+    /// <param name="events">Events to persist.</param>
+    /// <param name="ct">Cancellation token.</param>
+    /// <returns>A task representing the asynchronous write.</returns>
+    Task AppendTimelineEventsAsync(
+        IReadOnlyList<TimelineEventRecord> events,
+        CancellationToken ct) =>
+        Task.CompletedTask;
+
+    /// <summary>
+    /// Reads the bound patient's current <c>vault_mutation_seq</c> and active <c>Steward 2.0</c> snapshot if unexpired (<c>SPEC-11</c> H10).
+    /// </summary>
+    /// <param name="asOfUtc">Evaluation UTC timestamp.</param>
+    /// <param name="ct">Cancellation token.</param>
+    /// <returns>Current mutation sequence and unexpired active snapshot (if valid).</returns>
+    Task<(long VaultMutationSeq, StewardSnapshotRecord? ActiveSnapshot)> GetCurrentStewardStateAsync(
+        DateTimeOffset asOfUtc,
+        CancellationToken ct) =>
+        Task.FromResult<(long, StewardSnapshotRecord?)>((1L, null));
+
+    /// <summary>
+    /// Publishes a verified <c>Steward 2.0</c> snapshot via optimistic compare-and-swap on <c>source_revision</c> (<c>SPEC-11</c> H10).
+    /// </summary>
+    /// <param name="snapshot">Verified snapshot record.</param>
+    /// <param name="ct">Cancellation token.</param>
+    /// <returns><see langword="true"/> if published; <see langword="false"/> if superseded by a newer vault mutation.</returns>
+    Task<bool> TryPublishStewardSnapshotAsync(
+        StewardSnapshotRecord snapshot,
+        CancellationToken ct) =>
+        Task.FromResult(false);
+
+    /// <summary>
+    /// Loads user-confirmed coding aliases (<c>name_key|unit_ucum -&gt; code</c>) for the bound patient.
+    /// </summary>
+    /// <param name="ct">Cancellation token.</param>
+    /// <returns>Dictionary of confirmed aliases.</returns>
+    Task<IReadOnlyDictionary<string, string>> GetUserCodingAliasesAsync(CancellationToken ct) =>
+        Task.FromResult<IReadOnlyDictionary<string, string>>(new Dictionary<string, string>(StringComparer.Ordinal));
 }

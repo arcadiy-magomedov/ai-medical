@@ -11,6 +11,7 @@
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\AiMedical.Domain\AiMedical.Domain.csproj" />
+    <ProjectReference Include="..\AiMedical.ClinicalEngine\AiMedical.ClinicalEngine.csproj" />
     <ProjectReference Include="..\AiMedical.Storage\AiMedical.Storage.csproj" />
   </ItemGroup>
   <ItemGroup>
