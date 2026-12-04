@@ -478,7 +478,7 @@ public static partial class TableRuleExtractor
     [GeneratedRegex(@"^(?<v>.+?)\s+(?<f>HH|LL|H|L)$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.ExplicitCapture, matchTimeoutMilliseconds: 1000)]
     private static partial Regex SpaceSeparatedFlagSuffixRegex();
 
-    [GeneratedRegex(@"^[<>≤≥]=?\s*[-+]?\d+(?:[\.,]\d+)?$", RegexOptions.CultureInvariant | RegexOptions.ExplicitCapture, matchTimeoutMilliseconds: 1000)]
+    [GeneratedRegex(@"^(?:[<>≤≥]=?)?\s*[-+]?\d+(?:[\.,]\d+)?$", RegexOptions.CultureInvariant | RegexOptions.ExplicitCapture, matchTimeoutMilliseconds: 1000)]
     private static partial Regex NumericOrBoundValueRegex();
 
     [GeneratedRegex(@"^(?:negative|positive|reactive|non[-\s]?reactive|detected|not\s+detected|trace|[1-4]\+|\+{1,4}|отрицательн\p{L}*|положительн\p{L}*|не\s+обнаружен\p{L}*|обнаружен\p{L}*|negativn[ií]|pozitivn[ií])$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.ExplicitCapture, matchTimeoutMilliseconds: 1000)]

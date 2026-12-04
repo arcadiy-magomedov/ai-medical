@@ -414,6 +414,20 @@ public sealed partial class StandardizationEngine : IStandardizationEngine
         {
             yield return secondary;
         }
+
+        if (key.Contains('-', StringComparison.Ordinal))
+        {
+            string dehyphenated = NameKeyFolder.FoldKey(key.Replace('-', ' '));
+            if (dehyphenated.Length > 0 && !string.Equals(dehyphenated, key, StringComparison.Ordinal))
+            {
+                yield return dehyphenated;
+                string dehypSec = NameKeyFolder.FoldSecondaryAsciiCyrillic(dehyphenated);
+                if (!string.Equals(dehypSec, dehyphenated, StringComparison.Ordinal))
+                {
+                    yield return dehypSec;
+                }
+            }
+        }
     }
 
     private LoincAxisEntry PickBestPosting(ReadOnlySpan<int> rowIndices, string? specimenHint)

@@ -47,12 +47,12 @@ public static partial class ClinicalScopedToolFactory
     private static AIFunction CreateQueryHealthIndicatorsTool(ClinicalScopedToolContext ctx) =>
         AIFunctionFactory.Create(
             async (
-                string[]? keywords,
-                string[]? indicators,
-                string? start,
-                string? end,
-                string? view,
-                CancellationToken ct) =>
+                string[]? keywords = null,
+                string[]? indicators = null,
+                string? start = null,
+                string? end = null,
+                string? view = null,
+                CancellationToken ct = default) =>
             {
                 DateOnly? startDate = ParseOptionalLocalDate(start);
                 DateOnly? endDate = ParseOptionalLocalDate(end);
@@ -255,7 +255,7 @@ public static partial class ClinicalScopedToolFactory
 
     private static AIFunction CreateQueryMedicationsFlatTool(ClinicalScopedToolContext ctx) =>
         AIFunctionFactory.Create(
-            async (string? view, string[]? keywords, string? start, string? end, CancellationToken ct) =>
+            async (string? view = null, string[]? keywords = null, string? start = null, string? end = null, CancellationToken ct = default) =>
             {
                 DateOnly? startDate = ParseOptionalLocalDate(start);
                 DateOnly? endDate = ParseOptionalLocalDate(end);
@@ -294,7 +294,7 @@ public static partial class ClinicalScopedToolFactory
 
     private static AIFunction CreateQueryTemporalEventsTool(ClinicalScopedToolContext ctx) =>
         AIFunctionFactory.Create(
-            async (string? anchorSeriesOrEvent, string? start, string? end, int? windowDays, string[]? eventKinds, CancellationToken ct) =>
+            async (string? anchorSeriesOrEvent = null, string? start = null, string? end = null, int? windowDays = null, string[]? eventKinds = null, CancellationToken ct = default) =>
             {
                 DateOnly? startDate = ParseOptionalLocalDate(start);
                 DateOnly? endDate = ParseOptionalLocalDate(end);
@@ -330,7 +330,7 @@ public static partial class ClinicalScopedToolFactory
 
     private static AIFunction CreateQueryClinicalDocumentsFlatTool(ClinicalScopedToolContext ctx) =>
         AIFunctionFactory.Create(
-            async (string[]? keywords, string[]? documentIds, string? start, string? end, CancellationToken ct) =>
+            async (string[]? keywords = null, string[]? documentIds = null, string? start = null, string? end = null, CancellationToken ct = default) =>
             {
                 IReadOnlyList<ClinicalDocumentRecord> docs = await ctx.Scope.GetClinicalDocumentsAsync(25, ct).ConfigureAwait(false);
                 ctx.Ledger.RecordDocuments(docs);

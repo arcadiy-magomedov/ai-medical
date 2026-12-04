@@ -1,4 +1,6 @@
 using System.Globalization;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using AiMedical.Domain.Clinical;
 using AiMedical.Domain.Ingestion;
@@ -44,6 +46,8 @@ public sealed class SqliteExtractionStagingRepository
         string extId = VaultKeyManager.ValidateAndFormatUuidV7(draft.ExtractionId, nameof(draft));
         string patId = VaultKeyManager.ValidateAndFormatUuidV7(draft.PatientId, nameof(draft));
         string draftJson = JsonSerializer.Serialize(new DraftEnvelope(draft.TableReadings, draft.ProseFacts));
+        string payloadSha = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(draftJson)));
+        string reviewState = MapToSchemaReviewState(draft.Status);
 
         SqliteConnection conn = await _connectionFactory.OpenMedicalVaultConnectionAsync(userId, kdfSalt, ct).ConfigureAwait(false);
         await using (conn.ConfigureAwait(false))
@@ -51,21 +55,23 @@ public sealed class SqliteExtractionStagingRepository
             using SqliteCommand cmd = conn.CreateCommand();
             cmd.CommandText = """
                 INSERT INTO extractions (
-                    extraction_id, patient_id, source_document_id, source_page_start, source_page_end,
-                    extractor_id, extractor_model, review_status, raw_draft_json,
-                    created_at_utc, reviewed_at_utc
+                    extraction_id, patient_id, source_kind, source_ref, source_document_id,
+                    attempt_number, extractor_tag, review_state, report_date_local,
+                    date_source, raw_draft_json, payload_sha256, created_at_utc
                 ) VALUES (
-                    $ext_id, $pat_id, $doc_id, 1, 1,
-                    $src_kind, 'deterministic_or_scrubbed_vlm', $status, $json,
-                    $now, NULL
+                    $ext_id, $pat_id, 'document', $src_ref, $doc_id,
+                    1, $ext_tag, $state, NULL,
+                    'message_timestamp', $json, $sha, $now
                 );
                 """;
             cmd.Parameters.AddWithValue("$ext_id", extId);
             cmd.Parameters.AddWithValue("$pat_id", patId);
+            cmd.Parameters.AddWithValue("$src_ref", draft.SourceDocumentId?.ToString("D") ?? extId);
             cmd.Parameters.AddWithValue("$doc_id", SqliteValueCodec.FormatNullableGuid(draft.SourceDocumentId));
-            cmd.Parameters.AddWithValue("$src_kind", draft.SourceKind);
-            cmd.Parameters.AddWithValue("$status", draft.Status);
+            cmd.Parameters.AddWithValue("$ext_tag", draft.SourceKind);
+            cmd.Parameters.AddWithValue("$state", reviewState);
             cmd.Parameters.AddWithValue("$json", draftJson);
+            cmd.Parameters.AddWithValue("$sha", payloadSha);
             cmd.Parameters.AddWithValue("$now", SqliteValueCodec.FormatUtc(draft.CreatedAtUtc));
             _ = await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
         }
@@ -89,7 +95,7 @@ public sealed class SqliteExtractionStagingRepository
         {
             using SqliteCommand cmd = conn.CreateCommand();
             cmd.CommandText = """
-                SELECT source_document_id, extractor_id, review_status, raw_draft_json, created_at_utc
+                SELECT source_document_id, extractor_tag, review_state, raw_draft_json, created_at_utc
                 FROM extractions
                 WHERE patient_id = $pat_id AND extraction_id = $ext_id;
                 """;
@@ -148,12 +154,12 @@ public sealed class SqliteExtractionStagingRepository
             _ = await clinicalScope.AppendSeriesObservationsAsync(writes, ct).ConfigureAwait(false);
         }
 
-        await UpdateExtractionStatusAsync(userId, kdfSalt, patientId, extractionId, "committed", nowUtc, ct).ConfigureAwait(false);
+        await UpdateExtractionStatusAsync(userId, kdfSalt, patientId, extractionId, "user_confirmed", ct).ConfigureAwait(false);
         return writes.Count;
     }
 
     /// <summary>
-    /// Marks a staged extraction as <c>discarded</c> without writing observations.
+    /// Marks a staged extraction as <c>rejected</c> without writing observations.
     /// </summary>
     public Task DiscardDraftAsync(
         Guid userId,
@@ -161,7 +167,7 @@ public sealed class SqliteExtractionStagingRepository
         Guid patientId,
         Guid extractionId,
         CancellationToken ct) =>
-        UpdateExtractionStatusAsync(userId, kdfSalt, patientId, extractionId, "discarded", _timeProvider.GetUtcNow(), ct);
+        UpdateExtractionStatusAsync(userId, kdfSalt, patientId, extractionId, "rejected", ct);
 
     private static List<WriteSeriesObservationRequest> BuildWriteRequests(
         StagedExtractionDraftRecord draft,
@@ -280,13 +286,21 @@ public sealed class SqliteExtractionStagingRepository
             _ => "present",
         };
 
+    private static string MapToSchemaReviewState(string rawStatus) =>
+        rawStatus switch
+        {
+            "auto_verified" => "auto_verified",
+            "user_confirmed" or "committed" => "user_confirmed",
+            "rejected" or "discarded" => "rejected",
+            _ => "awaiting_user_confirmation",
+        };
+
     private async Task UpdateExtractionStatusAsync(
         Guid userId,
         ReadOnlyMemory<byte> kdfSalt,
         Guid patientId,
         Guid extractionId,
-        string status,
-        DateTimeOffset nowUtc,
+        string reviewState,
         CancellationToken ct)
     {
         SqliteConnection conn = await _connectionFactory.OpenMedicalVaultConnectionAsync(userId, kdfSalt, ct).ConfigureAwait(false);
@@ -295,11 +309,10 @@ public sealed class SqliteExtractionStagingRepository
             using SqliteCommand cmd = conn.CreateCommand();
             cmd.CommandText = """
                 UPDATE extractions
-                SET review_status = $status, reviewed_at_utc = $now
+                SET review_state = $state
                 WHERE patient_id = $pat_id AND extraction_id = $ext_id;
                 """;
-            cmd.Parameters.AddWithValue("$status", status);
-            cmd.Parameters.AddWithValue("$now", SqliteValueCodec.FormatUtc(nowUtc));
+            cmd.Parameters.AddWithValue("$state", reviewState);
             cmd.Parameters.AddWithValue("$pat_id", VaultKeyManager.ValidateAndFormatUuidV7(patientId, nameof(patientId)));
             cmd.Parameters.AddWithValue("$ext_id", VaultKeyManager.ValidateAndFormatUuidV7(extractionId, nameof(extractionId)));
             _ = await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
