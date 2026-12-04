@@ -8,6 +8,8 @@ Private Telegram medical and personal-trainer bot that runs on your own machine 
 - **Native Telegram AI Agent UX:** Streams live "Thinking..." and stage progress drafts (`sendMessageDraft` / `sendRichMessageDraft`) with native Stop cancellation, renders structured Rich Messages (tables & collapsible `<details>` notices), and registers localized `/` menu commands (`setMyCommands`).
 - **Grounded clinical & workout-diary guidance:** Combines deterministic clinical/training math and medical reference citations with logged workout sets, routines, and progress charts.
 
+For detailed Mermaid diagrams of every runtime message flow (including how uploaded labs and clinical documents enter LLM context and all database/Telegram side effects), see [`specs/07-end-to-end-message-flows.md`](specs/07-end-to-end-message-flows.md).
+
 ## Setup
 
 ### Prerequisites
