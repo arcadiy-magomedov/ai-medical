@@ -43,3 +43,8 @@ Nothing in this repository derives from UMLS Metathesaurus or SNOMED CT.
 4. Mirobody Domain Kernel & Curated Tables
    Ported to C# (.NET 10) from https://github.com/thetahealth/mirobody under
    the Apache License, Version 2.0.
+
+5. PdfPig (UglyToad.PdfPig 0.1.16) & Jint (4.18.2)
+   - PdfPig is licensed under the Apache License, Version 2.0.
+   - Jint is licensed under the BSD 2-Clause License.
+

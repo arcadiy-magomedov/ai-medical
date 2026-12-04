@@ -618,6 +618,12 @@ internal sealed partial class BotUpdateDispatcher : IBotUpdateDispatcher, IDispo
             return;
         }
 
+        if (data.StartsWith("hitl:", StringComparison.Ordinal))
+        {
+            await HandleHitlExtractionCallbackAsync(update, account, detectedLocale, data, nowUtc, ct).ConfigureAwait(false);
+            return;
+        }
+
         if (data.StartsWith("chart:", StringComparison.Ordinal))
         {
             await HandleClinicalChartCallbackAsync(update, account, detectedLocale, data, nowUtc, ct).ConfigureAwait(false);
