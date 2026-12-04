@@ -1,95 +1,96 @@
-# 12 — Поэтапный план реализации поколения v2, миграция базы без потерь и эталонные бенчмарки
+# 12 — SOTA v2 Phased Implementation Roadmap, Lossless Vault Migration & Evaluation Gates
 
-- **ID документа:** `SPEC-12`
-- **Статус:** План исполнения поколения v2
-- **Связанные спецификации:** [`SPEC-08`](./08-sota-v2-architecture-and-mirobody-port.md), [`SPEC-09`](./09-terminology-series-and-temporal-data-model.md), [`SPEC-10`](./10-multimodal-ingestion-and-longitudinal-dynamics.md), [`SPEC-11`](./11-steward-v2-tools-sandbox-and-async-runtime.md)
+- **Document ID:** `SPEC-12`
+- **Status:** Target v2 Execution Plan
+- **Companion Specifications:** [`SPEC-08`](./08-sota-v2-architecture-and-mirobody-port.md), [`SPEC-09`](./09-terminology-series-and-temporal-data-model.md), [`SPEC-10`](./10-multimodal-ingestion-and-longitudinal-dynamics.md), [`SPEC-11`](./11-steward-v2-tools-sandbox-and-async-runtime.md)
 
 ---
 
-## 1. Шесть волн внедрения (от срочного хотфикса до полной SOTA-системы)
+## 1. Six-Wave Rollout Sequence (`v0.1.5` -> `v0.6.0`)
 
-План разбит на независимые проверяемые релизные волны так, чтобы **Волна 0** немедленно устранила падения боевого сервера, а последующие волны последовательно наращивали ядро данных, математику динамики, мультимодальность и агентский слой без поломки уже загруженных карт пациентов.
+Delivery is structured into six independently shippable release waves: **Wave 0** immediately resolves live production timeout and shutdown defects, while **Waves 1–5** layer the standardization engine, longitudinal biomarker dynamics, multimodal ingestion, `Steward 2.0` + `code_exec`, and encrypted off-host backups without losing existing patient data.
 
 ```mermaid
 flowchart LR
-    W0["Волна 0 (v0.1.5)<br/>Асинхронные задачи,<br/>предзагрузка Тренера и<br/>исправление остановки службы"] --> W1["Волна 1 (v0.2.0)<br/>C# Стандартизация (LOINC/UCUM/ICPC-3),<br/>молярный мост, series_id и<br/>миграция medical.db -> Schema v3"]
-    W1 --> W2["Волна 2 (v0.3.0)<br/>Математика динамики (Setpoint, prRI, RCV),<br/>временной граф событий и<br/>обновлённые PNG-графики"]
-    W1 --> W3["Волна 3 (v0.4.0)<br/>Гибридный импорт PDF + сканов/фото (VLM),<br/>подтверждение в Telegram и<br/>разбор дневника с отрицаниями"]
-    W2 --> W4["Волна 4 (v0.5.0)<br/>Клинический паспорт Steward 2.0,<br/>4 плоских инструмента запросов и<br/>песочница расчётов code_exec"]
+    W0["Wave 0 (v0.1.5)<br/>Durable async jobs,<br/>Trainer upfront hydration &amp;<br/>shutdown crash fix"] --> W1["Wave 1 (v0.2.0)<br/>C# Standardization (LOINC/UCUM/ICPC-3),<br/>molar bridge, series_id &amp;<br/>medical.db Schema v3 migration"]
+    W1 --> W2["Wave 2 (v0.3.0)<br/>Longitudinal math (Setpoint, prRI, RCV),<br/>Temporal Event Graph &amp;<br/>prRI-annotated PNG charts"]
+    W1 --> W3["Wave 3 (v0.4.0)<br/>Hybrid PDF + VLM scan/photo/prose ingest,<br/>Telegram review cards &amp;<br/>negation-aware journal parser"]
+    W2 --> W4["Wave 4 (v0.5.0)<br/>Steward 2.0 clinical passport,<br/>4 flat query tools &amp;<br/>sandboxed code_exec"]
     W3 --> W4
-    W4 --> W5["Волна 5 (v0.6.0)<br/>Зашифрованный облачный бэкап<br/>(aimed backup / restore) и<br/>полный клинический бенчмарк"]
+    W4 --> W5["Wave 5 (v0.6.0)<br/>Zero-Knowledge S3/R2/B2 backup<br/>(aimed backup / restore) &amp;<br/>full longitudinal eval suite"]
 ```
 
 ---
 
-## 2. Детальная декомпозиция работ и критерии приёмки по волнам
+## 2. Work Breakdown & Verifiable Acceptance Criteria
 
-### Волна 0 (`v0.1.5`) — Надёжность рантайма, асинхронные ходы и устранение утренних падений
-- **`W0-1` Исправление завершения `ManagedBotHostManager`:** идемпотентный `DisposeAsync()` (`Interlocked.Exchange`), отвязка внутреннего `CancellationTokenSource` воркеров от освобождаемого токена `BackgroundService` и корректное асинхронное освобождение хоста в `BotHostCommandLine`.
-- **`W0-2` Мгновенная предзагрузка контекста Персонального тренера:** передача `TrainingDiaryAnalysisDto` и read-only медицинского профиля безопасности сразу в стартовый промпт `PersonalTrainerCoach`, устраняющая лишние последовательные раунды вызовов инструментов.
-- **`W0-3` Двухконтурный асинхронный исполнитель (`background_jobs`):** таблица очереди задач с чекпоинтами этапов, освобождение входной очереди чата за `< 2 с`, живое обновление прогресса в Telegram, мгновенная отмена по кнопке `Стоп` и автоматическое продолжение прерванных задач после рестарта службы.
-- **Критерий приёмки:** сложный запрос к Тренеру с генерацией программы + внутренней консультацией врача стабильно завершается без `TimeoutException`; `systemctl restart aimed-bot` даёт код выхода `0` без `ObjectDisposedException`.
-
----
-
-### Волна 1 (`v0.2.0`) — Портирование словарного ядра `Mirobody` на C# и `medical.db` Schema v3
-- **`W1-1` Сборка словарного бандла и лицензионных уведомлений:** перенос `ucum-essence.xml` (v2.2, проверка SHA-256), молярных таблиц (`166` аналитов / `4 156` кодов), среза `LOINC 2.83` (`63 416` кодов), `ICPC-3` (`1 218` кодов CC BY-ND), `dose_forms.tsv` и расширенных русско-чешско-английских таблиц `resolver_overrides.tsv` / `panel_terms.tsv` / `symptoms_{ru,cs,en}.tsv` в компактный бинарный ресурс `BinaryStringTable` (`0` аллокаций на запись в куче).
-- **`W1-2` Конвейер `StandardizationEngine` в `AiMedical.ClinicalEngine`:** нормализация ключей `NameFold`, разбор значений со знаками сравнения (`<`, `>`), починка единиц и размерный анализ UCUM, разрешение с учётом биоматериала и времени взятия пробы, переключение массовых/молярных кодов-близнецов, вычисление `series_id` и точный `decimal`-мост молярных масс.
-- **`W1-3` Неразрушающая миграция `medical.db` (`Schema v2 -> v3`):** создание `STRICT`-таблиц `extractions`, `observations`, `observation_codings`, `user_coding_aliases`, `series_day_authorities`, `medication_plans`, `medication_dose_events`, `clinical_timeline_events` с автоматическим переносом всех ранее загруженных анализов и лекарств пользователя (см. раздел 3).
-- **Критерий приёмки:** прохождение `>= 800` эталонных тестов разрешения лабораторных бланков на русском, чешском и английском языках (`0` ложных склеек категорий, `100%` совпадение пересчёта `ммоль/л <-> мг/дл`); `aimed vocabulary verify` проходит без замечаний.
+### Wave 0 (`v0.1.5`) — Runtime Resilience, Durable Async Turns & Morning Crash Fixes
+- **`W0-1` Idempotent `ManagedBotHostManager` Teardown:** Add atomic `Interlocked.Exchange(ref _disposed, 1)` guard in `DisposeAsync()`, decouple worker shutdown `CancellationTokenSource` from `BackgroundService` disposal order, and unify host disposal in `BotHostCommandLine`.
+- **`W0-2` Upfront Deterministic Personal Trainer Context Hydration:** Preload `TrainingDiaryAnalysisDto`, active goal, and the read-only medical safety snapshot directly into the initial `PersonalTrainerCoach` prompt, eliminating redundant sequential tool round-trips.
+- **`W0-3` Two-Loop Durable Job Engine (`background_jobs`):** Persist stage-checkpointed background jobs in SQLCipher, release the chat ingress gate in `< 2 s`, stream stage updates to Telegram, honor instant `[Stop]` cancellation, and resume interrupted jobs on daemon restart.
+- **Exit Criteria:** Complex Personal Trainer program generation + local physician consultation completes reliably with zero `TimeoutException`; `systemctl restart aimed-bot` exits cleanly (`status=0/SUCCESS`, zero `ObjectDisposedException`).
 
 ---
 
-### Волна 2 (`v0.3.0`) — Персональная динамика (`Setpoint`, `prRI`, `RCV`), граф событий и графики v2
-- **`W2-1` Модуль `AiMedical.ClinicalEngine.Longitudinal`:** справочник биологической вариабельности EFLM ($CV_I$, $CV_G$), фильтр острых воспалительных выбросов, байесовский расчёт индивидуального `Setpoint` и `prRI`, симметричный и логнормальный `RCV` (Фозер–Фрейзер), оценка наклона Тейла–Сена, классификатор формы кривой и детектор `ranges_differ`.
-- **`W2-2` Построитель временного графа `TimelineEventProjector`:** автоматическая запись значимых лабораторных сдвигов, стартов/смен доз/отмен лекарств, симптомов и пиков тренировочной нагрузки в `clinical_timeline_events`.
-- **`W2-3` Модернизация `InMemoryClinicalChartRenderer`:** отрисовка единого ряда из разных лабораторий с зелёным коридором личной нормы `prRI`, подсветкой `RCV`-сдвигов и маркерами смены терапии.
-- **Критерий приёмки:** на синтетических 5-летних траекториях движок детерминированно ловит клинически значимый дрейф показателя внутри стандартного референса лаборатории (например, падение гемоглобина со `155` до `133 г/л` или рост креатинина с `62` до `89 мкмоль/л`).
+### Wave 1 (`v0.2.0`) — `Mirobody` Terminology Port in C# & `medical.db` Schema v3
+- **`W1-1` Bundled Vocabulary Assets & License Notices:** Package unmodified `ucum-essence.xml` (v2.2, SHA-256 verified), molar-mass tables (`166` analytes / `4,156` codes), `LOINC 2.83` clinical cut (`63,416` codes), verbatim `ICPC-3` (`1,218` codes, CC BY-ND), `dose_forms.tsv`, and curated EN / RU / CS `resolver_overrides.tsv`, `panel_terms.tsv`, and `symptoms_{en,ru,cs}.tsv` into a zero-GC `BinaryStringTable` bundle.
+- **`W1-2` Deterministic `StandardizationEngine` (`AiMedical.ClinicalEngine`):** Implement `NameFold`, comparator-preserving value parser, UCUM unit repair & dimensional converter, timing/specimen-aware lexical resolver, mass/molar sibling switcher, `SeriesKeyBuilder`, and exact `decimal` `MolarMassBridge`.
+- **`W1-3` Lossless `medical.db` Migration (`Schema v2 -> v3`):** Create `STRICT` tables `extractions`, `observations`, `observation_codings`, `user_coding_aliases`, `series_day_authorities`, `medication_plans`, `medication_dose_events`, and `clinical_timeline_events`, migrating all existing v2 rows atomically (Section 3).
+- **Exit Criteria:** Pass `>= 800` multilingual (EN / RU / CS) golden lab-slip resolution cases (`0` false category merges, `100%` exact `mmol/L <-> mg/dL` series unification); `aimed vocabulary verify` exits `0`.
 
 ---
 
-### Волна 3 (`v0.4.0`) — Гибридный мультимодальный импорт (PDF + сканы/фото + проза) и дневник с отрицаниями
-- **`W3-1` Постраничный детектор сканов и табличный парсер по заголовкам:** реализация критериев площади растрового слоя и цифр поверх изображения, детерминированный разбор многоязычных таблиц (включая двухколоночные бланки и разбиение АД `120/80`).
-- **`W3-2` Vision-LLM экстрактор сканов, фотографий и врачебной прозы:** рендер страниц в памяти (`150 DPI`, `<= 2200 px`), параллельное постраничное чтение таблиц и 4 классов текстовых событий (диагнозы, курсы препаратов, находки УЗИ/МРТ/ЭКГ, рекомендации контроля) с обязательной проверкой дословной цитаты `quote`.
-- **`W3-3` Карточка подтверждения в Telegram (`HITL`):** показ распознанной таблицы и фактов со скана/фото с кнопками `[Подтвердить всё]`, `[Исправить строку]`, `[Выбрать код]`, `[В тему семьи]`, `[Удалить]`.
-- **`W3-4` Разбор бытовых фраз дневника (`JournalSentenceExtractor`):** выделение жалоб, измерений и лекарств из обычных сообщений чата с жёсткой защитой от записи отрицаний (`температуры нет`), гипотез и чужих симптомов.
-- **Критерий приёмки:** фото мятого бланка анализа и выписка врача без таблиц корректно проходят через карточку подтверждения в `observations` и `medication_plans`; фраза *«голова болит, давление 145/90, температуры нет»* создаёт жалобу и 2 измерения АД, а отсутствие температуры фиксируется как `absent_negated`.
+### Wave 2 (`v0.3.0`) — Personalized Longitudinal Math (`Setpoint`, `prRI`, `RCV`), Event Graph & Charts v2
+- **`W2-1` `AiMedical.ClinicalEngine.Longitudinal` Module:** Curated EFLM biological variation catalog ($CV_I$, $CV_G$), acute-inflammation outlier gate, Empirical-Bayes `Setpoint` and 95% `prRI` estimator, symmetric and log-normal Fokkema–Fraser `RCV` calculator, `Theil-Sen` velocity estimator, trajectory shape classifier, and `ranges_differ` detector.
+- **`W2-2` `TimelineEventProjector`:** Automatically project abnormal/`RCV` shifts, medication starts/titrations/stops, symptom transitions, and workout load/pain events into `clinical_timeline_events`.
+- **`W2-3` Upgraded `InMemoryClinicalChartRenderer`:** Render cross-lab unified `series_id` PNG charts in RAM showing population reference shading, translucent green personal `prRI` bands, `RCV` callouts, and medication timeline markers.
+- **Exit Criteria:** Deterministic detection of 100% of synthetic 5-year intra-reference personal drift cases (e.g., steady hemoglobin `155 -> 133 g/L` or creatinine `62 -> 89 umol/L`).
 
 ---
 
-### Волна 4 (`v0.5.0`) — Паспорт `Steward 2.0`, плоские инструменты и песочница `code_exec`
-- **`W4-1` Фоновый сборщик `Steward 2.0` и фильтр `StewardIntegrityGate`:** генерация компактного клинического паспорта пациента строго от первичных таблиц и метрик динамики с механической проверкой всех `source_rids`, чисел и полярности отрицаний.
-- **`W4-2` Замена старых инструментов на 4 плоских контракта:** `query_health_indicators` (с самообучающим ответом `catalogue`, меткой `cut` в первой строке и режимом `longitudinal`), `query_medications`, `query_temporal_events`, `query_clinical_documents` + скрытие пустых инструментов.
-- **`W4-3` Управляемая песочница `code_exec`:** встраивание изолированного интерпретатора JS AST (`DisableClr`, `64 МБ` RAM, `100 000` инструкций, `5 с` таймаут) с автоматической передачей `data` и `results` и наследованием `source_rids` в верификатор `ClinicalEntailmentGate`.
-- **Критерий приёмки:** время ответа и расход токенов на длинной 5-летней карте остаются константными $O(1)$; `0%` проникновения перевёрнутых отрицаний или выдуманных фактов в паспорт `Steward 2.0`; все сложные расчёты трендов и «до/после терапии» выполняются через `code_exec` с проверкой ссылок.
+### Wave 3 (`v0.4.0`) — Hybrid Multimodal Ingestion (PDF + Scans/Photos + Prose) & Negation-Aware Journal
+- **`W3-1` Per-Page Scan Classifier & Semantic Table Rule Extractor:** Implement text-density, raster-area, and overlaid-digit page routing plus header-semantic multilingual table extraction (including dual-column panels and `120/80` BP splitting).
+- **`W3-2` Page-Scoped Vision-LLM & Clinical Prose Extractor:** Render scan/photo pages in RAM (`150 DPI`, `<= 2200 px`), extract verbatim lab rows and 4 classes of prose clinical events (diagnoses, med courses, imaging/procedure findings, follow-up directives) with mandatory verbatim substring `quote` verification.
+- **`W3-3` Interactive Telegram Confirmation Cards (`HITL`):** Present Vision-LLM drafts with `[Confirm All]`, `[Edit Row]`, `[Resolve Code]`, `[Route to Family]`, and `[Discard]` buttons prior to final `observations` commit.
+- **`W3-4` `JournalSentenceExtractor`:** Split free-text chat journal messages into coded symptoms, vitals, and medication events while enforcing negation, hypothetical, and other-subject guards.
+- **Exit Criteria:** Smartphone photos of lab slips and prose-only discharge notes commit cleanly after confirmation; *"headache since yesterday, BP 145/90, no fever"* logs 1 symptom + 2 BP readings and records fever strictly as `absent_negated`.
 
 ---
 
-### Волна 5 (`v0.6.0`) — Зашифрованный внешний бэкап и сквозная аттестация качества
-- **`W5-1` Zero-Knowledge бэкап (`aimed backup` / `aimed restore` + фоновое расписание):** горячий снимок SQLCipher + инкрементальная выгрузка `.enc`-файлов с клиентским шифрованием `AES-256-GCM` в S3-совместимое хранилище (Cloudflare R2 / Backblaze B2 / MinIO) или внешний раздел.
-- **`W5-2` Полный набор регрессионных и клинических бенчмарков:** автоматический прогон в CI перед каждым тегом релиза.
+### Wave 4 (`v0.5.0`) — `Steward 2.0` Clinical Passport, Flat Tools & `code_exec` Sandbox
+- **`W4-1` Background `Steward 2.0` Compiler & `StewardIntegrityGate`:** Recompute bounded clinical passports strictly from primary tables and longitudinal stats with mechanical verification of all `source_rids`, numeric values, and negation polarities.
+- **`W4-2` Flat Closed-Schema Tool Suite:** Replace legacy row-dump tools with `query_health_indicators` (self-teaching `catalogue` fallback, top-line `cut` notices, `longitudinal` view), `query_medications`, `query_temporal_events`, and `query_clinical_documents` with data-gated visibility.
+- **`W4-3` Managed `code_exec` Sandbox:** Integrate hardened `Jint` evaluator (`DisableClr`, `64 MiB` RAM cap, `100,000` statement cap, `5 s` timeout) receiving `data` and `results` globals and propagating `source_rids` into `ClinicalEntailmentGate`.
+- **Exit Criteria:** Constant $O(1)$ prompt token footprint across 5-year longitudinal records; `0%` negation-inversion or unverified-claim leakage into `Steward 2.0`; deterministic `code_exec` pre/post-therapy comparisons verified end-to-end.
 
 ---
 
-## 3. Алгоритм миграции существующих данных (`Schema v2 -> v3`) без потерь
-
-При обновлении сервера до версии со `Schema v3` мигратор `MedicalVaultMigrator` внутри одной атомарной транзакции SQLCipher выполняет перенос всех накопленных данных каждого пользователя:
-
-1. Старые таблицы `lab_observations` и `medications_and_supplements` **не удаляются сразу**, а читаются мигратором запись за записью.
-2. Для каждого сохранённого документа в `clinical_documents` создаётся запись в `extractions` (`review_state = 'auto_verified'`).
-3. Каждая строка из `lab_observations` переносится в `observations` с сохранением исходного `observation_id`, даты взятия пробы, привязки к документу и точных чисел, после чего прогоняется через новый движок `StandardizationEngine` для заполнения `observation_codings` и единого ключа ряда `series_id`.
-4. Записи из `medications_and_supplements` переносятся в `medication_plans`, а `symptom_episodes` и `anthropometrics_timeseries` отображаются в стандартизированные ряды `observations` (`icpc3:*` и антропометрические коды LOINC) и события `clinical_timeline_events`.
-5. Запускается фоновая задача `steward_rebuild`, формирующая первый клинический паспорт `Steward 2.0` по всей истории пациента.
+### Wave 5 (`v0.6.0`) — Zero-Knowledge Off-Host Backup & Full Clinical Evaluation Gate
+- **`W5-1` Encrypted Cloud Backup (`aimed backup` / `aimed restore` + scheduled worker):** Online SQLCipher snapshot + incremental `.enc` blob sync sealed with client-side `AES-256-GCM` to S3-compatible storage (Cloudflare R2 / Backblaze B2 / MinIO) or external mount.
+- **`W5-2` Automated Longitudinal & Multimodal CI Benchmark Suite:** Full regression gate executed before every release tag.
 
 ---
 
-## 4. Целевые метрики качества (SOTA Evaluation Gates)
+## 3. Lossless Vault Migration Algorithm (`Schema v2 -> v3`)
 
-| Проверка / Бенчмарк | Целевой показатель для релиза |
+On startup against an existing v2 vault, `MedicalVaultMigrator` executes inside a single atomic SQLCipher transaction per user:
+
+1. Existing `lab_observations`, `clinical_documents`, `medications_and_supplements`, `anthropometrics_timeseries`, and `symptom_episodes` rows are read without destructive truncation.
+2. Each verified `clinical_documents` row generates an `extractions` provenance record (`review_state = 'auto_verified'`).
+3. Every `lab_observations` row migrates into `observations` preserving its original `observation_id`, specimen timestamp, document linkage, and exact numeric values, then runs through `StandardizationEngine` to populate `observation_codings` and canonical `series_id`.
+4. `medications_and_supplements` rows migrate into `medication_plans`, while `anthropometrics_timeseries` and `symptom_episodes` map into standardized `observations` (`loinc:*` / `icpc3:*`) and `clinical_timeline_events`.
+5. A background `steward_rebuild` job is enqueued automatically to materialize the initial `Steward 2.0` passport.
+
+---
+
+## 4. Quantitative Release Quality Gates
+
+| Benchmark / Gate | Required Release Target |
 | :--- | :--- |
-| **Точность офлайн-кодирования LOINC / UCUM (RU / CS / EN)** | `>= 95%` покрытия на реальных панелях чекапов, `0%` слияния несовместимых биоматериалов или категорий |
-| **Обнаружение скрытого индивидуального дрейфа (`Setpoint` / `RCV`)** | `100%` детерминированное срабатывание на контрольном наборе траекторий внутри популяционного референса |
-| **Защита от инверсии отрицаний (дневник + выписки + Steward 2.0)** | `0` ложноположительных активных симптомов/аллергий при явном отрицании в тексте |
-| **Целостность ссылок `Steward 2.0` и финального ответа врача** | `100%` утверждений имеют проверяемый первичный `rid` из БД текущего пациента |
-| **Устойчивость асинхронного контура и песочницы `code_exec`** | `0` падений по 2-минутному таймауту; корректное продолжение задачи после рестарта демона; жёсткий обрыв бесконечного цикла в `code_exec` за `<= 5 с` |
-| **Сборка и статический анализ `.NET 10`** | `0` ошибок и `0` предупреждений (`TreatWarningsAsErrors=true`), прохождение всех архитектурных тестов `NetArchTest` и проверок отсутствия секретов/ПДн |
+| **Offline `LOINC` / `UCUM` Resolution Accuracy (EN / RU / CS)** | `>= 95%` recall on standard checkup panels; `0%` cross-specimen or category collisions |
+| **Intra-Reference Personal Drift Detection (`Setpoint` / `RCV`)** | `100%` deterministic detection across synthetic longitudinal drift cohorts |
+| **Negation-Inversion Immunity (Journal + Prose + `Steward 2.0`)** | `0` false-positive active symptoms or allergies on negated source statements |
+| **Citation & Provenance Entailment (`Steward 2.0` + Final Advice)** | `100%` of claims backed by valid patient-scoped primary `rid` handles |
+| **Async Job & `code_exec` Sandbox Resilience** | `0` 2-minute turn timeouts; clean checkpoint resume across daemon restarts; infinite loops in `code_exec` terminated in `<= 5 s` |
+| **`.NET 10` Build, Static Analysis & Secret/PHI Guards** | `0` warnings and `0` errors (`TreatWarningsAsErrors=true`), 100% `NetArchTest` & `verify-repo-guards` pass |
+

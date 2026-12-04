@@ -1,136 +1,134 @@
-# 10 — Мультимодальный разбор документов (PDF / сканы / фото / проза) и математика персональной динамики анализов
+# 10 — Multimodal Document & Prose Ingestion and Personalized Longitudinal Biomarker Dynamics
 
-- **ID документа:** `SPEC-10`
-- **Статус:** Архитектурная спецификация поколения v2
-- **Целевые сборки:** `AiMedical.ClinicalEngine`, `AiMedical.Storage`, `AiMedical.Harness`, `AiMedical.Bot.Host`
-- **Источники дизайна:** `thetahealth/mirobody` (`documents/extract.py`, `table_indicators.py`, `sentence.py`), *Foy et al., Nature (2024)*, *Clinical Chemistry (2025)*, *Mount Sinai, Nature Medicine (2026)*, *IJDAR / Springer (2026)*
+- **Document ID:** `SPEC-10`
+- **Status:** Target v2 Architecture Specification
+- **Target Assemblies:** `AiMedical.ClinicalEngine`, `AiMedical.Storage`, `AiMedical.Harness`, `AiMedical.Bot.Host`
+- **Design Lineage:** `thetahealth/mirobody` (`documents/extract.py`, `table_indicators.py`, `sentence.py`), *Foy et al., Nature (2024)*, *Clinical Chemistry (2025)*, *Mount Sinai, Nature Medicine (2026)*, *IJDAR / Springer (2026)*
 
 ---
 
-## Часть А. Гибридный приём медицинских документов и записей дневника
+## Part A. Hybrid Multimodal Document, Prose & Journal Ingestion
 
-### 1. Постраничный маршрутизатор: цифровой слой против сканов и фотографий
+### 1. Per-Page Scan Classifier: Born-Digital Layers vs Watermarked Scans & Photos
 
-В реальной жизни медицинский PDF часто оказывается «обманкой»: внутри лежит отсканированная картинка таблицы, а поверх неё типографским текстом напечатана шапка клиники или водяной знак `КОНФИДЕНЦИАЛЬНО`. Наивная проверка «есть ли в PDF текст» считает такой файл цифровым и теряет всю таблицу анализов.
+Hospital PDFs frequently embed a rasterized scan of a laboratory table underneath a born-digital letterhead, footer, or `CONFIDENTIAL` text watermark. Naive "does the PDF contain text?" checks misclassify these pages as born-digital and silently drop the entire scanned lab panel.
 
-Поколение v2 анализирует **каждую страницу независимо** в оперативной памяти по трём точным критериям (перенесённым из промышленного конвейера `Mirobody` #304 / #317):
+`ai-medical` v2 evaluates **each page independently** in RAM using three deterministic rules ported from `Mirobody` (`#304` / `#317`):
 
-1. **Порог минимального текста (`MinPageTextChars = 40`):** если на странице меньше 40 символов в текстовом слое — страница гарантированно идёт в визуальный разбор (Vision-LLM).
-2. **Проверка площади растрового изображения (`ScanImageAreaFraction >= 0.50`):** если встроенная картинка занимает половину площади листа или больше, страница считается кандидатом на скан, **даже если шапка и подвал дают > 40 символов**.
-3. **Проверка текста поверх изображения (`MaxOverlaidScanChars = 20` + наличие цифр):** страница с большой фоновой картинкой читается как цифровая только тогда, когда **прямо внутри координат картинки** лежат минимум 20 символов текста, среди которых **есть хотя бы одна цифра** (это отличает цифровой бланк на фирменном фоне от бумажного скана с текстовым водяным знаком без цифр).
+1. **Minimum Text Layer Threshold (`MinPageTextChars = 40`):** Pages with fewer than 40 characters in their embedded text layer always route to the Vision-LLM reader.
+2. **Dominant Raster Coverage (`ScanImageAreaFraction >= 0.50`):** Any page whose embedded raster images cover at least 50% of the page area becomes a scan candidate, **even when headers and footers exceed 40 characters**.
+3. **Overlaid Numeric Text Check (`MaxOverlaidScanChars = 20` + Digit Presence):** A raster-dominated page stays on the born-digital text path **only** when at least 20 text-layer characters sit geometrically **inside** the image bounding box **and contain at least one digit** (distinguishing born-digital text over letterhead graphics from a scan stamped with a text watermark).
 
 ```mermaid
 flowchart TD
-    IN(["Incoming message: PDF, фото (JPEG/PNG/WebP/HEIC/TIFF) или таблица"]) --> DEDUP["Проверка размера (до 20 МБ), формата по сигнатуре байтов<br/>и дубликата по SHA-256; шифрование оригинала в .enc"]
-    DEDUP --> SPLIT["Разбивка на страницы в оперативной памяти"]
+    IN(["Incoming message: PDF, photo (JPEG/PNG/WebP/HEIC/TIFF), or table"]) --> DEDUP["Verify size (&lt;= 20 MiB), magic bytes &amp; SHA-256 dedup;<br/>seal raw file into AES-256-GCM .enc blob"]
+    DEDUP --> SPLIT["Split into page descriptors in RAM"]
 
-    SPLIT --> PAGE_KIND{"Тип страницы?<br/>(анализ текстового слоя, площади картинок и цифр)"}
+    SPLIT --> PAGE_KIND{"Per-page classifier:<br/>text density, raster area &amp; overlaid digits"}
 
-    PAGE_KIND -- "Честный цифровой слой" --> DET_TABLE["Шаг А1. Детерминированный парсер таблиц (без ИИ):<br/>распознаёт колонки по смыслу заголовков (RU / CS / EN),<br/>двухколоночные бланки и пары давления 120/80"]
-    DET_TABLE --> REM_CHK{"На странице остался неразобранный текст<br/>(заключение врача, диагнозы, назначения)?"}
-    REM_CHK -- Да --> PROSE_LLM["Шаг А2. Разбор остатка текста через LLM по строгой JSON-схеме<br/>(анализы в тексте + диагнозы + лекарства + рекомендации)"]
-    REM_CHK -- Нет --> MERGE_DRAFT
+    PAGE_KIND -- "Trusted Born-Digital Layer" --> DET_TABLE["Step A1. Deterministic TableRuleExtractor (zero LLM):<br/>maps columns by multilingual header semantics (EN / RU / CS),<br/>splits dual-column panels &amp; 120/80 BP pairs"]
+    DET_TABLE --> REM_CHK{"Unparsed narrative text remains<br/>(clinical notes, diagnoses, med changes)?"}
+    REM_CHK -- Yes --> PROSE_LLM["Step A2. Closed-schema LLM prose extractor<br/>(in-prose readings + diagnoses + meds + follow-ups)"]
+    REM_CHK -- No --> MERGE_DRAFT
 
-    PAGE_KIND -- "Фото с телефона или бумажный скан" --> RENDER["Рендер страницы в RAM (150 DPI, длинная сторона до 2200 px, до 6 МБ)<br/>+ локальная маскировка зоны ФИО/паспорта в шапке при включённой опции"]
-    RENDER --> VLM_PAGE["Шаг Б. Постраничный вызов Vision-LLM (параллельно по страницам):<br/>переписывает строки таблиц и факты из прозы символ в символ,<br/>НЕ придумывая медицинских кодов"]
+    PAGE_KIND -- "Smartphone Photo or Raster Scan" --> RENDER["Render page in RAM (150 DPI, max edge &lt;= 2200 px, &lt;= 6 MiB)<br/>+ optional local header PII crop/mask"]
+    RENDER --> VLM_PAGE["Step B. Page-scoped Vision-LLM extraction (bounded concurrency):<br/>copies printed rows &amp; prose clinical facts verbatim,<br/>NEVER inventing ontology codes"]
 
     PROSE_LLM --> MERGE_DRAFT
-    VLM_PAGE --> MERGE_DRAFT["Сборка черновика документа + проверка личности пациента<br/>+ прогон всех строк через C# Движок стандартизации (Spec 09)"]
+    VLM_PAGE --> MERGE_DRAFT["Assemble document draft + Patient Identity Guard<br/>+ run C# StandardizationEngine (Spec 09) on every item"]
 
-    MERGE_DRAFT --> SOURCE_CHK{"Были ли данные прочитаны с картинки/скана через Vision-LLM<br/>или есть спорные коды (needs_input)?"}
-    SOURCE_CHK -- "Только чёткие цифровые таблицы и личность совпала" --> AUTO_SAVE["Автоматическое сохранение в medical.db<br/>+ карточка результата + запуск обновления Steward 2.0"]
-    SOURCE_CHK -- "Есть данные с картинки/скана или спорные строки" --> HITL_STAGE["Сохранение черновика в ожидание подтверждения (awaiting_user_confirmation)"]
-    HITL_STAGE --> HITL_CARD["ОТВЕТ В TELEGRAM: таблица распознанных значений + факты из текста<br/>Кнопки: [Подтвердить всё] [Исправить строку] [Уточнить код] [В тему семьи] [Отмена]"]
+    MERGE_DRAFT --> SOURCE_CHK{"Contains Vision-LLM rows<br/>or unresolved needs_input codes?"}
+    SOURCE_CHK -- "Pure digital tables &amp; verified identity" --> AUTO_SAVE["Atomic commit to medical.db<br/>+ Rich summary card + enqueue Steward 2.0 rebuild"]
+    SOURCE_CHK -- "Vision-LLM digits or ambiguous rows" --> HITL_STAGE["Stage draft as awaiting_user_confirmation"]
+    HITL_STAGE --> HITL_CARD["TELEGRAM OUTBOUND: extracted table &amp; prose summary<br/>Buttons: [Confirm All] [Edit Row] [Resolve Code] [Route to Family] [Discard]"]
 ```
 
 ---
 
-### 2. Три ключевых механизма защиты от ошибок при разборе документов
+### 2. Three Safeguards Against Extraction Failures
 
-1. **Чтение таблиц по заголовкам и содержимому ячеек, а не по номеру колонки:**
-   Парсер таблиц сопоставляет заголовки на русском, чешском и английском (`Показатель / Název / Test`, `Результат / Výsledek / Value`, `Ед. изм. / Jednotka / Unit`, `Референсные значения / Meze / Reference`, `Флаг`), понимает раскладку американских и европейских лабораторий с раздельными колонками `В норме` / `Вне нормы`, корректно склеивает разорванные двустрочные шапки и отбрасывает технические строки подвала (`Проверил врач`, `Страница 2 из 4`).
-2. **Постраничная подача в модель (`<= 3 000` символов или 1 страница на запрос) + пометка остатка:**
-   В бенчмарках многостраничный документ (7–11 страниц), отправленный одним куском, приводит к пропуску строк или пустому ответу из-за титульного листа. Поэтому каждая страница обрабатывается отдельно (до 4 страниц параллельно). Если детерминированный парсер уже забрал таблицу со страницы, остаток текста передаётся модели со специальной пометкой: *«Таблицы с этой страницы медотчёта уже извлечены отдельно; извлеки все оставшиеся измерения, диагнозы, курсы препаратов и рекомендации из текста»*.
-3. **Интерактивное подтверждение пользователем перед записью сканов/фото (защита от галлюцинаций цифр VLM):**
-   Как показали исследования *IJDAR (2026)*, на мятых или бликующих фото Vision-модели иногда путают соседние цифры (`4.8` вместо `4.3`). Поэтому строки, прочитанные с изображения, сначала показываются пользователю в компактной карточке Telegram с подсветкой отклонённых и сомнительных мест. Одной кнопкой `[Подтвердить всё]` (или точечной правкой строки) данные атомарно переносятся в `observations`.
-
----
-
-### 3. Извлечение фактов из неструктурированного текста выписок (42% скрытых данных)
-
-Помимо лабораторных строк, схема извлечения из текста выписки выделяет **четыре класса датированных клинических событий** (каждое обязано содержать **дословную цитату `quote`** из текста документа — выдуманные цитаты, которых нет в исходнике, механически отбрасываются):
-
-- **Диагнозы и состояния** (`present | negated | resolved | historical`) -> кодируются через `ICPC-3` и попадают во временной граф.
-- **Назначения, смены дозировок и отмены препаратов** (препарат, доза, кратность, длительность, причина отмены) -> обновляют `medication_plans` и граф событий.
-- **Инструментальные находки и процедуры** (УЗИ, МРТ, ЭКГ, ФГДС — ключевые численные размеры и заключение со ссылкой на страницу `#pN`).
-- **Контрольные рекомендации врача** (например: *«пересдать ТТГ и ферритин через 8 недель»*) -> попадают в раздел открытых контрольных точек клинического паспорта.
+1. **Header-Semantic Column Mapping (Never Positional Guessing):**
+   `TableRuleExtractor` maps columns by normalized header tokens across English, Russian, and Czech (`Test / Показатель / Název`, `Result / Результат / Výsledek`, `Out of Range`, `Unit / Ед. изм. / Jednotka`, `Reference / Референс / Meze`, `Flag`), splits side-by-side dual panels, borrows headers across page breaks when cell types agree, and discards non-clinical footer rows (`Reviewed by`, `Page 2 of 4`).
+2. **Page-by-Page Chunking (`<= 3,000` chars or 1 page per call) + `RemainderNote`:**
+   Sending a 7–11 page checkup booklet in a single prompt causes models to drop interior tables. Each page is extracted independently (up to 4 pages concurrently), and post-table leftover prose carries an explicit framing header so the model never dismisses residual clinical text as boilerplate.
+3. **Interactive Human-in-the-Loop Confirmation for Vision-LLM Extractions:**
+   Per *IJDAR (2026)* findings on VLM digit substitutions in dense tables (`4.8` vs `4.3`), any extraction containing Vision-LLM-read numbers renders a compact Telegram review card highlighting abnormal and uncertain cells. Tapping `[Confirm All]` (or editing a specific row) commits the draft atomically to `observations`.
 
 ---
 
-### 4. Разбор бытовых сообщений дневника с защитой от инверсии отрицаний
+### 3. Unstructured Clinical Prose Extraction (Capturing the 42% Non-Tabular Signal)
 
-Когда пользователь пишет обычное сообщение в чат (например: *«со вчера болит голова, давление 148/94, температуры нет, перестал пить ибупрофен»*):
+Per *Mount Sinai, Nature Medicine (2026)*, 42% of key longitudinal values and clinical transitions reside in narrative notes rather than lab grids. The prose extraction schema captures four structured, dated entity classes — **every item must carry an exact character-for-character `quote` present in the source text** (items failing substring verification are mechanically dropped):
 
-1. Модель-разделитель разбивает фразу на атомарные части по закрытой JSON-схеме, копируя для каждой части точную подстроку `quote`, тип (`measurement | symptom | condition | medication | other`), статус утверждения (`present | negated | hypothetical | stopped`) и субъекта (`self | other`).
-2. **Жёсткий детерминированный фильтр в C# перед записью:**
-   - если подстроки `quote` нет в исходном сообщении символ в символ — запись отбрасывается как выдумка (`not_in_sentence`);
-   - если субъект `other` (*«у мамы высокий сахар»* в топике самого пользователя) — не пишется в карту пользователя (`someone_else`);
-   - если статус `hypothetical` (*«боюсь, не диабет ли»*) — не пишется как диагноз;
-   - если статус `negated` (*«температуры нет»*) или сработал локальный словарь отрицаний (`нет`, `без`, `не было`, `отрицает`, `ne`, `bez`, `no`, `without`) — **никогда не пишется как активный симптом**, а фиксируется с полярностью `absent_negated` (важно для дифференциальной диагностики!);
-   - составное давление `148/94` автоматически раскладывается на два стандартизированных ряда LOINC (систолическое и диастолическое АД), а отмена ибупрофена переводит курс в статус `stopped`.
+- **Diagnoses & Conditions** (`present | absent_negated | resolved | historical`) -> coded via `ICPC-3` and projected to `clinical_timeline_events`.
+- **Medication Starts, Dose Titrations & Discontinuations** (drug name as written, dose, schedule, stop reason) -> updates `medication_plans` and the timeline graph.
+- **Imaging & Procedure Findings** (ultrasound, MRI, ECG, endoscopy measurements and conclusions linked to `doc:<id>#p<page>`).
+- **Clinician Follow-Up Directives** (for example, *"repeat TSH and ferritin in 8 weeks"*) -> surfaced in `Steward 2.0` open follow-up items.
 
 ---
 
-## Часть Б. Математика персональной динамики биомаркеров (`AiMedical.ClinicalEngine.Longitudinal`)
+### 4. Negation-Aware Free-Text Health Journal Splitting
 
-Вся математика выполняется в `AiMedical.ClinicalEngine` на точном типе `decimal` (с контролируемым переводом в `double` только внутри трансцендентных корней и последующим округлением к значащим цифрам прибора). Модель ИИ получает уже готовые расчётные структуры.
+When a user sends an everyday health message in chat (for example: *"headache since last night, BP 148/94, no fever, stopped ibuprofen"*):
 
-### 1. Фильтрация острых эпизодов перед расчётом личной нормы
+1. `JournalSentenceExtractor` splits the message under a strict closed JSON schema (`additionalProperties: false`), emitting `quote`, `kind` (`measurement | symptom | condition | medication | other`), `assertion` (`present | negated | hypothetical | stopped`), and `subject` (`self | other`).
+2. **Deterministic C# Pre-Write Gate:**
+   - **Substring Proof:** Any entry whose `quote` is not an exact substring of the user's message is rejected (`not_in_sentence`).
+   - **Subject & Speculation Filter:** Entries about another person (`subject = other`, e.g., *"my mom has high BP"* in the user's own topic) or anxieties (`assertion = hypothetical`, *"worried it might be diabetes"*) are never written as active conditions.
+   - **Negation Lock:** Entries marked `negated` or matching multilingual negation cues (`no`, `without`, `denies`, `нет`, `без`, `отрицает`, `ne`, `bez`) are **never** stored as active symptoms; they record `assertion_polarity = 'absent_negated'` for accurate differential context.
+   - **Compound Splitting:** Blood pressure pairs (`148/94`) split deterministically into systolic and diastolic LOINC series, and `stopped` medications close the active `medication_plans` course.
 
-Чтобы анализы, сданные в разгар гриппа, ангины или после марафона, не сбили базовую норму человека:
-- наблюдения, сданные в дни с одновременным острым воспалительным маркером (`СРБ > 10 мг/л`, острая лихорадка в дневнике) или помеченные как стационарный острый эпизод, исключаются из расчёта **спокойной гомеостатической точки (`Setpoint`)**, но конечно остаются на общем графике и в истории.
+---
 
-### 2. Индивидуальная точка равновесия (`Setpoint`) и персональный коридор нормы (`prRI`)
+## Part B. Personalized Longitudinal Biomarker Dynamics (`AiMedical.ClinicalEngine.Longitudinal`)
 
-По методологии *Foy et al., Nature (2024)* и *Clinical Chemistry (2025)*:
+All longitudinal statistics execute in deterministic C# (`decimal` precision, converting to `double` strictly for transcendental square-root/logarithm steps before rounding back to instrument significant figures). LLMs never compute slopes, setpoints, or percentage shifts in prose.
 
-Пусть для ряда $S$ (`series_id`) в единой канонической единице накоплено $n$ спокойных измерений $x_1, \dots, x_n$, интервал $[\text{PopLow}, \text{PopHigh}]$ — популяционный референс с серединой $\mu_{\text{pop}}$ и популяционным разбросом $\sigma_G = \mu_{\text{pop}} \cdot CV_G$, а $\sigma_I$ — внутрииндивидуальное стандартное отклонение из справочника EFLM ($\sigma_I = \bar{x} \cdot \sqrt{CV_I^2 + CV_A^2}$):
+### 1. Acute-Episode Exclusion Gate
 
-1. **Байесовское сжатие оценки личного среднего ($\hat{\mu}_{\text{pers}}$):**
-   - При $n = 0$: персональная норма ещё не сформирована (`insufficient_history`).
-   - При $n \ge 1$ используем робастное усечённое среднее / медиану $\bar{x}$ с весом доверия $w_n = \frac{n / \sigma_I^2}{n / \sigma_I^2 + 1 / \sigma_G^2}$:
+To prevent acute infections or post-exertional spikes from skewing a patient's healthy baseline:
+- Readings drawn on dates accompanied by an acute inflammatory marker (`CRP > 10 mg/L`, acute fever episode) or flagged inpatient acute illness are excluded from **steady-state Homeostatic Setpoint** estimation while remaining visible in `raw` history and charts.
+
+### 2. Homeostatic Setpoint ($\hat{\mu}_{\text{pers}}$) & Personalized Reference Interval (`prRI`)
+
+Following *Foy et al., Nature (2024)* and *Clinical Chemistry (2025)*:
+
+For a canonical series $S$ (`series_id`) with $n$ steady-state numeric points $x_1, \dots, x_n$, population reference interval $[\text{PopLow}, \text{PopHigh}]$ centered at $\mu_{\text{pop}}$, between-subject variation $\sigma_G = \mu_{\text{pop}} \cdot CV_G$, and EFLM within-subject + analytical variation $\sigma_I = \bar{x} \cdot \sqrt{CV_I^2 + CV_A^2}$:
+
+1. **Empirical-Bayes Shrinkage Setpoint ($\hat{\mu}_{\text{pers}}$):**
+   - For $n = 0$: status is `insufficient_history`.
+   - For $n \ge 1$, using Winsorized mean $\bar{x}$ and precision weight $w_n = \frac{n / \sigma_I^2}{n / \sigma_I^2 + 1 / \sigma_G^2}$:
      $$\hat{\mu}_{\text{pers}} = w_n \cdot \bar{x} + (1 - w_n) \cdot \mu_{\text{pop}}$$
-     При 1–2 измерениях оценка аккуратно опирается на популяцию, а начиная с **$n \ge 3..5$ измерений** практически полностью отражает индивидуальную физиологию конкретного пациента.
-2. **Персональный референсный интервал (`prRI`, 95%):**
+     With 1–2 points the estimate leans conservatively toward the population prior; at **$n \ge 3..5$ points** it converges onto the patient's individual physiological setpoint.
+2. **95% Personalized Reference Interval (`prRI`):**
    $$\text{prRI}_{95\%} = \hat{\mu}_{\text{pers}} \pm 1.96 \cdot \sqrt{\sigma_I^2 \cdot \left(1 + \frac{1}{n}\right)}$$
-   *(При $n \ge 5$ также считается эмпирическая внутрииндивидуальная дисперсия самого пациента, ограниченная снизу аналитической погрешностью лаборатории $CV_A$, чтобы случайно совпавшие 3 числа не создали нереалистично узкий коридор шириной 0).*
-3. **Смена физиологической эпохи:**
-   При взрослении ребёнка (переход возрастных страт), беременности или старте постоянной гормональной/гиполипидемической терапии (например, статины для ЛПНП или левотироксин для ТТГ) точка отсчёта архивирует старую эпоху и начинает новую базовую линию.
+   *(For $n \ge 5$, patient-specific empirical variance blends in with a floor at analytical imprecision $CV_A$ so three identical rounded readings never collapse the interval width to zero.)*
+3. **Physiological Epoch Resets:**
+   Pediatric developmental stratum transitions, pregnancy, or initiation of chronic setpoint-altering therapy (e.g., statins for LDL-C, levothyroxine for TSH) close the prior baseline epoch and start a new epoch cleanly.
 
-### 3. Порог клинически значимого изменения (`RCV — Reference Change Value`)
+### 3. Reference Change Value (`RCV`) — Biological Shift vs Analytical Noise
 
-Отвечает на главный вопрос: *«Изменение с прошлого анализа — это реальный сдвиг в организме или обычный шум прибора и суточных колебаний?»*
+Evaluates whether the delta between consecutive points $x_{\text{prev}}$ and $x_{\text{curr}}$ exceeds combined analytical ($CV_A$) and within-subject biological ($CV_I$) variation:
 
-Для двух последовательных измерений $x_{\text{prev}}$ и $x_{\text{curr}}$ с коэффициентом аналитической вариации $CV_A$ и внутрииндивидуальной биологической вариации $CV_I$ (в долях единицы):
-
-- Для нормально распределённых аналитов (симметричный `RCV` при 95% вероятности, $Z = 1.96$):
+- **Symmetric Normal Formulation ($CV_{\text{total}} \le 15\%$, 95% confidence):**
   $$\text{RCV}_{95\%} = 1.96 \cdot \sqrt{2} \cdot \sqrt{CV_A^2 + CV_I^2}$$
-- Для асимметричных показателей с высокой вариабельностью ($CV_{\text{total}} > 15\%$, например триглицериды, ферритин, ТТГ, АЛТ) применяется точная **логнормальная формула Фозера–Фрейзера**, дающая несимметричные пороги роста и падения:
+- **Log-Normal Asymmetric Fokkema–Fraser Formulation ($CV_{\text{total}} > 15\%$, e.g., ferritin, triglycerides, TSH, ALT):**
   $$\sigma_{\ln} = \sqrt{\ln\left(1 + CV_A^2 + CV_I^2\right)}$$
-  $$\text{RCV}_{\text{рост}, 95\%} = \left(e^{+1.96 \cdot \sqrt{2} \cdot \sigma_{\ln}} - 1\right) \cdot 100\%, \qquad \text{RCV}_{\text{падение}, 95\%} = \left(e^{-1.96 \cdot \sqrt{2} \cdot \sigma_{\ln}} - 1\right) \cdot 100\%$$
+  $$\text{RCV}_{\text{rise}, 95\%} = \left(e^{+1.96 \cdot \sqrt{2} \cdot \sigma_{\ln}} - 1\right) \cdot 100\%, \qquad \text{RCV}_{\text{fall}, 95\%} = \left(e^{-1.96 \cdot \sqrt{2} \cdot \sigma_{\ln}} - 1\right) \cdot 100\%$$
 
-Если фактический относительный сдвиг превышает $\text{RCV}_{95\%}$ (или новое значение вышло за `prRI`), наблюдение получает **детерминированный флаг персонального дрейфа** (`personal_drift_high` / `personal_drift_low`), **даже если на бумажном бланке лаборатории стоит «Норма»**!
+Whenever a consecutive or baseline shift exceeds $\text{RCV}_{95\%}$ or exits `prRI`, the engine emits a deterministic **`personal_drift_high` / `personal_drift_low` alert** — **even when the value remains inside the laboratory's printed population range**.
 
-### 4. Робастная скорость тренда и форма кривой
+### 4. Robust Velocity (`Theil-Sen`) & Trajectory Shape Taxonomy
 
-По каждому ряду с $n \ge 3$ точками рассчитываются:
-- **Непараметрический наклон Тейла–Сена (`Theil-Sen Estimator`):** медиана всех попарных скоростей $\frac{x_j - x_i}{t_j - t_i}$ (в единицах за 30 дней и в % в год). В отличие от обычной линейной регрессии, один случайный выброс не ломает линию тренда.
-- **Классификация формы траектории:** `stable` (колебания внутри шума), `monotonic_rise` (устойчивый рост), `monotonic_fall` (устойчивое снижение), `hump_recovery` (подъём с возвратом к норме — например, после лечения), `dip_recovery` (провал с восстановлением), `swing` (множественные развороты).
-- **Предупреждение `ranges_differ`:** если точки одного ряда пришли из разных лабораторий с разными популяционными границами референса, движок явно выставляет флаг `ranges_differ = true`, чтобы ни модель, ни пользователь не приняли смену бланка клиники за изменение здоровья.
+For every series with $n \ge 3$ elected daily points:
+- **Non-Parametric `Theil-Sen` Slope:** Median of all pairwise velocities $\frac{x_j - x_i}{t_j - t_i}$ (reported in canonical units per 30 days and `%` per year), immune to single-point outliers.
+- **Trajectory Shape Classification:** `stable`, `monotonic_rise`, `monotonic_fall`, `hump_recovery`, `dip_recovery`, or `swing` (repeated reversals).
+- **`ranges_differ` Inter-Lab Warning:** Explicitly set to `true` whenever points in the same `series_id` carry distinct lab-printed reference cutoffs after unit normalization, preventing false "abnormal transition" claims caused solely by switching laboratories.
 
-### 5. Обновлённые PNG-графики динамики (строго в оперативной памяти)
+### 5. Upgraded In-Memory Longitudinal PNG Charts
 
-Генератор графиков `InMemoryClinicalChartRenderer` модернизируется:
-1. На одной оси времени строятся все точки единого ряда `series_id` (уже приведённые к одной единице через молярную массу, с пометкой исходных единиц в легенде).
-2. Бледно-серым фоном показывается стандартный референс лаборатории, а **полупрозрачным зелёным коридором — личный интервал `prRI` пациента и пунктирная линия его `Setpoint`**.
-3. Точки, превысившие порог `RCV`, выделяются контуром, а в нижней полосе графика наносятся вертикальные метки старта/отмены профильных лекарств из `clinical_timeline_events`.
+`InMemoryClinicalChartRenderer` renders strictly in RAM (`MemoryStream`, zero disk files):
+1. Plots unified cross-lab `series_id` curves in a single canonical unit (noting converted source units in the legend).
+2. Overlays light-gray population reference bounds alongside a **translucent green personal `prRI` band and dashed `Setpoint` line**.
+3. Highlights `RCV`-exceeding points and draws vertical medication start/stop markers along the bottom timeline track from `clinical_timeline_events`.
+

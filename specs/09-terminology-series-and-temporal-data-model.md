@@ -1,102 +1,102 @@
-# 09 — Движок стандартизации (LOINC / UCUM / ICPC-3), единые временные ряды и схема базы `medical.db` v3
+# 09 — Standardization Engine (`LOINC` / `UCUM` / `ICPC-3`), Unified Time Series & `medical.db` Schema v3
 
-- **ID документа:** `SPEC-09`
-- **Статус:** Архитектурная спецификация поколения v2
-- **Целевые сборки:** `AiMedical.Domain`, `AiMedical.ClinicalEngine`, `AiMedical.Storage`
-- **Источники дизайна:** предметное ядро `thetahealth/mirobody` v1.5+ (Apache-2.0) + *Mount Sinai, Nature Medicine (2026)* (временной граф событий)
+- **Document ID:** `SPEC-09`
+- **Status:** Target v2 Architecture Specification
+- **Target Assemblies:** `AiMedical.Domain`, `AiMedical.ClinicalEngine`, `AiMedical.Storage`
+- **Design Lineage:** `thetahealth/mirobody` v1.5+ domain kernel (Apache-2.0) + *Mount Sinai, Nature Medicine (2026)* (computable temporal event graph)
 
 ---
 
-## 1. Главный принцип слоя данных: хранить как напечатано, вычислять ряд при записи, никогда не угадывать
+## 1. Core Data-Layer Invariants: Keep Verbatim Print, Standardize at Write Time, Abstain Over Guessing
 
-Три анализа холестерина ЛПНП из разных клиник и стран могут выглядеть на бланках совершенно по-разному:
-- `ЛПНП-холестерин: 2,48 ммоль/л` (норма `< 3,4`)
-- `LDL Cholesterol: 96 mg/dL` (норма `< 130`)
+Three LDL cholesterol results from different laboratories and countries appear on paper in incompatible forms:
+- `ЛПНП-холестерин: 2,48 ммоль/л` (reference `< 3,4`)
+- `LDL Cholesterol: 96 mg/dL` (reference `< 130`)
 - `Cholesterol LDL (přímé stanovení): 2.61 mmol/l`
 
-Чтобы врач-агент и математический движок видели их как **одну непрерывную кривую за несколько лет**, система соблюдает четыре жёстких правила:
+To merge them into **one longitudinal curve across years** without corrupting clinical meaning, `ai-medical` v2 enforces four invariants:
 
-1. **Дословная сохранность оригинала:** название показателя, строковое значение, единица измерения, референсный интервал и флаг с бланка сохраняются **символ в символ** и никогда не перезаписываются.
-2. **Детерминированная стандартизация без ИИ:** модель никогда не выбирает коды LOINC, ICPC-3 или RxNorm (в экспериментах модели угадывают правдоподобный, но неверный код). Коды и пересчёт единиц назначает только локальный офлайн-движок C# по проверенным словарям.
-3. **Честный отказ вместо ложного слияния:** если название на бланке — это общая категория (`Липидный профиль`), неоднозначное сокращение без контекста секции (`КЕТ`) или незнакомая строка, движок помечает запись как `needs_input` или `refused` с точным кодом причины, но **никогда не притягивает за уши ближайшего соседа**. Нераспознанный показатель живёт в собственном изолированном ряду `local:<нормализованное_имя>|<единица>` и не портит чужие графики.
-4. **Неизменяемость (`append-only`) и поправки слоем поверх:** ни одна сохранённая запись не затирается через `UPDATE`. Если пользователь исправил опечатку или подтвердил код незнакомого анализа, создаётся новая версия записи со ссылкой на старую (`amends_observation_id`), поэтому повторная загрузка документа никогда не откатит ручную правку.
+1. **Preserve What Was Printed:** `name_text`, `value_text`, `unit_text`, `ref_range_text`, and `printed_flag_text` are stored verbatim and never overwritten.
+2. **Deterministic Offline Coding (Zero LLM Code Guessing):** LLMs never choose `LOINC`, `ICPC-3`, or `RxNorm` codes — models copy printed text, and the deterministic C# standardization engine resolves codes and units offline.
+3. **Explicit Abstention Over Nearest-Neighbor Collisions:** Category headers (`Lipid panel`), uncontextualized abbreviations (`KET` outside a urinalysis panel), or unknown spellings resolve to `needs_input` or `refused` with a structured `reason_kind` — never to an approximate neighbor. Uncoded rows remain queryable inside their own isolated `local:<name_key>|<unit>` series without polluting coded series.
+4. **Append-Only Storage & Non-Destructive Amendments:** Stored observations are never mutated via `UPDATE`. User edits or alias confirmations append an amending row (`amends_observation_id`) or coding history entry so re-ingesting a source document never reverts human corrections.
 
 ---
 
-## 2. Встроенные офлайн-словари и их бинарный формат в C#
+## 2. Bundled Offline Vocabularies & Zero-GC Binary Representation in C#
 
-### 2.1 Состав словарного пакета и лицензионная чистота
+### 2.1 Shipped Terminology Assets & Third-Party License Compliance
 
-В состав проекта включаются проверенные словарные артефакты (аналогично `mirobody/res/` с полным соблюдением `LICENSE-3RD-PARTY` и файлов `.NOTICE` — без закрытых словарей SNOMED CT и UMLS):
+All runtime vocabularies ship inside the application distribution with strict `LICENSE-3RD-PARTY` and `.NOTICE` attribution (requiring zero UMLS or SNOMED CT affiliate licenses):
 
-| Словарь / файл | Объём и назначение | Лицензия и условия |
+| Asset / Bundle | Scope & Purpose | License & Redistribution Terms |
 | :--- | :--- | :--- |
-| **Срез LOINC 2.83** (`loinc_bundle.bin`) | **63 416** активных лабораторных и клинических кодов (без опросников и административных документов) + **1,02+ млн** синонимов из 21 официального языкового варианта LOINC, оси (`COMPONENT`, `PROPERTY`, `TIME_ASPCT`, `SYSTEM`, `SCALE_TYP`, `METHOD_TYP`) и ранги частоты `COMMON_TEST_RANK` | LOINC License (бесплатно, с сохранением уведомления Regenstrief Institute и номера релиза без правки исходных колонок LOINC) |
-| **Таблицы переопределений и секций** (`resolver_overrides.tsv`, `panel_terms.tsv`) | Ручные правила для реальных лабораторных формулировок на **русском, чешском и английском** языках, явные блокировки категорий (`!category`, `!condition`, `!ambiguous`, `!uncoded`) и контекстные сокращения внутри панелей (например, `ЧСС` / `HR` внутри секции `ЭКГ`, `pH` и `уд. вес` внутри `Общий анализ мочи`) | Apache-2.0 (собственные + портированные правила) |
-| **Спецификация UCUM 2.2** (`ucum-essence.xml` + `unit_tokens.tsv`) | Неизменённый эталонный файл UCUM 2.2 (проверяется по SHA-256 при сборке) + словарь починки реальных лабораторных написаний (`ммоль/л`, `mmol/1`, `мкмоль/л`, `мМЕ/мл`, `10^9/л`, `тыс/мкл`) на **345** канонических единиц в **60** размерностях | UCUM License 1.1 + Apache-2.0 для таблицы синонимов написания |
-| **Таблица молярных масс** (`molar_analytes.tsv` + `molar_codes.tsv`) | **166** веществ и **4 156** кодов LOINC с точными молярными массами IUPAC (глюкоза `180.16`, холестерин `386.65`, креатинин `113.12`, билирубин `584.66`, мочевая кислота `168.11`, триглицериды `885.40`, железо `55.845`, электролиты и др.) и явными запретами там, где пересчёт невозможен | Apache-2.0 |
-| **Словарь жалоб и состояний ICPC-3** (`icpc3.tsv` + `symptoms_{ru,cs,en}.tsv`, `conditions_{ru,cs,en}.tsv`) | **1 218** кодов компонентов `S` (симптомы) и `D` (диагнозы) ICPC-3 без изменения авторских терминов + наши таблицы разговорных фраз на русском, чешском и английском (с поддержкой `е`/`ё`) | CC BY-ND (для `icpc3.tsv`) + Apache-2.0 (для таблиц фраз) |
-| **Формы дозирования лекарств** (`dose_forms.tsv`) | **16** счётных форм в нотации UCUM (`{tablet}`, `{capsule}`, `{drop}`, `{puff}`, `{spray}`, `{patch}`, `{sachet}`, `{ampule}`, `{pill}` и др.) с русскими, чешскими и английскими синонимами (`таб`, `капс`, `кап`, `впрыск`, `tbl`, `kps`) | Apache-2.0 |
-| **Внутрииндивидуальная вариабельность EFLM** (`eflm_biological_variation.tsv`) | Коэффициенты внутрииндивидуальной ($CV_I$) и межиндивидуальной ($CV_G$) биологической вариабельности для расчёта персонального интервала `prRI` и порога `RCV` по ключевым лабораторным маркерам | Открытые справочные данные лабораторной медицины |
+| **`LOINC 2.83` Clinical Cut** (`loinc_bundle.bin`) | **63,416** active laboratory and clinical observation codes (excluding surveys/administrative documents) + **1.02M+** folded designations from LOINC's 21 official `LinguisticVariants`, 6 LOINC axes (`COMPONENT`, `PROPERTY`, `TIME_ASPCT`, `SYSTEM`, `SCALE_TYP`, `METHOD_TYP`), and `COMMON_TEST_RANK` | Regenstrief LOINC License (free redistribution with verbatim columns, version stamp, and copyright notice; third-party copyright rows excluded) |
+| **Curated Overrides & Panel Terms** (`resolver_overrides.tsv`, `panel_terms.tsv`) | Hand-curated spellings for real **English, Russian, and Czech** lab slips, explicit refusal sentinels (`!category`, `!condition`, `!ambiguous`, `!uncoded`), and section-scoped abbreviations (`HR` under `ECG`, `pH` / `Specific Gravity` under `Urinalysis`) | Apache-2.0 |
+| **`UCUM 2.2` Specification & Spelling Table** (`ucum-essence.xml` + `unit_tokens.tsv`) | Byte-for-byte unmodified `ucum-essence.xml` v2.2 (verified via SHA-256 at build & load time) + printed-unit repair lexicon (`mmol/1` -> `mmol/L`, `ммоль/л`, `мкмоль/л`, `mIU/mL`, `10^9/L`) covering **345** canonical units across **60** property families | UCUM License 1.1 + Apache-2.0 spelling table |
+| **Molar-Mass Bridge** (`molar_analytes.tsv` + `molar_codes.tsv`) | **166** analytes and **4,156** LOINC codes with exact IUPAC/clinical molar masses (glucose `180.16`, cholesterol `386.65`, creatinine `113.12`, bilirubin `584.66`, urate `168.11`, triglyceride `885.40`, iron `55.845`, electrolytes) plus explicit refusals where mass-to-molar conversion is undefined | Apache-2.0 |
+| **`ICPC-3` Symptoms & Conditions** (`icpc3.tsv` + `symptoms_{en,ru,cs}.tsv`, `conditions_{en,ru,cs}.tsv`) | **1,218** verbatim `ICPC-3` `S` (symptom) and `D` (diagnosis) codes + curated everyday patient-language phrase mappings in English, Russian (`е`/`ё` normalized), and Czech | CC BY-ND (`icpc3.tsv` verbatim) + Apache-2.0 phrase mappings |
+| **Countable Medication Dose Forms** (`dose_forms.tsv`) | **16** UCUM dose-form annotations (`{tablet}`, `{capsule}`, `{drop}`, `{puff}`, `{spray}`, `{patch}`, `{sachet}`, `{ampule}`, `{pill}`, etc.) with EN / RU / CS surface aliases | Apache-2.0 |
+| **EFLM Biological Variation Reference** (`eflm_biological_variation.tsv`) | Curated within-subject ($CV_I$) and between-subject ($CV_G$) biological variation coefficients per LOINC analyte for `prRI` and `RCV` calculations | Public laboratory medicine reference data |
 
-### 2.2 Компактное представление в памяти без нагрузки на сборщик мусора (`BinaryStringTable`)
+### 2.2 Zero-Heap-Allocation `BinaryStringTable` & `FieldTable`
 
-Создание миллиона объектов `string` в управляемой куче .NET заняло бы сотни мегабайт памяти при старте демона. Поэтому при сборке проекта словари компилируются в единый бинарный ресурс с проверкой версии и контрольной суммы (`BundleVersion = "loinc-2.83+ucum-2.2+<sha256>"`):
+Materializing >1,000,000 strings as `.NET` `string` instances at startup would waste hundreds of megabytes of managed heap. Instead, a build-time tool compiles the vocabulary into a stamped binary bundle (`BundleVersion = "loinc-2.83+ucum-2.2+<sha256>"`):
 
-- Все строки хранятся в одном непрерывном массиве UTF-8 байтов (`ReadOnlyMemory<byte>`), а смещения — в массиве `int[]`.
-- Поиск выполняется бинарным делением напрямую по срезам `ReadOnlySpan<byte>.SequenceCompareTo(needleUtf8)` (порядок байтов UTF-8 совпадает с порядком кодовых точек Unicode).
-- Аллокация строки `Encoding.UTF8.GetString(...)` происходит **только один раз — для уже найденного ответа**. Потребление кучи GC стремится к нулю, время разрешения одного показателя — доли миллисекунды.
+- All UTF-8 strings sit contiguously inside a single `ReadOnlyMemory<byte>` buffer indexed by `int[]` byte offsets and CSR postings arrays.
+- Binary search operates directly on `ReadOnlySpan<byte>.SequenceCompareTo(needleUtf8)` (UTF-8 byte order preserves Unicode code-point order).
+- `Encoding.UTF8.GetString(...)` is invoked **only for the winning match**, yielding sub-millisecond lookups and near-zero GC heap pressure.
 
 ---
 
-## 3. Восьмишаговый конвейер стандартизации одного показателя
+## 3. Eight-Stage Deterministic Standardization Pipeline
 
-Каждая строка анализа (из цифровой таблицы PDF, из результата Vision-LLM или из сообщения в чате) проходит строго один и тот же чистый детерминированный конвейер в `AiMedical.ClinicalEngine`:
+Every candidate observation (whether extracted from a digital PDF table, a Vision-LLM scan draft, or a chat journal sentence) passes through one pure C# pipeline in `AiMedical.ClinicalEngine`:
 
 ```mermaid
 flowchart LR
-    RAW["1. Сырая строка с бланка<br/>name_text, value_text,<br/>unit_text, ref_text, flag_text"] --> FOLD["2. Нормализация ключа имени<br/>NFKC, регистр, снятие номеров строк,<br/>звёздочек и слов 'определение/анализ'"]
-    FOLD --> PARSE_VAL["3. Типизация значения и единицы<br/>число + знак (&lt;, &gt;) / порядковое / текст;<br/>починка и перевод единицы в UCUM"]
-    PARSE_VAL --> GATE["4. Фильтр невозможного<br/>нет даты, дата в будущем,<br/>процент вне 0..100, NaN"]
-    GATE --> RESOLVE["5. Поиск кода LOINC / ICPC-3<br/>1) подтверждённый алиас пользователя<br/>2) таблица секции (panel_terms)<br/>3) ручные правила (overrides)<br/>4) лексический индекс + время пробы + биоматериал"]
-    RESOLVE --> VARIANT["6. Согласование с единицей<br/>переключение между массовым и молярным<br/>кодом-близнецом LOINC или честный отказ"]
-    VARIANT --> SERIES["7. Привязка к единому ряду series_id<br/>и точный молярный пересчёт (decimal)"]
-    SERIES --> STORE["8. Запись в medical.db<br/>оригинал + код + решение + ряд"]
+    RAW["1. Verbatim Input<br/>name_text, value_text,<br/>unit_text, ref_range_text"] --> FOLD["2. NameKey Folding<br/>NFKC, casefold, strip row numbers,<br/>asterisks & trailing assay words"]
+    FOLD --> PARSE_VAL["3. Value & Unit Typing<br/>quantity + comparator (&lt;, &gt;) / ordinal /<br/>nominal; repair & validate UCUM unit"]
+    PARSE_VAL --> GATE["4. Quality Gate<br/>reject missing/future dates,<br/>percentages outside 0..100, NaN"]
+    GATE --> RESOLVE["5. Lexical Code Lookup<br/>1) confirmed patient alias<br/>2) section panel_terms<br/>3) curated overrides &amp; blocks<br/>4) LOINC / ICPC-3 index + timing + specimen"]
+    RESOLVE --> VARIANT["6. Unit-Axis Reconciliation<br/>switch mass vs molar LOINC sibling<br/>or abstain on specimen conflict"]
+    VARIANT --> SERIES["7. Canonical series_id<br/>&amp; exact decimal molar conversion"]
+    SERIES --> STORE["8. Append-Only Commit<br/>verbatim + coding + series row"]
 ```
 
-### Ключевые правила разрешения неоднозначностей (проверенные на реальных бланках):
+### Disambiguation Rules Validated Against Real-World Lab Reports
 
-1. **Согласование названия и аббревиатуры в скобках (`Глюкоза натощак (GLU)` vs `Глюкоза (HbA1c)`):**
-   Обе части разрешаются независимо. Если они указывают на одно и то же вещество — побеждает полное название. Если на два разных теста (`Глюкоза` и `Гликированный гемоглобин`) — движок **отказывается угадывать** и возвращает статус `needs_input` с обоими кандидатами для выбора пользователем.
-2. **Учёт момента взятия пробы (`натощак`, `через 2 часа после нагрузки`, `120 мин`, `trough`):**
-   Модификатор времени отделяется от названия вещества, ищется код-близнец LOINC именно с этой осью `TIME_ASPCT` / вызовом нагрузки. Если такого кода нет — возвращается честный отказ `timing`, а не код обычного случайного анализа (чтобы инсулин через 2 часа после глюкозы никогда не смешался на графике с тощаковым инсулином!).
-3. **Учёт биоматериала (`сыворотка`, `моча`, `цельная кровь`, `ликвор`):**
-   Единица измерения имеет право переключить **свойство** (массовую концентрацию `мг/дл` на молярную `ммоль/л`), но **никогда не имеет права молча менять биоматериал**. Например, `Альбумин 30 мг/сут` без указания мочи получит статус `axis_conflict`, чтобы суточная потеря белка с мочой не попала на график сывороточного альбумина крови.
-4. **Формула единого ключа временного ряда (`series_id`):**
-   - Для распознанных лабораторных и инструментальных показателей:
+1. **`Name (Abbreviation)` Seam Agreement (`Fasting Glucose (GLU)` vs `Glucose (HbA1c)`):**
+   Both halves resolve independently. If both identify the same analyte, the stem wins; if they name two distinct tests (`Glucose` vs `HbA1c`), the engine abstains with `needs_input` (`name:ambiguous`) and surfaces both candidate codes rather than guessing.
+2. **Draw-Timing Separation (`fasting`, `2h post-load`, `120 min`, `trough`):**
+   Timing modifiers split cleanly from the analyte stem and select the exact LOINC challenge/timing sibling. If no matching timed code exists, the resolver abstains (`reason_kind = timing`) rather than collapsing a 2-hour post-OGTT insulin onto a random/fasting insulin curve.
+3. **Specimen Guard (`serum`, `urine`, `whole blood`, `CSF`):**
+   A printed unit may switch the **property** axis (`mg/dL` mass concentration <-> `mmol/L` molar concentration), but **never** silently switches the specimen (`Albumin 30 mg/24h` without a urine qualifier abstains as `axis_conflict` instead of merging 24h urine albumin into serum albumin).
+4. **Canonical Series Key (`series_id`) Construction:**
+   - Coded lab & clinical measurements:
      `loinc:<COMPONENT>|<SYSTEM>|<TIME>|<SCALE>|dim(<PROPERTY>)`
-     где метод измерения схлопывается, а массовые и молярные свойства (`MCnc` и `SCnc`, `MRat` и `SRat`) приводятся к единой размерности (`QCnc`, `QRat`) и выравниваются через молярную массу вещества в базовую единицу профиля пользователя (`SI` для русского/чешского языков: `ммоль/л`, `г/л`, `кг`; `US` при запросе на американском английском).
-   - Для симптомов и состояний: `icpc3:<CODE>`.
-   - Для ещё не сопоставленных показателей: `local:<name_key>|<unit_ucum>`.
+     where `METHOD` rolls up and `MCnc` / `SCnc` fold to `QCnc`, unified numerically through `MolarMassBridge` (`decimal`) into the active locale's unit profile (`SI` for `ru` / `cs`, `US` for `en-US` when requested, `reference` default).
+   - Coded symptoms & conditions: `icpc3:<CODE>`.
+   - Uncoded measurements: `local:<name_key>|<unit_ucum>`.
 
 ---
 
-## 4. Схема зашифрованной базы пациента `medical.db` (Schema v3 `STRICT`)
+## 4. Per-User SQLCipher `medical.db` Schema v3 (`STRICT` DDL)
 
-Все таблицы создаются в режиме SQLite `STRICT` внутри персонального зашифрованного контейнера SQLCipher `users/{user_id}/medical.db` с обязательной привязкой к `patient_id` (UUIDv7).
+All tables enforce SQLite `STRICT` typing inside the per-account encrypted SQLCipher vault `users/{user_id}/medical.db`, partitioned by lowercase 36-char UUIDv7 `patient_id`.
 
-### 4.1 Импорт, неизменяемые наблюдения, кодирование и выбор источника за день
+### 4.1 Extractions, Append-Only Observations, Codings & Daily Source Election
 
 ```sql
--- 1. Зафиксированный результат извлечения из документа, сообщения или устройства
+-- 1. Frozen structured extraction provenance from a document, chat message, or device import
 CREATE TABLE IF NOT EXISTS extractions (
     extraction_id       TEXT    NOT NULL PRIMARY KEY CHECK (length(extraction_id) = 36),
     patient_id          TEXT    NOT NULL REFERENCES patients(patient_id) ON DELETE CASCADE,
     source_kind         TEXT    NOT NULL CHECK (source_kind IN ('document', 'journal_message', 'device_import', 'manual_correction')),
     source_document_id  TEXT    REFERENCES clinical_documents(document_id) ON DELETE SET NULL,
-    extractor_tag       TEXT    NOT NULL, -- например: 'rules:pdf-table@v2', 'vlm:gemini-4-carbon@v2', 'llm:journal@v2'
+    extractor_tag       TEXT    NOT NULL, -- e.g. 'rules:pdf-table@v2', 'vlm:gemini-4-carbon@v2', 'llm:journal@v2'
     review_state        TEXT    NOT NULL CHECK (review_state IN ('auto_verified', 'awaiting_user_confirmation', 'user_confirmed', 'rejected')),
-    report_date_local   TEXT,             -- YYYY-MM-DD (никогда не выдумывается как "сегодня", если на бланке нет даты)
+    report_date_local   TEXT,             -- YYYY-MM-DD (never fabricated as 'today' when absent from the report)
     date_source         TEXT    NOT NULL CHECK (date_source IN ('specimen_drawn', 'report_printed', 'user_supplied', 'message_timestamp', 'missing')),
     raw_draft_json      TEXT    NOT NULL CHECK (json_valid(raw_draft_json)),
     payload_sha256      TEXT    NOT NULL CHECK (length(payload_sha256) = 64),
@@ -104,7 +104,7 @@ CREATE TABLE IF NOT EXISTS extractions (
     UNIQUE (patient_id, source_kind, payload_sha256)
 ) STRICT;
 
--- 2. Единая неизменяемая (append-only) таблица всех наблюдений, измерений, симптомов и находок
+-- 2. Unified append-only observation store (measurements, symptoms, conditions, clinical findings, notes)
 CREATE TABLE IF NOT EXISTS observations (
     observation_id          TEXT    NOT NULL PRIMARY KEY CHECK (length(observation_id) = 36),
     patient_id              TEXT    NOT NULL REFERENCES patients(patient_id) ON DELETE CASCADE,
@@ -116,10 +116,10 @@ CREATE TABLE IF NOT EXISTS observations (
     panel_heading_text      TEXT    NOT NULL DEFAULT '',
     observed_at_utc         TEXT    NOT NULL,
     observed_end_utc        TEXT    NOT NULL,
-    local_date              TEXT    NOT NULL CHECK (length(local_date) = 10), -- YYYY-MM-DD, вычисляется один раз при записи
+    local_date              TEXT    NOT NULL CHECK (length(local_date) = 10), -- YYYY-MM-DD, computed once at write time
     timezone_id             TEXT    NOT NULL DEFAULT 'UTC',
     grain                   TEXT    NOT NULL DEFAULT 'instant' CHECK (grain IN ('instant', 'window', 'day')),
-    -- Дословные поля с бланка / сообщения (никогда не перезаписываются):
+    -- Verbatim printed fields (never overwritten):
     name_text               TEXT    NOT NULL,
     value_text              TEXT    NOT NULL DEFAULT '',
     unit_text               TEXT    NOT NULL DEFAULT '',
@@ -127,14 +127,14 @@ CREATE TABLE IF NOT EXISTS observations (
     printed_flag_text       TEXT    NOT NULL DEFAULT '',
     specimen_text           TEXT    NOT NULL DEFAULT '',
     source_facility_text    TEXT    NOT NULL DEFAULT '',
-    -- Типизированный и нормализованный слой (точная десятичная запись + число для SQL-индексов):
+    -- Typed & standardized layer (exact decimal string + indexed REAL mirror):
     name_key                TEXT    NOT NULL,
     value_kind              TEXT    NOT NULL CHECK (value_kind IN ('quantity', 'ordinal', 'nominal', 'narrative', 'absent')),
     comparator              TEXT    NOT NULL DEFAULT '' CHECK (comparator IN ('', '<', '<=', '>', '>=')),
-    value_decimal_text      TEXT,             -- точное представление decimal без потерь
-    value_num               REAL,             -- синхронное числовое поле для быстрых диапазонных выборок
+    value_decimal_text      TEXT,
+    value_num               REAL,
     unit_ucum               TEXT    NOT NULL DEFAULT '',
-    canonical_value_text    TEXT,             -- значение, переведённое в эталонную единицу ряда (например, ммоль/л)
+    canonical_value_text    TEXT,
     canonical_value_num     REAL,
     canonical_unit_ucum     TEXT    NOT NULL DEFAULT '',
     canonical_ref_low_num   REAL,
@@ -148,7 +148,7 @@ CREATE TABLE IF NOT EXISTS observations (
     created_at_utc          TEXT    NOT NULL
 ) STRICT;
 
--- 3. Текущая привязка наблюдения к коду словаря и единому временному ряду series_id
+-- 3. Active coding & canonical series_id projection (1:1 with observations)
 CREATE TABLE IF NOT EXISTS observation_codings (
     observation_id      TEXT    NOT NULL PRIMARY KEY REFERENCES observations(observation_id) ON DELETE CASCADE,
     patient_id          TEXT    NOT NULL REFERENCES patients(patient_id) ON DELETE CASCADE,
@@ -156,7 +156,7 @@ CREATE TABLE IF NOT EXISTS observation_codings (
     code_system         TEXT    NOT NULL DEFAULT '' CHECK (code_system IN ('', 'loinc', 'icpc3', 'local')),
     code_value          TEXT    NOT NULL DEFAULT '',
     display_name_en     TEXT    NOT NULL DEFAULT '',
-    series_id           TEXT    NOT NULL, -- например: 'loinc:cholesterol.in ldl|Ser/Plas|Pt|Qn|QCnc'
+    series_id           TEXT    NOT NULL, -- e.g. 'loinc:cholesterol.in ldl|Ser/Plas|Pt|Qn|QCnc'
     reason_kind         TEXT    NOT NULL DEFAULT '',
     reason_detail       TEXT    NOT NULL DEFAULT '',
     bundle_version      TEXT    NOT NULL,
@@ -167,7 +167,7 @@ CREATE TABLE IF NOT EXISTS observation_codings (
 CREATE INDEX IF NOT EXISTS ix_observation_codings_series
     ON observation_codings(patient_id, series_id);
 
--- 4. Подтверждённые пользователем синонимы ("всегда считать это название кодом X")
+-- 4. User-confirmed terminology aliases (re-codes matching uncoded rows non-destructively)
 CREATE TABLE IF NOT EXISTS user_coding_aliases (
     alias_id            TEXT    NOT NULL PRIMARY KEY CHECK (length(alias_id) = 36),
     patient_id          TEXT    NOT NULL REFERENCES patients(patient_id) ON DELETE CASCADE,
@@ -179,37 +179,36 @@ CREATE TABLE IF NOT EXISTS user_coding_aliases (
     UNIQUE (patient_id, name_key, unit_ucum)
 ) STRICT;
 
--- 5. Выбор главного значения за день (если в один день есть и ручной ввод, и часы, и лаборатория)
+-- 5. Deterministic daily source authority when multiple devices/entries report on the same local_date
 CREATE TABLE IF NOT EXISTS series_day_authorities (
     patient_id              TEXT    NOT NULL REFERENCES patients(patient_id) ON DELETE CASCADE,
     series_id               TEXT    NOT NULL,
     local_date              TEXT    NOT NULL,
     elected_observation_id  TEXT    NOT NULL REFERENCES observations(observation_id) ON DELETE CASCADE,
-    election_rule           TEXT    NOT NULL, -- лаборатория > прямое измерение прибора > ручной ввод > эхо профиля
+    election_rule           TEXT    NOT NULL, -- lab_verified > device_measurer > manual_entry > profile_echo
     updated_at_utc          TEXT    NOT NULL,
     PRIMARY KEY (patient_id, series_id, local_date)
 ) STRICT;
 ```
 
-### 4.2 Полноценная модель лекарств и добавок (отдельно от измерений)
+### 4.2 Dedicated Medication & Supplement Course Model
 
-Как доказано в архитектуре `Mirobody`, приём лекарства — это **процесс со своим жизненным циклом**, а не точечное измерение:
+Medications have schedules, starts, titrations, pauses, and stop reasons rather than point measurement values:
 
 ```sql
--- План и курсы терапии (старт -> изменение дозы -> пауза / отмена -> новый курс)
 CREATE TABLE IF NOT EXISTS medication_plans (
     plan_id                 TEXT    NOT NULL PRIMARY KEY CHECK (length(plan_id) = 36),
     patient_id              TEXT    NOT NULL REFERENCES patients(patient_id) ON DELETE CASCADE,
-    concept_key             TEXT    NOT NULL, -- 'rxnorm:<cui>' или 'text:<hash>' (кодированные и текстовые никогда не сливаются молча!)
+    concept_key             TEXT    NOT NULL, -- 'rxnorm:<cui>' or 'text:<hash>' (coded & text-only keys never silently auto-merge)
     display_name            TEXT    NOT NULL,
     canonical_generic_en    TEXT,
-    dose_amount_text        TEXT,             -- точный decimal, например '500'
+    dose_amount_text        TEXT,             -- exact decimal text, e.g. '500'
     dose_unit_ucum          TEXT,             -- 'mg', 'ug', '{tablet}', '{capsule}', '[IU]'
-    schedule_grammar_json   TEXT    NOT NULL CHECK (json_valid(schedule_grammar_json)), -- кратность, дни недели, связь с едой
+    schedule_grammar_json   TEXT    NOT NULL CHECK (json_valid(schedule_grammar_json)),
     lifecycle_status        TEXT    NOT NULL CHECK (lifecycle_status IN ('active', 'paused', 'stopped', 'completed')),
     started_date            TEXT    NOT NULL,
     ended_date              TEXT,
-    stop_reason             TEXT,             -- например: 'побочный эффект: миалгия', 'курс завершён'
+    stop_reason             TEXT,             -- e.g. 'adverse_effect: myalgia', 'course_completed'
     washout_window_hours    INTEGER NOT NULL DEFAULT 0,
     lab_interference_tags   TEXT    NOT NULL DEFAULT '[]' CHECK (json_valid(lab_interference_tags)),
     source_document_id      TEXT    REFERENCES clinical_documents(document_id) ON DELETE SET NULL,
@@ -217,7 +216,6 @@ CREATE TABLE IF NOT EXISTS medication_plans (
     updated_at_utc          TEXT    NOT NULL
 ) STRICT;
 
--- Фактические отметки приёма/пропуска (приверженность считается на лету от часов, а не хранится числом)
 CREATE TABLE IF NOT EXISTS medication_dose_events (
     dose_event_id           TEXT    NOT NULL PRIMARY KEY CHECK (length(dose_event_id) = 36),
     plan_id                 TEXT    NOT NULL REFERENCES medication_plans(plan_id) ON DELETE CASCADE,
@@ -230,9 +228,9 @@ CREATE TABLE IF NOT EXISTS medication_dose_events (
 ) STRICT;
 ```
 
-### 4.3 Временной граф клинических событий (`clinical_timeline_events`)
+### 4.3 Unified Temporal Event Graph (`clinical_timeline_events`)
 
-Чтобы агент мгновенно находил причинно-следственные связи во времени (подход *Mount Sinai, Nature Medicine 2026*), все значимые переходы агрегируются в единый индексированный граф событий пациента:
+To support cross-modal temporal correlation (*Mount Sinai, Nature Medicine 2026*), every clinically meaningful state transition projects into an indexed patient timeline:
 
 ```sql
 CREATE TABLE IF NOT EXISTS clinical_timeline_events (
@@ -251,11 +249,11 @@ CREATE TABLE IF NOT EXISTS clinical_timeline_events (
                                 'clinician_followup_plan',
                                 'training_load_spike_or_pain'
                             )),
-    series_or_concept_key   TEXT    NOT NULL, -- series_id, concept_key или icpc3 код
+    series_or_concept_key   TEXT    NOT NULL,
     polarity                TEXT    NOT NULL DEFAULT 'present' CHECK (polarity IN ('present', 'absent_negated', 'resolved')),
-    headline_scrubbed       TEXT    NOT NULL, -- краткое обезличенное описание факта
+    headline_scrubbed       TEXT    NOT NULL,
     structured_payload_json TEXT    NOT NULL DEFAULT '{}' CHECK (json_valid(structured_payload_json)),
-    source_rid              TEXT    NOT NULL, -- точная ссылка: 'obs:<id>', 'med:<id>', 'doc:<id>#p2', 'wset:<id>'
+    source_rid              TEXT    NOT NULL, -- exact citation handle: 'obs:<id>', 'med:<id>', 'doc:<id>#p2', 'wset:<id>'
     created_at_utc          TEXT    NOT NULL
 ) STRICT;
 
@@ -263,4 +261,5 @@ CREATE INDEX IF NOT EXISTS ix_timeline_events_patient_date
     ON clinical_timeline_events(patient_id, event_date DESC, event_kind);
 ```
 
-Благодаря этому индексу запрос *«покажи всё, что менялось у пациента за 90 дней до и 30 дней после скачка АЛТ или падения ферритина»* выполняется за **один индексированный SQL-запрос (< 2 мс)** без перебора сырых текстов документов.
+This index resolves questions such as *"what changed in medications, supplements, symptoms, or training load within 90 days before this ALT elevation?"* in a single `< 2 ms` indexed SQL query without full-text scanning.
+

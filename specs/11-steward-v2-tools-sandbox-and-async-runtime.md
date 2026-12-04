@@ -1,48 +1,48 @@
-# 11 — Клинический паспорт `Steward 2.0`, плоские инструменты, песочница расчётов `code_exec` и двухконтурный асинхронный движок
+# 11 — `Steward 2.0` Clinical Passport, Flat Query Tools, `code_exec` Sandbox & Two-Loop Async Engine
 
-- **ID документа:** `SPEC-11`
-- **Статус:** Архитектурная спецификация поколения v2
-- **Целевые сборки:** `AiMedical.Domain`, `AiMedical.Harness`, `AiMedical.Storage`, `AiMedical.Bot.Host`
-- **Источники дизайна:** *TRACE (arXiv:2602.12833, 2026)*, *MemBook (EMNLP 2026)*, *Google AMIE (Nature, 2026)*, `thetahealth/mirobody` (`docs/answers.md`, `agent/js_sandbox.py`)
+- **Document ID:** `SPEC-11`
+- **Status:** Target v2 Architecture Specification
+- **Target Assemblies:** `AiMedical.Domain`, `AiMedical.Harness`, `AiMedical.Storage`, `AiMedical.Bot.Host`
+- **Design Lineage:** *TRACE (arXiv:2602.12833, 2026)*, *MemBook (EMNLP 2026)*, *Google AMIE (Nature, 2026)*, `thetahealth/mirobody` (`docs/answers.md`, `agent/js_sandbox.py`)
 
 ---
 
-## Часть А. `Steward 2.0` — перестраиваемый клинический паспорт без «отравления памяти»
+## Part A. `Steward 2.0` — Recomputable Clinical Passport Without Memory Poisoning
 
-### 1. Проблема классических сжимаемых саммари и наше решение
+### 1. Why Recursive Agent Summaries Fail in Medicine — and Our Primary-Source Law
 
-В наивных агентских архитектурах агент-хранитель переписывает текстовую сводку пациента поверх старой сводки. В медицине это приводит к катастрофе: одна случайная ошибка модели или пропущенная частица «не» («аллергии на пенициллин нет» -> «аллергия на пенициллин») цементируется в памяти навсегда, а старые пограничные анализы безвозвратно выбрасываются.
+In naive agent memory designs, a steward rewrites a free-text patient summary on top of its previous summary. In clinical settings, a single hallucination or inverted negation (*"no penicillin allergy"* -> *"penicillin allergy"*) calcifies permanently across future turns while older borderline baselines are discarded forever.
 
-В `ai-medical` v2 действует **Закон неизменяемости первоисточников**:
-- Единственный источник правды — таблицы `observations`, `medication_plans`, `clinical_timeline_events` и `clinical_documents` в `medical.db`.
-- **`Steward 2.0` — это не память, а версионированная, проверяемая витрина (кэш-проекция)** объёмом до `1 200–1 500` токенов, которая **всегда пересобирается от первичных данных и детерминированной статистики**, а не пересказывает свой прошлый текст.
+`ai-medical` v2 enforces the **Primary-Source Immutability Law**:
+- The sole source of truth is the append-only primary tables (`observations`, `medication_plans`, `clinical_timeline_events`, `clinical_documents`) in `medical.db`.
+- **`Steward 2.0` is not mutable memory — it is a versioned, disposable read projection (`<= 1,500` tokens)** recomputed strictly from primary records and deterministic longitudinal statistics, **never** from its own prior text.
 
-### 2. Когда и как пересобирается паспорт `Steward 2.0`
+### 2. Rebuild Triggers & Verification Pipeline
 
-Пересборка запускается автоматически в фоне (в Контуре 2) только тогда, когда изменились первичные данные пациента:
-- подтверждён и сохранён новый документ / бланк анализов;
-- добавлено, изменено или отменено лекарство / добавка;
-- записан новый симптом, диагноз, аллергия или существенное изменение антропометрии.
+`Steward 2.0` rebuilds asynchronously in Loop 2 only when underlying primary data changes:
+- a newly verified clinical document or lab report commits;
+- a medication or supplement plan starts, changes dose, pauses, or stops;
+- a new symptom, condition, allergy, or anthropometric reading is recorded.
 
-Если новых данных с момента прошлой сборки нет — врач-агент мгновенно берёт готовый проверенный снимок за **0 мс и 0 лишних вызовов модели**.
+When no primary table has changed since `source_watermark_sha256`, clinical turns read the verified snapshot in **0 ms with zero extra LLM calls**.
 
 ```mermaid
 flowchart LR
-    TRIG(["Новые проверенные данные в medical.db"]) --> DET_PACK["1. Детерминированный сбор фактов (C#):<br/>- все ряды с выходом за норму, prRI или порог RCV<br/>- сводка stats по остальным рядам<br/>- активные и недавно отменённые лекарства<br/>- события временного графа и контрольные рекомендации"]
-    DET_PACK --> LLM_STEW["2. Агент Steward 2.0 (структурированный JSON):<br/>группирует клиническую картину по системам органов,<br/>НЕ имея доступа к тексту прошлого снимка"]
-    LLM_STEW --> GATE["3. Детерминированный фильтр StewardIntegrityGate:<br/>- у каждого пункта есть реальный первичный rid?<br/>- все числа совпадают с базой?<br/>- полярность отрицаний (present vs negated) не перевёрнута?"]
-    GATE -- "Пройдено" --> SAVE_SNAP[("Сохранение новой версии в<br/>patient_clinical_state_snapshots")]
-    GATE -- "Найдена ошибка в пункте" --> STRIP_OR_RETRY["Удаление неподтверждённого пункта / 1 точечная пересборка"] --> SAVE_SNAP
+    TRIG(["New verified primary data in medical.db"]) --> DET_PACK["1. Deterministic Fact Pack (C#):<br/>- all series with abnormal, prRI, or RCV drift<br/>- compact stats for stable series<br/>- active &amp; recently stopped medications<br/>- timeline events &amp; open follow-up items"]
+    DET_PACK --> LLM_STEW["2. Steward 2.0 Compiler (closed JSON schema):<br/>organizes clinical picture by organ system<br/>WITHOUT seeing prior snapshot prose"]
+    LLM_STEW --> GATE["3. Deterministic StewardIntegrityGate:<br/>- every item cites valid primary source_rids?<br/>- every numeric figure matches DB rows?<br/>- assertion polarity (present vs absent_negated) preserved?"]
+    GATE -- "Verified" --> SAVE_SNAP[("Persist new version in<br/>patient_clinical_state_snapshots")]
+    GATE -- "Defect detected" --> STRIP_OR_RETRY["Strip unverified item / 1 bounded repair"] --> SAVE_SNAP
 ```
 
-### 3. Структура клинического паспорта и таблица хранения
+### 3. Snapshot Storage Schema & Typed Contract
 
 ```sql
 CREATE TABLE IF NOT EXISTS patient_clinical_state_snapshots (
     snapshot_id             TEXT    NOT NULL PRIMARY KEY CHECK (length(snapshot_id) = 36),
     patient_id              TEXT    NOT NULL REFERENCES patients(patient_id) ON DELETE CASCADE,
     version_number          INTEGER NOT NULL CHECK (version_number >= 1),
-    source_watermark_sha256 TEXT    NOT NULL CHECK (length(source_watermark_sha256) = 64), -- хэш состояния входных таблиц
+    source_watermark_sha256 TEXT    NOT NULL CHECK (length(source_watermark_sha256) = 64),
     snapshot_json           TEXT    NOT NULL CHECK (json_valid(snapshot_json)),
     is_current              INTEGER NOT NULL DEFAULT 1 CHECK (is_current IN (0, 1)),
     created_at_utc          TEXT    NOT NULL,
@@ -50,88 +50,88 @@ CREATE TABLE IF NOT EXISTS patient_clinical_state_snapshots (
 ) STRICT;
 ```
 
-Содержимое `snapshot_json` строго типизировано (`StewardClinicalPassportDto`):
-1. **Демография, режим безопасности и жёсткие противопоказания / аллергии** (со ссылками `source_rids` и флагом полярности).
-2. **Активные клинические проблемы и синдромы** (с датой начала, динамикой `улучшение | стабильно | ухудшение` и массивом подтверждающих `source_rids`).
-3. **Ключевые лабораторные траектории, требующие внимания** — все маркеры с выходом за референс, выходом за личный коридор `prRI` или значимым сдвигом `RCV` (текущее значение, личный `Setpoint`, наклон тренда, дата последней сдачи, `rid`).
-4. **Текущая терапия, недавние отмены и ответ биомаркеров на лечение** (включая предупреждения о лабораторных интерференциях, например приём биотина).
-5. **Открытые контрольные точки** (какие анализы или обследования рекомендовано пересдать и к какой дате, либо каких базовых данных не хватает).
-6. **Дистиллированный профиль ограничений для Персонального тренера** (ортопедические ограничения, сердечно-сосудистые и гликемические флаги — **без сырых цифр анализов и текстов выписок**, сохраняя строгую изоляцию `ITrainerPatientScope`).
+`snapshot_json` deserializes to `StewardClinicalPassportDto`:
+1. **Demographics, Clinical Mode & Verified Allergies / Contraindications** (each carrying `source_rids` and explicit polarity).
+2. **Active Problems & Syndromes** (onset date, trajectory `improving | stable | worsening`, and `source_rids`).
+3. **Priority Biomarker Trajectories** — every series flagged out-of-range, outside personal `prRI`, or exceeding `RCV` (latest value, personal `Setpoint`, `Theil-Sen` slope, specimen date, `rid`).
+4. **Active Regimens, Recent Discontinuations & Biomarker Treatment Response** (including active assay-interference washout alerts such as Biotin).
+5. **Open Follow-Up Checkpoints** (clinician-recommended repeat tests, target dates, or missing baseline demographics).
+6. **Distilled Read-Only Trainer Safety Projection** (orthopedic, cardiovascular, and glycemic exercise constraints — **containing zero raw lab values or clinical prose**, preserving strict `ITrainerPatientScope` isolation).
 
 ---
 
-## Часть Б. Плоские аналитические инструменты и вычислительная песочница `code_exec`
+## Part B. Flat Closed-Schema Query Tools & Sandboxed `code_exec`
 
-Вместо выгрузки «последних 100 строк» в промпт врач-агент получает компактный паспорт `Steward 2.0` + **четыре плоских закрытых инструмента чтения карты** и **вычислительную песочницу `code_exec`** (по образцу `Mirobody`, где слияние поиска и чтения в один инструмент убрало лишние пустые перегоны модели и зацикливания).
+Instead of dumping raw rows into every prompt, clinical specialists receive the compact `Steward 2.0` passport plus **four flat closed-schema record tools** and the **`code_exec` deterministic sandbox** (adopting `Mirobody`'s proven design that merges discovery and retrieval into one grammar to prevent empty-query model loops).
 
-### 1. Четыре плоских инструмента работы с медицинской картой
+### 1. Four Patient-Pinned Record Query Tools
 
-Инструменты автоматически привязаны к текущему `patient_id` на уровне замыкания C# (в параметрах нет `userId` или `patientId` — модель физически не может запросить чужую карту). Если у пациента пока 0 записей соответствующего класса (например, нет лекарств), инструмент скрывается из списка доступных на этот ход.
+Every tool is closure-pinned to the active `patient_id` in C# (zero `userId` or `patientId` parameters exist on the schema). Data-gated registration hides any tool whose underlying domain currently holds zero rows for that patient.
 
-| Инструмент | Параметры (плоская закрытая схема `additionalProperties: false`) | Как работает и что возвращает |
+| Tool | Closed Schema Parameters (`additionalProperties: false`) | Behavior & Return Envelope |
 | :--- | :--- | :--- |
-| **`query_health_indicators`** | `keywords` (массив строк поиска), `indicators` (точные `series_id`), `start` (`YYYY-MM-DD`), `end` (`YYYY-MM-DD`), `view` (`catalogue \| latest \| raw \| day \| week \| month \| stats \| trend \| longitudinal`) | **Единое окно для всех анализов, измерений и симптомов.** Если вызван без `keywords`/`indicators` — не падает с ошибкой, а возвращает **полный каталог** всех имеющихся у пациента рядов (название, число точек, даты первой и последней сдачи) с подсказкой следующего шага. Режим `stats` даёт `count / min / max / avg / median / first / last / change`; режим `longitudinal` — личный `Setpoint`, `prRI`, `RCV`-сдвиги и наклон Тейла–Сена; `raw` и бакеты ограничены сверху (50 / 92 точки на показатель) с явным предупреждением **`cut` в первой строке ответа**, чтобы модель никогда не путала обрезку окна с отсутствием старых данных. Каждая строка несёт уникальный идентификатор цитирования `rid` и ссылку на документ/страницу. |
-| **`query_medications`** | `view` (`plan \| log \| history`), `keywords`, `start`, `end` | `plan` — активные схемы приёма в указанном окне; `history` — вся хронология стартов, смен дозировок и причин отмены (идеально для вопросов «что я пил весной и когда бросил»); `log` — фактические отметки приёма за окно. |
-| **`query_temporal_events`** | `anchor_series_or_event`, `start`, `end`, `window_days` (по умолчанию `90`), `event_kinds` | Запрос к временному графу `clinical_timeline_events`: мгновенно находит все старты/отмены препаратов, симптомы, диагнозы и скачки тренировочной нагрузки в окрестности выбранного события или сдвига анализа. |
-| **`query_clinical_documents`** | `keywords`, `document_ids`, `start`, `end` | Возвращает обезличенные фрагменты нарративных заключений, протоколов УЗИ/МРТ/консультаций с точной ссылкой `doc:<id>#p<страница>`. |
+| **`query_health_indicators`** | `keywords` (`string[]`), `indicators` (exact `series_id[]`), `start` (`YYYY-MM-DD`), `end` (`YYYY-MM-DD`), `view` (`catalogue \| latest \| raw \| day \| week \| month \| stats \| trend \| longitudinal`) | **Single entry point for all labs, vitals, and symptoms.** Calling with empty `keywords` and `indicators` never errors — it returns the patient's **series catalogue** (display label, point count, first/last date) with `next_steps = use_indicators`. `stats` returns `count / min / max / avg / median / first / last / change`; `longitudinal` returns personal `Setpoint`, `prRI`, `RCV` shifts, and `Theil-Sen` slope; `raw` and bucket views cap rows (`50` / `92` per series) with a **top-of-output `cut` banner** so models never mistake truncation for missing history. Every row carries a citation `rid` and document/page provenance. |
+| **`query_medications`** | `view` (`plan \| log \| history`), `keywords`, `start`, `end` | `plan` returns regimens active during the window; `history` returns full start, titration, and stop-reason chronology; `log` returns recorded dose events. |
+| **`query_temporal_events`** | `anchor_series_or_event`, `start`, `end`, `window_days` (default `90`), `event_kinds` | Queries `clinical_timeline_events` to surface all medication changes, symptoms, diagnoses, and training load spikes surrounding an anchor event or biomarker shift. |
+| **`query_clinical_documents`** | `keywords`, `document_ids`, `start`, `end` | Returns PII-scrubbed narrative report excerpts (imaging, pathology, specialist consultations) cited to `doc:<id>#p<page>`. |
 
-### 2. Детерминированная вычислительная песочница `code_exec` в .NET 10
+### 2. In-Process Deterministic `code_exec` Calculation Sandbox (`.NET 10`)
 
-Когда для ответа нужен нестандартный расчёт по данным пациента (например: *«посчитай среднее пульсовое давление по утрам против вечеров за 3 месяца»*, *«найди корреляцию между недельным тоннажем приседаний и уровнем КФК»*, *«сравни средний уровень глюкозы за 45 дней до и через 45 дней после смены дозы»*):
+Whenever a question requires custom arithmetic over queried records (for example: *"compare morning vs evening pulse pressure over 90 days"*, *"correlate weekly squat tonnage with CK levels"*, or *"compute mean fasting glucose 45 days before vs 45 days after dose titration"*):
 
-1. Модель вызывает инструмент `code_exec(code)`, передавая короткий скрипт на стандартном JavaScript (ECMAScript).
-2. **Внутрь скрипта автоматически подставляются глобальные объекты `data` и `results`** — точные числовые строки из успешных вызовов `query_health_indicators` / `query_medications` / дневника тренировок текущего хода (вместе с их `rid`). Модели не нужно перепечатывать числа из таблицы руками!
-3. **Изоляция без Docker и внешних процессов:** скрипт исполняется внутри процесса .NET управляемым движком `Jint` в режиме жёсткой клетки:
-   - `DisableClr()` — нулевой доступ к классам .NET, рефлексии, файлам, сети, переменным окружения и системным часам;
-   - лимит оперативной памяти на один вызов: **`64 МБ`**;
-   - лимит числа инструкций AST: **`100 000` шагов**;
-   - жёсткий таймаут процессора: **`5 секунд`**;
-   - автоматическая обёртка `(() => { ... })()`, если модель написала `return` на верхнем уровне (частый паттерн моделей, выявленный в бенчмарках `Mirobody`).
-4. Песочница возвращает вычисленный результат вместе со списком исходных `source_rids`, который записывается в журнал доказательств текущего хода для последующей проверки второй моделью (`ClinicalEntailmentGate` / `PersonalTrainerSafetyGate`). Если предварительный запрос данных вернул 0 строк, `code_exec` отказывает в расчёте, не позволяя подставлять нули или выдуманные константы.
+1. The model calls `code_exec(code)` with standard ECMAScript/JavaScript.
+2. **Automatic Grounded Data Injection:** `data` and `results` globals are populated directly from successful query tool calls in the current turn (keyed by `rid`), so the model never re-types numbers from display tables.
+3. **Zero-Process, Zero-IO Managed Isolation:** Executed in-process via a hardened `Jint` engine instance created fresh per call:
+   - `DisableClr()` — zero access to `.NET` types, reflection, filesystem, network sockets, environment variables, or ambient clocks;
+   - **64 MiB** hard memory allocation ceiling;
+   - **100,000** AST statement execution cap;
+   - **5-second** wall-clock deadline;
+   - automatic `(() => { ... })()` retry wrapper when a model emits top-level `return`.
+4. Computed outputs inherit the input `source_rids` into the turn ledger so `ClinicalEntailmentGate` and `PersonalTrainerSafetyGate` verify provenance end-to-end. If no queried rows exist in the current turn, `code_exec` refuses execution rather than allowing fabricated constants.
 
 ---
 
-## Часть В. Двухконтурный асинхронный движок и устранение утренних сбоев сервера
+## Part C. Two-Loop Asynchronous Durable Runtime & Production Incident Fixes
 
-### 1. Разбор двух реальных сбоев с боевого сервера (`2026-12-04`)
+### 1. Root-Cause Remediation for `2026-12-04` Production Failures
 
-По журналам `journalctl -u aimed-bot.service` зафиксированы две проблемы, которые полностью закрываются этой спецификацией:
+Inspection of `journalctl -u aimed-bot.service` identified two production defects resolved permanently by this architecture:
 
-1. **Падение Персонального тренера по таймауту (`07:38:45` — `TimeoutException: SendAndWaitAsync timed out after 00:02:00`):**
-   - *Причина:* тренер запускался с пустым контекстом (кроме активной цели) и внутри одного жёсткого 120-секундного вызова должен был последовательно дёрнуть чтение медицинских ограничений, аналитику дневника, внешний поиск, возможную 5-этапную консультацию врача и сгенерировать большой JSON тренировочной программы.
-   - *Решение в v2:*
-     а) **Детерминированная предзагрузка для тренера** (как у врача): сводка `TrainingDiaryAnalysisDto`, активная цель и read-only снимок медицинских ограничений из `Steward 2.0` подгружаются за 5 мс **до старта модели** прямо в промпт — убирается 2–3 лишних сетевых раунда вызова инструментов;
-     б) перевод длительных задач на **асинхронный пошаговый конвейер с чекпоинтами** (ниже), где каждый отдельный шаг имеет собственный разумный бюджет времени, а пользователь не отваливается по общему таймауту.
-2. **Необработанное исключение при остановке службы (`07:27:33` — `ObjectDisposedException: Linked1CancellationTokenSource` в `ManagedBotHostManager.DisposeAsync`):**
-   - *Причина:* при завершении хоста .NET метод `DisposeAsync()` вызывается повторно через синхронный `Host.Dispose()` после `Host.DisposeAsync()`, а также связывает внутренний `_shutdownCts` с уже освобождённым токеном `BackgroundService`.
-   - *Решение:* атомарный флаг идемпотентности `if (Interlocked.Exchange(ref _disposed, 1) != 0) return;` в `ManagedBotHostManager.DisposeAsync()`, собственный независимый `CancellationTokenSource` жизненного цикла воркеров и корректный `await using` хоста в `BotHostCommandLine`.
+1. **Personal Trainer 2-Minute Timeout (`07:38:45` — `TimeoutException: SendAndWaitAsync timed out after 00:02:00`):**
+   - *Root Cause:* `PersonalTrainerCoach` started with an empty prompt context (aside from the active goal) and had to chain sequential tool round-trips (medical constraints, diary analytics, sports-medicine search, optional 5-stage physician consultation) plus generate a full routine JSON inside one rigid 120-second `SendAndWaitAsync` window.
+   - *Fix in v2:*
+     (a) **Upfront Deterministic Trainer Hydration:** pre-inject `TrainingDiaryAnalysisDto`, active goal, and the distilled read-only safety profile from `Steward 2.0` into the initial coach prompt (`~5 ms`), eliminating 2–3 sequential LLM tool round-trips;
+     (b) **Checkpointed Asynchronous Execution** (below), replacing the brittle single-call timeout with per-stage budgets and live progress updates.
+2. **Service Shutdown Exception (`07:27:33` — `ObjectDisposedException: Linked1CancellationTokenSource` in `ManagedBotHostManager.DisposeAsync`):**
+   - *Root Cause:* Host teardown invoked `DisposeAsync()` more than once across `Host.DisposeAsync()` and synchronous `Host.Dispose()` while `_shutdownCts` was linked to an already-disposed `BackgroundService` stopping token.
+   - *Fix:* Atomic idempotency guard (`if (Interlocked.Exchange(ref _disposed, 1) != 0) return;`), an independent manager-owned worker `CancellationTokenSource`, and clean single `await using` disposal in `BotHostCommandLine`.
 
-### 2. Архитектура двух контуров (по принципу Google AMIE: Dialogue Loop + Management Loop)
+### 2. AMIE-Style Two-Loop Execution Topology (Dialogue Loop + Durable Management Loop)
 
 ```mermaid
 sequenceDiagram
-    actor User as Пользователь в Telegram
-    participant Fast as Контур 1: Быстрый приём (до 1-2 с)
+    actor User as Telegram User
+    participant Fast as Loop 1: Fast Ingress (under 2s)
     participant DB as SQLCipher: background_jobs
-    participant Worker as Контур 2: Фоновый исполнитель
-    participant LLM as Copilot / Модели ИИ
+    participant Worker as Loop 2: DurableJobProcessor
+    participant LLM as Copilot / Model Backends
 
-    User->>Fast: Incoming message (сложный вопрос / скан / запрос плана тренировок)
-    Fast->>Fast: Проверка доступа, дедупликация, привязка к пациенту
+    User->>Fast: Incoming message (complex question / scan / training program request)
+    Fast->>Fast: Allowlist check, dedup & patient scope binding
     Fast->>DB: INSERT background_jobs (status = 'queued', payload)
-    Fast->>User: Живая карточка статуса / потоковый черновик + кнопка [Стоп]
-    Note over Fast,User: Очередь чата свободна! Нажатие [Стоп] или быстрая команда сработают мгновенно
+    Fast->>User: Streaming draft / live progress card + [Stop] button
+    Note over Fast,User: Chat ingress gate is released immediately! [Stop] taps &amp; quick commands run with zero head-of-line blocking
 
-    Worker->>DB: Забирает задачу (status = 'running', stage = 'triage')
-    Worker->>LLM: Шаг 1 (сохраняет чекпоинт результата в БД)
-    Worker->>User: Обновляет текст прогресса ("анализирую динамику показателей...")
-    Worker->>LLM: Шаг 2..N (при необходимости ждёт ответ пользователя в 'awaiting_input')
-    Worker->>LLM: Проверка второй моделью (Safety / Entailment Gate)
-    Worker->>DB: status = 'completed'
-    Worker->>User: Доставляет финальный форматированный ответ + PNG-графики
+    Worker->>DB: Claim job (status = 'running', stage = 'triage')
+    Worker->>LLM: Execute Stage 1 &amp; persist checkpoint_json
+    Worker->>User: Update live stage draft ("analyzing longitudinal biomarker trends...")
+    Worker->>LLM: Execute Stages 2..N (pauses in 'awaiting_user_input' if clarification needed)
+    Worker->>LLM: Cross-model Safety / Entailment Verification Gate
+    Worker->>DB: Mark status = 'completed'
+    Worker->>User: Deliver verified Rich Message + in-memory PNG trend charts
 ```
 
-### 3. Таблица устойчивых фоновых задач (`background_jobs`)
+### 3. Durable Background Job Schema (`background_jobs`)
 
 ```sql
 CREATE TABLE IF NOT EXISTS background_jobs (
@@ -168,7 +168,8 @@ CREATE INDEX IF NOT EXISTS ix_background_jobs_active
     WHERE job_status IN ('queued', 'running', 'awaiting_user_input');
 ```
 
-### Ключевые гарантии асинхронного контура:
-1. **Никаких потерянных запросов при перезапуске или обновлении сервера:** если служба `aimed-bot.service` перезапустилась посередине разбора 10-страничного документа или консультации, после старта `DurableJobProcessor` подхватывает незавершённую задачу с последнего сохранённого чекпоинта `checkpoint_json` и доводит ответ до конца.
-2. **Мгновенная реакция на кнопку «Стоп» и уточняющие вопросы:** поскольку фоновая задача не держит входной замок чата, нажатие кнопки `[Стоп]` или ответ на уточняющий вопрос обрабатываются Контуром 1 за доли секунды.
-3. **Коалесценция фоновых пересборок `Steward 2.0`:** если пользователь загрузил подряд 4 PDF-файла за минуту, очередь схлопывает дублирующиеся задачи `steward_rebuild` для одного `patient_id` в одну финальную пересборку после последнего файла.
+### Operational Guarantees:
+1. **Crash & Restart Resume:** If `aimed-bot.service` restarts mid-ingestion or mid-consultation, `DurableJobProcessor` resumes incomplete jobs from their last persisted `checkpoint_json` stage rather than dropping the user's request.
+2. **Zero Head-of-Line Blocking on `Stop` or Clarifications:** Because long-running reasoning runs outside the synchronous ingress lock, tapping `[Stop]` or answering a clarifying prompt resolves in milliseconds.
+3. **Debounced `Steward 2.0` Coalescing:** Uploading 4 lab PDFs back-to-back coalesces pending `steward_rebuild` jobs for the same `patient_id` into one clean pass after the final commit.
+

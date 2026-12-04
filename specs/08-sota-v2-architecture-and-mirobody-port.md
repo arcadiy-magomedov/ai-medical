@@ -1,136 +1,136 @@
-# 08 — Архитектура поколения v2 (State-of-the-Art): портирование ядра Mirobody на C# и научный фундамент
+# 08 — Next-Generation Longitudinal Architecture (v2): Mirobody C# Port & SOTA Foundations
 
-- **ID документа:** `SPEC-08`
-- **Статус:** Архитектурная спецификация поколения v2 (RFC / Approved Target)
-- **Целевая платформа:** `.NET 10` (`net10.0`), SQLCipher 4 (`STRICT`), `Microsoft.Copilot.SDK` v2
-- **Связанные спецификации v2:**
-  - [`08-sota-v2-architecture-and-mirobody-port.md`](./08-sota-v2-architecture-and-mirobody-port.md) — общая архитектура, карта переноса `Mirobody` в C#, научная база, отказ от Telegram `CloudStorage` и зашифрованный облачный бэкап.
-  - [`09-terminology-series-and-temporal-data-model.md`](./09-terminology-series-and-temporal-data-model.md) — офлайн-движок стандартизации (LOINC 2.83 / UCUM 2.2 / ICPC-3 / молярные мосты), единые ряды `series_id`, неизменяемая модель наблюдений (`medical.db` v3) и временной граф событий.
-  - [`10-multimodal-ingestion-and-longitudinal-dynamics.md`](./10-multimodal-ingestion-and-longitudinal-dynamics.md) — гибридный разбор PDF/сканов/фото (правила + Vision-LLM) с подтверждением в Telegram, разбор свободных записей с отрицаниями и математика персональной динамики (`Setpoint`, `prRI`, `RCV`, `Theil-Sen slope`).
-  - [`11-steward-v2-tools-sandbox-and-async-runtime.md`](./11-steward-v2-tools-sandbox-and-async-runtime.md) — перестраиваемый клинический паспорт `Steward 2.0` с защитой от галлюцинаций, плоские аналитические инструменты, изолированная песочница расчётов `code_exec` и двухконтурный асинхронный движок фоновых задач.
-  - [`12-sota-v2-roadmap-and-migration-plan.md`](./12-sota-v2-roadmap-and-migration-plan.md) — поэтапный план реализации, миграция данных `v2 -> v3` без потерь и количественные бенчмарки качества.
-
----
-
-## 1. Зачем нужна архитектура v2: главные проблемы текущей версии (v0.1.4)
-
-Анализ работы текущей системы и современных публикаций (2024–2026) выявил пять фундаментальных ограничений поколения v1 (`v0.1.0`–`v0.1.4`):
-
-1. **Наивная подгрузка «последних 100 строк» вместо анализа в динамике.**
-   При каждом вопросе в промпт выгружается плоский список последних 100 записей анализов и 10 выписок. Ранняя история вытесняется, модель страдает от эффекта *lost-in-the-middle*, а показатели из разных лабораторий в разных единицах (`ммоль/л` и `мг/дл`) не склеиваются в единую траекторию.
-2. **Слепота к индивидуальной норме человека.**
-   Показатель оценивается только по широкой популяционной вилке на бланке лаборатории. Если у конкретного человека гемоглобин годами держался на уровне `154 г/л` и плавно упал до `133 г/л`, бланк пишет «Норма», хотя с точки зрения физиологии это выраженный патологический сдвиг.
-3. **Потеря сканов, фотографий и неструктурированных фактов из текста выписок.**
-   Текущий локальный парсер читает только цифровые PDF с текстовым слоем. Фотографии бланков с телефона, бумажные сканы и 42% важных клинических данных, записанных свободным текстом в заключении врача (диагнозы, схемы терапии, причины отмены препаратов), не превращаются в структурированные события на временной шкале.
-4. **Синхронное ожидание ответа и падения по таймауту.**
-   Весь многоступенчатый цикл рассуждения (включая вызов инструментов и консультации между специалистами) зажат в один синхронный вызов с жёстким окном ожидания, из-за чего сложные запросы к Персональному тренеру или врачу обрываются по 2-минутному таймауту.
-5. **Отсутствие точной вычислительной песочницы по произвольным выборкам.**
-   Каждое нестандартное сравнение («сравни средний сахар за 60 дней до начала метформина и через 60 дней после») требует заранее написанного C#-калькулятора, иначе модель пытается считать в уме или отказывается.
+- **Document ID:** `SPEC-08`
+- **Status:** Target v2 Architecture Specification (RFC / Approved Target)
+- **Target Runtime:** `.NET 10` (`net10.0`), SQLCipher 4 (`STRICT`), `Microsoft.Copilot.SDK` v2
+- **Companion v2 Specifications:**
+  - [`08-sota-v2-architecture-and-mirobody-port.md`](./08-sota-v2-architecture-and-mirobody-port.md) — Master v2 architecture, `Mirobody` C# extraction blueprint, peer-reviewed literature foundations, Telegram `CloudStorage` rejection, and Zero-Knowledge off-host backup.
+  - [`09-terminology-series-and-temporal-data-model.md`](./09-terminology-series-and-temporal-data-model.md) — Offline standardization engine (`LOINC 2.83` / `UCUM 2.2` / `ICPC-3` / molar-mass bridges), unified `series_id` streams, append-only `medical.db` Schema v3 `STRICT`, and Temporal Event Graph.
+  - [`10-multimodal-ingestion-and-longitudinal-dynamics.md`](./10-multimodal-ingestion-and-longitudinal-dynamics.md) — Hybrid born-digital + Vision-LLM page/prose ingestion with Telegram confirmation cards, negation-aware journal parser, and personalized longitudinal math (`Setpoint`, `prRI`, `RCV`, `Theil-Sen` slope).
+  - [`11-steward-v2-tools-sandbox-and-async-runtime.md`](./11-steward-v2-tools-sandbox-and-async-runtime.md) — Hallucination-resistant recomputable `Steward 2.0` clinical passport, flat closed-schema query tools, sandboxed `code_exec` evaluator, and AMIE two-loop durable async job engine.
+  - [`12-sota-v2-roadmap-and-migration-plan.md`](./12-sota-v2-roadmap-and-migration-plan.md) — Six-wave implementation roadmap, lossless `Schema v2 -> v3` vault migration, and quantitative evaluation gates.
 
 ---
 
-## 2. Почему `Mirobody` нельзя встроить как готовый сервис, и что именно мы переносим на C#
+## 1. Motivation: Core Architectural Limitations in v1 (`v0.1.0`–`v0.1.4`)
 
-### 2.1 Почему нельзя встроить `thetahealth/mirobody` напрямую
+Production telemetry and recent medical AI literature (2024–2026) expose five structural limitations in the v1 baseline:
 
-Аудит исходного кода `thetahealth/mirobody` показал, что его запуск рядом или внутри `ai-medical` разрушит ключевые свойства безопасности и простоты эксплуатации:
+1. **Naive "Last 100 Rows" Context Dumping Instead of Longitudinal Reasoning.**
+   Every clinical turn injects up to 100 recent lab rows and 10 document excerpts directly into the prompt. Older baselines drop out, long prompts suffer from *lost-in-the-middle* degradation, and identical analytes reported in different units across clinics (`mmol/L` vs `mg/dL`) fail to merge into a single longitudinal curve.
+2. **Blindness to Patient-Specific Homeostatic Baselines.**
+   Values are evaluated solely against broad population reference intervals printed on lab slips. A patient whose steady hemoglobin drops from `154 g/L` to `133 g/L` is marked "Normal" on paper despite a clinically significant personal decline.
+3. **Blindness to Scans, Photos, and Unstructured Clinical Prose.**
+   The v1 deterministic extractor reads digital PDF text layers only. Smartphone photos, paper scans, and the ~42% of actionable clinical facts embedded in free-text physician notes (diagnoses, drug starts/titrations/discontinuations, follow-up intervals) never enter structured timelines.
+4. **Brittle Synchronous Turn Timeouts.**
+   Multi-stage reasoning, sequential tool calls, and cross-persona consultations execute inside a single synchronous wall-clock budget, causing complex Personal Trainer or clinical turns to fail with 2-minute `TimeoutException` cliffs.
+5. **Lack of an Ad-Hoc Deterministic Calculation Sandbox.**
+   Any longitudinal comparison not anticipated by a hardcoded C# method (for example, *"compare mean fasting glucose 60 days before vs 60 days after starting metformin"*) cannot be computed deterministically over queried rows.
 
-- **Тяжёлый внешний стек:** `Mirobody` написан на Python 3.12 (`FastAPI` + `numpy` + `deepagents` + `wasmtime`) и жёстко завязан на серверный **PostgreSQL + pgvector**. Наш продукт поставляется как единый автономный бинарный файл `.NET 10` без внешних СУБД и контейнеров.
-- **Разрушение модели шифрования на уровне пользователя:** В схеме `Mirobody` (`30_observations.sql`) названия анализов, числа и единицы лежат в общей базе PostgreSQL открытым текстом (шифруется только поле `note_text`). В `ai-medical` каждый аккаунт физически изолирован в собственном файле **SQLCipher 4 (`AES-256`)** с индивидуальным ключом `HKDF-SHA256`.
-- **Запрет на порождение внешних процессов:** Правила безопасности `ai-medical` (`ADR-006`) запрещают вызов внешних интерпретаторов (`Python`, `Bash`, `Docker`) из рабочего процесса.
+---
 
-### 2.2 Полная карта переноса компонентов `Mirobody` (Apache-2.0) в C#
+## 2. Why `Mirobody` Cannot Be Embedded Directly — and Our Pure C# Port Blueprint
 
-При этом само предметное ядро `Mirobody` спроектировано образцово, покрыто эталонными тестами и распространяется под совместимой лицензией **Apache-2.0** (со словарями LOINC 2.83, UCUM 2.2 и ICPC-3 CC BY-ND). Мы извлекаем его словарные данные и переписываем алгоритмы 1-в-1 на чистый C# (`.NET 10`):
+### 2.1 Why Embedding `thetahealth/mirobody` as a Sidecar Is Rejected
 
-| Модуль в `Mirobody` (Python / SQL) | Что именно делает | Куда переносится в `ai-medical` (C#) | Что улучшаем при переносе |
+Source inspection of `thetahealth/mirobody` shows that running it alongside `ai-medical` would break core security and deployment invariants:
+
+- **Heavy Multi-Process Runtime:** `Mirobody` is a Python 3.12 (`FastAPI` + `numpy` + `deepagents` + `wasmtime`) service coupled to **PostgreSQL + pgvector**, whereas `ai-medical` ships as a single self-contained `.NET 10` executable with zero external databases or containers.
+- **Incompatible At-Rest Encryption Boundary:** In `Mirobody` (`schema/30_observations.sql`), printed test names, numeric values, and units sit in shared cleartext PostgreSQL columns (only `note_text` is encrypted). `ai-medical` enforces physical per-user **SQLCipher 4 (`AES-256`)** vaults keyed via `HKDF-SHA256`.
+- **Subprocess Spawning Prohibition:** `ADR-006` bans `System.Diagnostics.Process` across all `src/` assemblies, forbidding Python or Docker sidecar invocation.
+
+### 2.2 Component-by-Component `Mirobody` (Apache-2.0) -> C# (`.NET 10`) Port Matrix
+
+`Mirobody`'s domain kernel and curated terminology tables are Apache-2.0 licensed (paired with redistributable `LOINC 2.83`, `UCUM 2.2`, and `ICPC-3` CC BY-ND assets). We extract its data assets and reimplement its standardization, query, and sandbox semantics natively in C#:
+
+| `Mirobody` Module (Python / SQL) | Core Capability | Target C# Module in `ai-medical` | Enhancement in Our C# Port |
 | :--- | :--- | :--- | :--- |
-| `mirobody/_strtab.py` + `_bundle.py` | Плоские байтовые таблицы строк (`UTF-8 blob + int32 offsets`) и CSR-индекс синонимов без аллокаций в куче (экономит ~360 МБ RAM) | `AiMedical.ClinicalEngine.Terminology` (`BinaryStringTable`, `FieldTable` поверх `ReadOnlyMemory<byte>` / `MemoryMappedFile`) | Мгновенный бинарный поиск `ReadOnlySpan<byte>.SequenceCompareTo` за микросекунды и 0 байт нагрузки на GC |
-| `res/loinc/*`, `engine/resolver.py`, `lexical.py` | Офлайн-разрешение 63 416 кодов LOINC 2.83 (1,02 млн синонимов на 21 языке), разбор времени взятия пробы (`натощак`, `через 2ч`), биоматериала и честный отказ (`!category`, `!ambiguous`) вместо угадывания | `AiMedical.ClinicalEngine.Terminology.LoincLexicalResolver` + расширенный `resolver_overrides.tsv` для RU / CS / EN | Полная поддержка русских и чешских лабораторных бланков (Synlab, Unilabs, Инвитро, Гемотест и др.) |
-| `res/ucum/ucum-essence.xml`, `units/*`, `res/molar/*` | Точный разбор 345 единиц UCUM, починка опечаток OCR (`mmol/1` -> `mmol/L`), размерный анализ и таблица молярных масс (166 аналитов / 4 156 кодов LOINC) | `AiMedical.ClinicalEngine.Units` (`UcumEssenceCatalog`, `MolarMassBridge`) на точном типе `decimal` | Строгая десятичная арифметика `decimal` без погрешностей `float`/`double` |
-| `standardize/series.py` | Склейка разных кодов одного вещества в единый временной ряд `series_id = loinc:COMPONENT\|SYSTEM\|TIME\|SCALE\|dim(PROPERTY)` | `AiMedical.ClinicalEngine.Standardization.SeriesKeyBuilder` | Нативная интеграция с расчётом персонального `Setpoint`, `prRI` и `RCV` по каждому ряду |
-| `res/icpc3/*`, `standardize/icpc3.py` | Словарь симптомов и состояний ICPC-3 (1 218 кодов CC BY-ND) + таблицы разговорных фраз (`symptoms_ru.tsv`, `symptoms_en.tsv` + новый `symptoms_cs.tsv`) | `AiMedical.ClinicalEngine.Terminology.Icpc3Resolver` | Раздельные индексы жалоб и диагнозов без ложных срабатываний |
-| `collect/sentence.py` | Разбор бытовой фразы дневника на симптомы, измерения и приём лекарств с жёсткой проверкой дословной цитаты и отсевом отрицаний (`температуры нет`), гипотез и чужих симптомов | `AiMedical.Harness.Ingestion.JournalSentenceExtractor` + детерминированный фильтр в `ClinicalEngine` | Мгновенная запись симптомов, давления, веса и пульса прямо из обычного сообщения в чате |
-| `documents/extract.py` + `table_indicators.py` + `indicator_extractor.py` | Постраничное определение сканов (включая сканы со штампами/водяными знаками), чтение таблиц по смыслу заголовков без модели + добор остатка текста через VLM/LLM | `AiMedical.Storage.Documents` + `AiMedical.Harness.Ingestion` | Карточка интерактивного подтверждения в Telegram перед коммитом VLM-строк + извлечение клинических событий из прозы |
-| `schema/30_observations.sql` + `31_medications.sql` | Неизменяемая (`append-only`) таблица наблюдений, история кодирования, поправки слоем поверх (`amends`), выбор главного источника за день (`day_authority`) и жизненный цикл курсов лекарств | `AiMedical.Storage` (`medical.db` Schema v3 `STRICT` в SQLCipher) | Полное шифрование всей БД на диске + привязка к семейным профилям `patient_id` |
-| `collect/query.py` + `docs/answers.md` | Плоские инструменты `query_health_indicators` (`catalogue`, `latest`, `raw`, `day/week/month`, `stats`, `trend`) и `query_medications` (`plan`, `log`, `history`) с защитой от зацикливания и метками `ranges_differ` / `cut` | `AiMedical.Harness.Tools` (`HealthIndicatorQueryService`, `MedicationQueryService`) | Дополнительный режим `longitudinal` (персональный `setpoint`, `prRI`, `RCV`, корреляции с терапией) |
-| `agent/js_sandbox.py` + `code_tool.py` | Песочница `code_exec`, куда автоматически подаются реальные строки `data` и `results` текущего хода с сохранением ссылок `rid` | `AiMedical.Harness.Sandbox.DeterministicJsSandbox` (управляемый интерпретатор JS AST в .NET без IO/сети/рефлексии) | Никакого Docker или нативных `.so`: чистый управляемый .NET с жёстким лимитом инструкций, памяти (64 МБ) и времени (5 с) |
+| `mirobody/_strtab.py` + `_bundle.py` | Zero-object UTF-8 byte-slice string tables (`blob + int32 offsets`) and CSR alias postings (eliminates ~360 MB heap overhead) | `AiMedical.ClinicalEngine.Terminology` (`BinaryStringTable`, `FieldTable` over `ReadOnlyMemory<byte>` / `MemoryMappedFile`) | Sub-millisecond `ReadOnlySpan<byte>.SequenceCompareTo` binary search with near-zero GC heap allocation |
+| `res/loinc/*`, `engine/resolver.py`, `lexical.py` | Offline lexical resolution across 63,416 `LOINC 2.83` codes (1.02M+ designations across 21 linguistic variants), draw-timing & specimen rules, and explicit abstention (`!category`, `!ambiguous`) | `AiMedical.ClinicalEngine.Terminology.LoincLexicalResolver` + curated EN / RU / CS `resolver_overrides.tsv` | Native coverage for Russian, Czech, and English lab panels (Synlab, Unilabs, Invitro, Gemotest, Quest, Labcorp) |
+| `res/ucum/ucum-essence.xml`, `units/*`, `res/molar/*` | Verbatim `UCUM 2.2` validation (345 units across 60 property families), OCR unit-typo repair (`mmol/1` -> `mmol/L`), dimensional analysis, and molar-mass table (166 analytes / 4,156 LOINC codes) | `AiMedical.ClinicalEngine.Units` (`UcumEssenceCatalog`, `MolarMassBridge`) using `decimal` | Exact base-10 `decimal` arithmetic eliminating binary floating-point drift |
+| `standardize/series.py` | Unifies mass/molar and method-variant LOINC codes into a single series `series_id = loinc:COMPONENT\|SYSTEM\|TIME\|SCALE\|dim(PROPERTY)` | `AiMedical.ClinicalEngine.Standardization.SeriesKeyBuilder` | Directly feeds personalized `Setpoint`, `prRI`, and `RCV` longitudinal calculators |
+| `res/icpc3/*`, `standardize/icpc3.py` | Verbatim `ICPC-3` `S` & `D` components (1,218 codes, CC BY-ND) + patient-language phrase tables (`symptoms_en.tsv`, `symptoms_ru.tsv`, plus new `symptoms_cs.tsv`) | `AiMedical.ClinicalEngine.Terminology.Icpc3Resolver` | Strictly separated symptom vs condition indexes that abstain instead of guessing |
+| `collect/sentence.py` | Splits free-text journal entries into symptoms, measurements, and drug mentions with verbatim substring checks and negation/hypothetical/other-person filtering | `AiMedical.Harness.Ingestion.JournalSentenceExtractor` + deterministic C# filter | Seamless logging of symptoms, blood pressure (`120/80`), weight, and stopped meds directly from chat prose |
+| `documents/extract.py` + `table_indicators.py` + `indicator_extractor.py` | Per-page scan detection (including stamped/watermarked scans), header-driven table parsing without an LLM, and Vision-LLM extraction for scans & remainder text | `AiMedical.Storage.Documents` + `AiMedical.Harness.Ingestion` | Interactive Telegram confirmation card before committing VLM-read digits + structured clinical prose event extraction |
+| `schema/30_observations.sql` + `31_medications.sql` | Append-only observations, coding history, non-destructive `amends` overlays, `day_authority` source election, and stateful medication plans/courses | `AiMedical.Storage` (`medical.db` Schema v3 `STRICT` in SQLCipher) | Full per-user SQLCipher encryption + household `patient_id` isolation |
+| `collect/query.py` + `docs/answers.md` | Flat closed-schema tools `query_health_indicators` (`catalogue`, `latest`, `raw`, `day/week/month`, `stats`, `trend`) and `query_medications` (`plan`, `log`, `history`) with `ranges_differ` and `cut` headers | `AiMedical.Harness.Tools` (`HealthIndicatorQueryService`, `MedicationQueryService`) | Adds `longitudinal` view (`Setpoint`, `prRI`, `RCV`, `Theil-Sen` slope) and `query_temporal_events` |
+| `agent/js_sandbox.py` + `code_tool.py` | In-process `code_exec` sandbox receiving queried `data` and `results` globals automatically with `rid` provenance | `AiMedical.Harness.Sandbox.DeterministicJsSandbox` (managed AST interpreter with zero CLR/IO/network) | Pure managed `.NET` sandbox (64 MiB cap, 100k statement cap, 5s timeout) — zero Docker or native WASM dependencies |
 
 ---
 
-## 3. Научный фундамент: какие идеи из свежих статей (2024–2026) ложатся в основу
+## 3. Peer-Reviewed Research Foundations (2024–2026)
 
-Каждая подсистема v2 опирается на проверенные результаты рецензируемых публикаций:
+Every architectural pillar in v2 implements validated findings from recent clinical AI and laboratory medicine publications:
 
-1. **Индивидуальные гомеостатические точки равновесия (`Setpoint`), персональные интервалы (`prRI`) и порог значимого сдвига (`RCV`):**
-   - *Foy et al., Nature (2024)* — «Haematological setpoints are a stable and patient-specific deep phenotype»; *Clinical Chemistry (2025)* — «Utilizing the Stability of Individual Homeostatic Setpoints over Time».
-   - **Как реализуем:** для каждого показателя, сданного минимум 3 раза вне острой болезни, движок считает индивидуальную базовую точку и узкий персональный коридор нормы (`prRI`), а для любых двух последовательных сдач — порог биологически значимого изменения (`RCV` на основе таблиц внутрииндивидуальной вариабельности EFLM). Врач-агент видит ранний сдвиг задолго до выхода за популяционные границы бланка.
-2. **Единый временной граф из таблиц и свободного текста выписок:**
-   - *Mount Sinai, Nature Medicine (2026)* — «Computable longitudinal patient journeys from structured and unstructured EHR data»; *TrajOnco, npj Digital Medicine (2026)*; *TIMER (2025)*.
-   - **Как реализуем:** при загрузке выписки извлекаются не только лабораторные строки, но и датированные клинические события из текста заключения (диагнозы, старт/смена дозировки/отмена препаратов, процедуры, контрольные рекомендации). Все они ложатся на единую временную шкалу пациента, позволяя отвечать на вопросы о причинно-следственной динамике («что поменялось за 90 дней до роста печёночных ферментов»).
-3. **Перестраиваемый клинический паспорт `Steward 2.0` без эффекта «испорченного телефона»:**
-   - *TRACE, TU Dresden (arXiv:2602.12833, 2026)*; *MemBook (EMNLP 2026)*; *npj Digital Medicine (2025)* (анализ галлюцинаций и инверсии отрицаний при медицинской саммаризации).
-   - **Как реализуем:** разделяем память на неизменяемые клинические правила и компактный динамический профиль состояния пациента (`Steward`). Чтобы исключить «закостенение галлюцинаций», `Steward` **никогда не переписывает старую сводку поверх старой сводки** — при появлении новых данных он пересобирает паспорт от первичных записей БД, а жёсткий локальный фильтр проверяет наличие первичного `rid` и неизменность знака утверждения (`есть` vs `отрицается`) у каждого пункта.
-4. **Гибридное чтение сканов/фото с защитой от числовых галлюцинаций VLM:**
-   - *IJDAR / Springer (2026)* и *IEEE (2026)* — исследования ошибок Vision-LLM на плотных таблицах и чеках/бланках.
-   - **Как реализуем:** цифровые страницы читаются детерминированно; сканы и фото читает Vision-модель по строгой схеме без права выдумывать коды, а перед записью в основную медкарту пользователь видит в Telegram наглядную таблицу и подтверждает её в одно нажатие.
-5. **Разделение быстрого диалога и глубокого фонового клинического мышления:**
-   - *Google AMIE, Nature (2026)* — «Towards conversational artificial intelligence for disease management».
-   - **Как реализуем:** быстрый контур мгновенно принимает сообщения, логирует тренировки и отвечает на простые реплики, а тяжёлый контур ведения пациента (разбор многостраничных сканов, пересчёт `Steward`, консилиум специалистов, составление тренировочного цикла) работает в устойчивой очереди фоновых задач с чекпоинтами и живым прогрессом в Telegram.
-
----
-
-## 4. Решение по хранению данных: отказ от Telegram `CloudStorage` и зашифрованный облачный бэкап
-
-### 4.1 Почему Telegram `CloudStorage` не подходит архитектурно
-
-Проверка спецификации `WebApp.CloudStorage` (Telegram Bot API 6.9+ / 10.1) показала три непреодолимых ограничения:
-
-1. **Недоступность с сервера бота:** методы `CloudStorage` существуют исключительно внутри клиентского JavaScript-окружения открытого Telegram Mini App. В серверном Bot API нет методов чтения или записи `CloudStorage`. При обычном общении в чате и топиках бот физически не имеет доступа к этим данным.
-2. **Крошечный объём и отсутствие запросов:** максимум `1 024` ключа по `4 096` символов (`~4 МБ` текста на пользователя). Хранить многолетние ряды анализов, выписки, зашифрованные исходники PDF/фото и выполнять выборки по датам невозможно.
-3. **Нарушение границы приватности:** хранение медицинских данных в облачном key-value хранилище мессенджера противоречит модели нулевого доверия.
-
-### 4.2 Целевая модель хранения v2: локальный SQLCipher + автоматический Zero-Knowledge бэкап
-
-Чтобы не зависеть от поломки одного физического диска домашнего сервера и при этом сохранить скорость локальных SQL-запросов и 100% приватность:
-
-- **Рабочее хранилище:** остаётся локальным на сервере в зашифрованных SQLCipher-базах (`control.db` и `users/{user_id}/medical.db`) + зашифрованных файлах `blobs/{blob_id}.enc`.
-- **Автоматический зашифрованный внешний бэкап (`aimed backup` + фоновый планировщик):**
-  1. Консистентный снимок SQLCipher снимается без остановки бота через штатный `SQLite Online Backup API`.
-  2. Снимок и новые файлы `.enc` упаковываются в дедуплицированный архив, дополнительно зашифрованный мастер-ключом восстановления (`AES-256-GCM` / `HKDF-SHA256`), так что провайдер хранилища видит только непрозрачные зашифрованные блоки.
-  3. Архив выгружается по исходящему HTTPS (порт `443`, без открытых входящих портов) в любое S3-совместимое облако (**Cloudflare R2**, **Backblaze B2**, **AWS S3**, **MinIO**) или на сетевой диск.
-  4. Команда `aimed restore --from <uri>` полностью восстанавливает сервер с нуля за одну команду на любой новой машине.
+1. **Patient-Specific Homeostatic Setpoints (`Setpoint`), Personalized Reference Intervals (`prRI`), and Reference Change Values (`RCV`):**
+   - *Foy et al., Nature (2024)* — *"Haematological setpoints are a stable and patient-specific deep phenotype"*; *Clinical Chemistry (2025)* — *"Utilizing the Stability of Individual Homeostatic Setpoints over Time"*.
+   - **Design Application:** For every biomarker series with sufficient steady-state history, `AiMedical.ClinicalEngine` computes an Empirical-Bayes personal setpoint and 95% `prRI`, alongside consecutive `RCV` thresholds grounded in EFLM biological variation ($CV_I$), flagging meaningful drift inside population reference ranges.
+2. **Computable Longitudinal Journeys from Both Tables and Unstructured Prose:**
+   - *Mount Sinai, Nature Medicine (2026)* — *"Computable longitudinal patient journeys from structured and unstructured EHR data"*; *TrajOnco, npj Digital Medicine (2026)*; *TIMER (2025)*.
+   - **Design Application:** Document ingestion extracts dated diagnoses, medication starts/titrations/stops, imaging/procedure findings, and follow-up plans from narrative clinical notes alongside tabular labs, indexing all of them in a unified `clinical_timeline_events` graph.
+3. **Hallucination-Resistant Recomputable `Steward 2.0` State Projection:**
+   - *TRACE, TU Dresden (arXiv:2602.12833, 2026)*; *MemBook (EMNLP 2026)*; *npj Digital Medicine (2025)* (medical summarization hallucination & negation-inversion taxonomy).
+   - **Design Application:** Separates static clinical protocols from a compact dynamic patient state (`Steward`). To prevent *hallucination calcification*, `Steward 2.0` **never summarizes a prior summary** — it recomputes from immutable primary records and passes a deterministic C# `StewardIntegrityGate` verifying primary `rid` existence, numeric fidelity, and negation polarity (`present` vs `absent_negated`).
+4. **Confidence-Guided Multimodal Extraction with Human-in-the-Loop Verification:**
+   - *IJDAR / Springer (2026)* and *IEEE (2026)* — empirical benchmarks of VLM digit hallucinations on dense tables.
+   - **Design Application:** Born-digital tables bypass LLMs via deterministic header rules; scans and photos use page-scoped Vision-LLM JSON extraction without ontology guessing, gated by a 1-tap Telegram confirmation card before committing to `observations`.
+5. **Two-Loop Asynchronous Clinical & Coaching Runtime:**
+   - *Google AMIE, Nature (2026)* — *"Towards conversational artificial intelligence for disease management"*.
+   - **Design Application:** Splits a sub-2-second synchronous Dialogue Ingress Loop from a checkpointed Durable Management Reasoning Loop (`background_jobs`), eliminating 2-minute synchronous turn timeouts while preserving live Telegram progress drafts and instant `Stop` cancellation.
 
 ---
 
-## 5. Общая архитектурная схема поколения v2
+## 4. Storage Decision: Rejecting Telegram `CloudStorage` in Favor of Zero-Knowledge Off-Host Backup
+
+### 4.1 Why Telegram `CloudStorage` (`WebApp.CloudStorage`) Cannot Store Health Records
+
+Evaluation against the official Telegram Mini Apps specification (Bot API 6.9+ / 10.1) disqualifies `CloudStorage` on three hard technical grounds:
+
+1. **Zero Bot-Server Access:** `WebApp.CloudStorage` is exclusively a client-side JavaScript API inside an open Mini App WebView. The Bot HTTP API exposes **no server-side read/write methods** for `CloudStorage` — standard chat/topic messages and background tasks cannot access it at all.
+2. **4 MiB Hard Storage Ceiling & No Query Engine:** Capped at `1,024` keys × `4,096` characters (`~4 MiB` of flat strings per user). Multi-year biomarker series, encrypted source PDFs/photos, and indexed temporal queries cannot fit.
+3. **Plaintext Cloud Residency:** Storing health state inside messenger-hosted key-value storage violates our zero-trust PHI boundary.
+
+### 4.2 Target v2 Durability Architecture: Local SQLCipher + Automated Zero-Knowledge Cloud Backup
+
+To achieve hardware-failure resilience without sacrificing sub-millisecond local SQL queries or zero-knowledge privacy:
+
+- **Primary Runtime Store:** Remains local per-user SQLCipher 4 (`control.db` and `users/{user_id}/medical.db`) plus `AES-256-GCM` `blobs/{blob_id}.enc`.
+- **Automated Zero-Knowledge Off-Host Backup (`aimed backup` + scheduled worker):**
+  1. Consistent hot snapshots are captured online via the SQLite Online Backup API without pausing bot traffic.
+  2. Database snapshots and incremental `.enc` blobs are sealed into content-addressed chunks encrypted client-side with a dedicated `AES-256-GCM` backup key derived via `HKDF-SHA256`.
+  3. Encrypted chunks upload over outbound HTTPS (`TCP 443`, zero inbound ports) to any S3-compatible bucket (**Cloudflare R2**, **Backblaze B2**, **AWS S3**, **MinIO**) or NAS mount.
+  4. `aimed restore --from <uri>` reconstructs `{DataRoot}` atomically on a fresh host in one command.
+
+---
+
+## 5. High-Level v2 System Data-Flow Diagram
 
 ```mermaid
 flowchart TB
-    subgraph TG["Клиент Telegram (Личный чат с цветными топиками и выделенные боты)"]
-        U_MSG(["Incoming message:<br/>вопрос / дневник / PDF / фото / кнопка"])
-        U_HITL["Карточка проверки скана/фото<br/>Подтвердить | Исправить | В тему семьи"]
-        U_OUT["Потоковый черновик + кнопка Стоп<br/>Форматированный ответ + PNG-графики динамики"]
+    subgraph TG["Telegram Client (Private Forum Topics & Dedicated Managed Bots)"]
+        U_MSG(["Incoming message:<br/>question / journal / PDF / photo / callback"])
+        U_HITL["Interactive Scan/Photo Review Card<br/>Confirm All | Edit Row | Route to Family"]
+        U_OUT["Streaming Draft + Stop Button<br/>Rich Markdown Answer + prRI Trend Charts"]
     end
 
-    subgraph LOOP1["Контур 1: Быстрый приём и диалог (до 2 сек)"]
-        GATE["Проверка доступа, дедупликация,<br/>маршрутизация по топику и члену семьи"]
-        FAST_ACT["Быстрые действия:<br/>- мгновенная отмена генерации (Стоп)<br/>- ответ на уточняющий вопрос<br/>- запись подхода тренировки / симптома<br/>- постановка тяжёлой задачи в очередь"]
+    subgraph LOOP1["Loop 1: Fast Synchronous Ingress (under 2s)"]
+        GATE["Allowlist, Dedup &<br/>Topic-to-Patient Routing"]
+        FAST_ACT["Immediate Actions:<br/>- instant Stop cancellation<br/>- mid-turn elicitation resolution<br/>- fast workout set / journal log<br/>- enqueue durable background job"]
     end
 
-    subgraph LOOP2["Контур 2: Асинхронный движок задач с чекпоинтами"]
-        JOBS[("Таблица background_jobs<br/>устойчивость к рестартам,<br/>живой статус в Telegram")]
-        INGEST["Гибридный импорт документов:<br/>1. Цифровые таблицы -> правила<br/>2. Сканы/фото и проза -> Vision-LLM<br/>3. Ожидание подтверждения пользователя"]
-        STD["C# Движок стандартизации (из Mirobody):<br/>LOINC 2.83 + UCUM 2.2 + Молярный мост + ICPC-3<br/>Склейка в единый ряд series_id"]
-        STEWARD["Steward 2.0 (пересборка от первоисточников):<br/>актуальный клинический паспорт пациента<br/>с проверкой ссылок rid и знака отрицаний"]
-        AGENTS["Консилиум специалистов + Тренер:<br/>читают паспорт Steward 2.0,<br/>вызывают плоские запросы и песочницу code_exec,<br/>проверяются второй моделью"]
+    subgraph LOOP2["Loop 2: Checkpointed Asynchronous Job Engine"]
+        JOBS[("SQLCipher: background_jobs<br/>crash-resilient checkpoints,<br/>live Telegram stage updates")]
+        INGEST["Hybrid Document Ingestion:<br/>1. Digital tables -> deterministic rules<br/>2. Scans/photos & prose -> Vision-LLM<br/>3. Await user confirmation when VLM-sourced"]
+        STD["C# Standardization Engine (ported from Mirobody):<br/>LOINC 2.83 + UCUM 2.2 + Molar Bridge + ICPC-3<br/>Unifies readings into canonical series_id"]
+        STEWARD["Steward 2.0 (recomputed from primary rows):<br/>compact clinical passport verified for<br/>primary rid existence & negation polarity"]
+        AGENTS["Specialist Council + Personal Trainer:<br/>hydrated with Steward 2.0 passport,<br/>query flat tools + code_exec sandbox,<br/>verified by cross-model safety gate"]
     end
 
-    subgraph VAULT["Зашифрованное хранилище пользователя (SQLCipher v3 + Blobs)"]
-        OBS[("Неизменяемые наблюдения (observations)<br/>+ курсы лекарств + временной граф событий")]
-        DYN["Математика персональной динамики (C# decimal):<br/>личный Setpoint, коридор prRI, порог RCV, тренд"]
-        SNAP[("Проверенный снимок Steward 2.0")]
-        BACKUP["Фоновый Zero-Knowledge бэкап<br/>(S3 / Cloudflare R2 / Backblaze B2)"]
+    subgraph VAULT["Per-User Encrypted Vault (SQLCipher v3 + AEAD Blobs)"]
+        OBS[("Append-Only Observations<br/>+ Medication Plans + Temporal Event Graph")]
+        DYN["Longitudinal Dynamics Math (C# decimal):<br/>Personal Setpoint, prRI, RCV, Theil-Sen Slope"]
+        SNAP[("Verified Steward 2.0 Snapshot")]
+        BACKUP["Zero-Knowledge Encrypted Backup<br/>(S3 / Cloudflare R2 / Backblaze B2)"]
     end
 
     U_MSG --> GATE --> FAST_ACT
@@ -154,16 +154,17 @@ flowchart TB
 
 ---
 
-## 6. Границы проектов `.NET 10` в поколении v2
+## 6. Clean-Architecture `.NET 10` Assembly Boundaries in v2
 
-Строгий граф зависимостей сборок сохраняется и расширяется без нарушения архитектурных инвариантов (`NetArchTest`):
+The strict 7-project `src/` DAG enforced by `AiMedical.Architecture.Tests` (`NetArchTest`) is preserved:
 
-| Сборка | Зависимости от проектов | Новые модули в v2 | Разрешённые внешние пакеты |
+| Assembly | Project References | New v2 Modules | External NuGet Allowance |
 | :--- | :--- | :--- | :--- |
-| `AiMedical.Domain` | *(нет)* | Контракты `SeriesId`, `ObservationRecord`, `CodingDecision`, `MedicationPlan`, `TimelineEvent`, `LongitudinalSeriesStats`, `StewardSnapshot`, `BackgroundJobRecord`, плоские схемы инструментов | **Ноль внешних пакетов** |
-| `AiMedical.ClinicalEngine` | `AiMedical.Domain` | `Terminology` (`BinaryStringTable`, `LoincLexicalResolver`, `Icpc3Resolver`), `Units` (`UcumEssenceCatalog`, `MolarMassBridge`), `Standardization` (`SeriesKeyBuilder`, `TableRuleExtractor`, `NegationGuard`), `Longitudinal` (`SetpointCalculator`, `RcvCalculator`, `TheilSenTrendCalculator`) | **Ноль LLM / сетевых SDK** (100% детерминированный C# `decimal`) |
-| `AiMedical.Grounding` | `AiMedical.Domain` | Поиск доказательной медицины + справочников лекарственных взаимодействий и фармакогеномики (CPIC CC0) с жёстким PHI-файрволом | HTTP / Resilience (без `Azure.Identity`) |
-| `AiMedical.Storage` | `AiMedical.Domain` | Миграция `medical.db` до **Schema v3**, репозитории `observations`, `medication_plans`, `clinical_timeline_events`, `patient_clinical_state_snapshots`, `background_jobs`, рендер страниц PDF для VLM, графики с коридором `prRI`, зашифрованный S3-бэкап | `Microsoft.Data.Sqlite.Core`, `SQLitePCLRaw.bundle_e_sqlcipher`, PDF/PNG рендерер в памяти |
-| `AiMedical.Harness` | `AiMedical.Domain`, `AiMedical.ClinicalEngine`, `AiMedical.Grounding` | Мультимодальный экстрактор страниц и прозы, разбор предложений дневника, `Steward 2.0` + `StewardIntegrityGate`, плоские инструменты запросов, песочница `code_exec` (`Jint` с отключённым IO/CLR и жёсткими лимитами памяти/шагов), оркестратор этапов с чекпоинтами | `Microsoft.Copilot.SDK`, `Azure.Identity`, `Jint` (строго изолированный) |
-| `AiMedical.Bot.Host` | `AiMedical.Domain`, `AiMedical.Harness`, `AiMedical.Storage` | Двухконтурный диспетчер, фоновый воркер `DurableJobProcessor`, интерактивные карточки подтверждения VLM-разбора в Telegram, исправленное завершение `ManagedBotHostManager` | `Telegram.Bot`, `System.CommandLine` |
-| `AiMedical.Cli` (`aimed`) | `AiMedical.Domain`, `AiMedical.Storage` | Команды `aimed backup`, `aimed restore`, `aimed vocabulary verify` и `aimed recode` (перекодирование архива при обновлении словаря LOINC) | `System.CommandLine`, `Azure.Identity` |
+| `AiMedical.Domain` | *(none)* | `SeriesId`, `ObservationRecord`, `CodingDecision`, `MedicationPlan`, `TimelineEvent`, `LongitudinalSeriesStats`, `StewardClinicalPassportDto`, `BackgroundJobRecord`, flat tool DTOs | **Zero external packages** |
+| `AiMedical.ClinicalEngine` | `AiMedical.Domain` | `Terminology` (`BinaryStringTable`, `LoincLexicalResolver`, `Icpc3Resolver`), `Units` (`UcumEssenceCatalog`, `MolarMassBridge`), `Standardization` (`SeriesKeyBuilder`, `TableRuleExtractor`, `NegationGuard`), `Longitudinal` (`SetpointCalculator`, `RcvCalculator`, `TheilSenTrendCalculator`) | **Zero LLM / network SDKs** (100% deterministic C# `decimal`) |
+| `AiMedical.Grounding` | `AiMedical.Domain` | PHI-firewalled biomedical & sports-science evidence connectors + public pharmacogenomic/drug-interaction reference lookups (CPIC CC0) | HTTP / Resilience (`Azure.Identity` forbidden) |
+| `AiMedical.Storage` | `AiMedical.Domain` | `medical.db` **Schema v3** migrator & repositories (`observations`, `medication_plans`, `clinical_timeline_events`, `patient_clinical_state_snapshots`, `background_jobs`), in-memory PDF page renderer, `prRI`-annotated PNG charts, encrypted S3 backup client | `Microsoft.Data.Sqlite.Core`, `SQLitePCLRaw.bundle_e_sqlcipher`, in-memory PDF/PNG primitives |
+| `AiMedical.Harness` | `AiMedical.Domain`, `AiMedical.ClinicalEngine`, `AiMedical.Grounding` | Multimodal page/prose extractor, `JournalSentenceExtractor`, `Steward 2.0` + `StewardIntegrityGate`, 4 flat query tools, `DeterministicJsSandbox` (`Jint` with CLR/IO disabled), checkpointed turn orchestrators | `Microsoft.Copilot.SDK`, `Azure.Identity`, `Jint` (strictly sandboxed) |
+| `AiMedical.Bot.Host` | `AiMedical.Domain`, `AiMedical.Harness`, `AiMedical.Storage` | Two-loop update dispatcher, `DurableJobProcessor` hosted worker, interactive VLM confirmation cards, idempotent `ManagedBotHostManager` shutdown | `Telegram.Bot`, `System.CommandLine` |
+| `AiMedical.Cli` (`aimed`) | `AiMedical.Domain`, `AiMedical.Storage` | `aimed backup`, `aimed restore`, `aimed vocabulary verify`, and `aimed recode` (replays standardization across stored records on vocabulary upgrades) | `System.CommandLine`, `Azure.Identity` |
+
