@@ -74,3 +74,14 @@ sudo nano /etc/aimed/aimed.env          # Set TELEGRAM__BOTTOKEN, TELEGRAM__BOTU
 sudo systemctl enable --now aimed-bot
 aimed user create --display-name "Alex"
 ```
+
+## Architecture & Specifications
+
+- **Baseline v1 Specifications (`00`–`06`):** [`specs/00-overview-and-architecture.md`](specs/00-overview-and-architecture.md)
+- **Next-Gen v2 SOTA Longitudinal Architecture (`08`–`12`):**
+  - [`specs/08-sota-v2-architecture-and-mirobody-port.md`](specs/08-sota-v2-architecture-and-mirobody-port.md) — Master v2 architecture, Mirobody C# port map, peer-reviewed research foundations, and local-only SQLCipher vault rationale
+  - [`specs/09-terminology-series-and-temporal-data-model.md`](specs/09-terminology-series-and-temporal-data-model.md) — Offline LOINC 2.83 / UCUM 2.2 / ICPC-3 / molar-mass C# standardization engine, `series_id`, append-only `medical.db` v3 schema, and Temporal Event Graph
+  - [`specs/10-multimodal-ingestion-and-longitudinal-dynamics.md`](specs/10-multimodal-ingestion-and-longitudinal-dynamics.md) — Hybrid PDF/VLM document & prose ingestion with Telegram confirmation, negation-aware journal parser, and personalized `Setpoint` / `prRI` / `RCV` longitudinal math
+  - [`specs/11-steward-v2-tools-sandbox-and-async-runtime.md`](specs/11-steward-v2-tools-sandbox-and-async-runtime.md) — Hallucination-resistant `Steward 2.0` clinical passport, flat query tools, sandboxed `code_exec` evaluator, and AMIE two-loop durable async job engine
+  - [`specs/12-sota-v2-roadmap-and-migration-plan.md`](specs/12-sota-v2-roadmap-and-migration-plan.md) — 6-wave implementation plan, lossless `v2 -> v3` vault migration, and quantitative evaluation gates
+
