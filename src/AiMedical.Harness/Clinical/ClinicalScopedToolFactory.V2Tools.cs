@@ -431,7 +431,7 @@ public static partial class ClinicalScopedToolFactory
         IEnumerable<ClinicalDocumentRecord> q = docs;
         if (documentIds is { Length: > 0 })
         {
-            HashSet<string> idSet = [.. documentIds.Select(static id => id.StartsWith("doc:", StringComparison.Ordinal) ? id[4..] : id)];
+            HashSet<string> idSet = new(documentIds.Select(static id => id.StartsWith("doc:", StringComparison.Ordinal) ? id[4..] : id), StringComparer.Ordinal);
             q = q.Where(d => idSet.Contains(d.DocumentId.ToString("D")));
         }
 

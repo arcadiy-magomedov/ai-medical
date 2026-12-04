@@ -104,7 +104,7 @@ public static class CohortComparisonCalculator
             return false;
         }
 
-        HashSet<string> methodsA = [.. winA.Select(static p => p.MethodEquivalenceKey)];
+        HashSet<string> methodsA = new(winA.Select(static p => p.MethodEquivalenceKey), StringComparer.Ordinal);
         return winB.Any(p => !methodsA.Contains(p.MethodEquivalenceKey));
     }
 
