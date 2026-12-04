@@ -109,8 +109,12 @@ public static class TheilSenTrendCalculator
         return (PercentileSorted(slopes30d, 0.50m), PercentileSorted(slopes30d, 0.25m), PercentileSorted(slopes30d, 0.75m));
     }
 
-    internal static decimal PercentileSorted(List<decimal> sorted, decimal q)
+    /// <summary>
+    /// Computes the linear-interpolated quantile <paramref name="q"/> in <c>[0, 1]</c> over a pre-sorted list.
+    /// </summary>
+    public static decimal PercentileSorted(IReadOnlyList<decimal> sorted, decimal q)
     {
+        ArgumentNullException.ThrowIfNull(sorted);
         if (sorted.Count == 0)
         {
             return 0m;

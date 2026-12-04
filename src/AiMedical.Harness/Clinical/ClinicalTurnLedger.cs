@@ -5,6 +5,7 @@ using AiMedical.ClinicalEngine.Calculators;
 using AiMedical.ClinicalEngine.ReferenceRanges;
 using AiMedical.Domain.Clinical;
 using AiMedical.Domain.Primitives;
+using AiMedical.Domain.Steward;
 using AiMedical.Harness.Security;
 
 namespace AiMedical.Harness.Clinical;
@@ -32,6 +33,34 @@ public sealed class ClinicalTurnLedger
     private readonly ConcurrentBag<LabInterferenceAlert> _interferenceAlerts = [];
     private readonly ConcurrentBag<PanicThresholdEvaluation> _panicEvaluations = [];
     private PatientProfile? _latestPatientProfile;
+    private StewardClinicalPassportDto? _stewardPassport;
+
+    /// <summary>
+    /// Gets the verified <c>Steward 2.0</c> clinical passport hydrated for the turn, if any.
+    /// </summary>
+    public StewardClinicalPassportDto? StewardPassport
+    {
+        get
+        {
+            lock (_profileLock)
+            {
+                return _stewardPassport;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Records the verified <c>Steward 2.0</c> clinical passport for the turn.
+    /// </summary>
+    /// <param name="passport">Verified passport projection.</param>
+    public void RecordStewardPassport(StewardClinicalPassportDto passport)
+    {
+        ArgumentNullException.ThrowIfNull(passport);
+        lock (_profileLock)
+        {
+            _stewardPassport = passport;
+        }
+    }
 
     /// <summary>
     /// Gets the latest in-turn <see cref="PatientProfile"/> snapshot (including conversational demographic updates), if recorded.
