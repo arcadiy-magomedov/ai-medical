@@ -32,11 +32,11 @@ flowchart LR
 
 ---
 
-### Wave 1 (`v0.2.0`) — `Mirobody` Terminology Port in C# & `medical.db` Schema v3
-- **`W1-1` Bundled Vocabulary Assets & License Notices:** Package unmodified `ucum-essence.xml` (v2.2, SHA-256 verified), molar-mass tables (`166` analytes / `4,156` codes), `LOINC 2.83` clinical cut (`63,416` codes), verbatim `ICPC-3` (`1,218` codes, CC BY-ND), `dose_forms.tsv`, and curated EN / RU / CS `resolver_overrides.tsv`, `panel_terms.tsv`, and `symptoms_{en,ru,cs}.tsv` into a zero-GC `BinaryStringTable` bundle.
+### Wave 1 (`v0.2.0`) — `Mirobody` Terminology Port in C#, `medical.db` Schema v3 & Unified Repository Cutover
+- **`W1-1` Bundled Open-Licensed Vocabulary Assets & `Cli -> ClinicalEngine` DAG Rule (`H23`, `H24`):** Package unmodified `ucum-essence.xml` (v2.2, SHA-256 verified), molar-mass tables (`166` analytes / `4,156` codes), `LOINC 2.83` clinical cut (`63,416` codes), verbatim `ICPC-3` (`1,218` codes, CC BY-ND), `dose_forms.tsv`, open-licensed `open_biological_variation.tsv` (per-row DOI & license tags; zero proprietary EFLM scraping), and curated EN / RU / CS `resolver_overrides.tsv`, `panel_terms.tsv`, and `symptoms_{en,ru,cs}.tsv` into a zero-GC `BinaryStringTable` bundle; permit `AiMedical.Cli -> AiMedical.ClinicalEngine` in `LayerDependencyTests.cs`.
 - **`W1-2` Deterministic `StandardizationEngine` (`AiMedical.ClinicalEngine`):** Implement `NameFold`, comparator-preserving value parser, UCUM unit repair & dimensional converter, timing/specimen-aware lexical resolver, mass/molar sibling switcher, `SeriesKeyBuilder`, and exact `decimal` `MolarMassBridge`.
-- **`W1-3` Lossless `medical.db` Migration (`Schema v2 -> v3`):** Create `STRICT` tables `extractions`, `observations`, `observation_codings`, `user_coding_aliases`, `series_day_authorities`, `medication_plans`, `medication_dose_events`, and `clinical_timeline_events`, migrating all existing v2 rows atomically (Section 3).
-- **Exit Criteria:** Pass `>= 800` multilingual (EN / RU / CS) golden lab-slip resolution cases (`0` false category merges, `100%` exact `mmol/L <-> mg/dL` series unification); `aimed vocabulary verify` exits `0`.
+- **`W1-3` Step-Indexed Lossless `Schema v2 -> v3` Migration & Atomic Reader/Writer Cutover (`H11`, `H12`):** Refactor `MedicalVaultSchemaMigrator` to use an immutable step-version array (`[(1, ...), (2, ...), (3, ...)]` rather than querying mutable `CurrentVersion`), create composite-FK `STRICT` v3 tables (`washout_window_hours REAL`), backfill all v2 rows, **and atomically switch `SqlitePatientClinicalScope`, `SqliteMedicalVaultRepository`, and `SqliteTrainerPatientScope` to read/write v3 `observations` / `v_active_observations` / `medication_plans` in Wave 1** (eliminating any split-brain across Waves 1–4 and fencing older v0.1.x binaries via `schema_migrations` version `3`).
+- **Exit Criteria:** Pass `>= 800` multilingual (EN / RU / CS) golden lab-slip resolution cases (`0` false category merges, `100%` exact `mmol/L <-> mg/dL` series unification); populated v2 vault fixture (including fractional `0.5`h washouts, dependants, and workouts) upgrades cleanly and serves existing + new turns from v3 tables.
 
 ---
 
@@ -71,26 +71,25 @@ flowchart LR
 
 ---
 
-## 3. Lossless Vault Migration Algorithm (`Schema v2 -> v3`)
+## 3. Lossless Vault Migration & Single-Authority Cutover (`Schema v2 -> v3`; `H11`, `H12`)
 
 On startup against an existing v2 vault, `MedicalVaultMigrator` executes inside a single atomic SQLCipher transaction per user:
 
-1. Existing `lab_observations`, `clinical_documents`, `medications_and_supplements`, `anthropometrics_timeseries`, and `symptom_episodes` rows are read without destructive truncation.
-2. Each verified `clinical_documents` row generates an `extractions` provenance record (`review_state = 'auto_verified'`).
-3. Every `lab_observations` row migrates into `observations` preserving its original `observation_id`, specimen timestamp, document linkage, and exact numeric values, then runs through `StandardizationEngine` to populate `observation_codings` and canonical `series_id`.
-4. `medications_and_supplements` rows migrate into `medication_plans`, while `anthropometrics_timeseries` and `symptom_episodes` map into standardized `observations` (`loinc:*` / `icpc3:*`) and `clinical_timeline_events`.
-5. A background `steward_rebuild` job is enqueued automatically to materialize the initial `Steward 2.0` passport.
+1. **Step-Indexed Migration Bookkeeping (`H12-A`):** Historical migration steps (`v1`, `v2`) pin literal version numbers (`1`, `2`) when checking `schema_migrations` rather than referencing `CurrentVersion` (`3`), preventing `UNIQUE constraint failed: schema_migrations.name` on upgrade.
+2. **Lossless Backfill (`H12-B`):** Existing `lab_observations`, `clinical_documents`, `medications_and_supplements` (preserving fractional `REAL` `washout_window_hours`), `anthropometrics_timeseries`, and `symptom_episodes` rows migrate into `extractions`, `observations` (`revision_seq = 1`, `lineage_root_id = observation_id`), `observation_codings`, `medication_plans`, and `clinical_timeline_events`.
+3. **Immediate Single-Authority Repository Cutover (`H11`):** In the same Wave 1 release, all clinical and trainer repository readers/writers switch atomically to `v_active_observations` and `medication_plans` (legacy v2 tables are retained frozen for rollback inspection and guarded by read-only triggers so no stale code path can dual-write). Older binaries (`< v0.2.0`) fail fast on startup upon seeing `MAX(schema_migrations.version) > 2`.
+4. **Native Linux ABI Verification (`H22`):** CI executes real container smoke tests on both `linux-x64` and `linux-arm64` verifying `PdfPig` character boxes and `PDFium` / `SkiaSharp.NativeAssets.Linux.NoDependencies` rendering on Cyrillic and Czech PDFs.
 
 ---
 
-## 4. Quantitative Release Quality Gates
+## 4. Quantitative Release Quality & Calibration Gates (`M6`)
 
 | Benchmark / Gate | Required Release Target |
 | :--- | :--- |
 | **Offline `LOINC` / `UCUM` Resolution Accuracy (EN / RU / CS)** | `>= 95%` recall on standard checkup panels; `0%` cross-specimen or category collisions |
-| **Intra-Reference Personal Drift Detection (`Setpoint` / `RCV`)** | `100%` deterministic detection across synthetic longitudinal drift cohorts |
-| **Negation-Inversion Immunity (Journal + Prose + `Steward 2.0`)** | `0` false-positive active symptoms or allergies on negated source statements |
-| **Citation & Provenance Entailment (`Steward 2.0` + Final Advice)** | `100%` of claims backed by valid patient-scoped primary `rid` handles |
-| **Async Job & `code_exec` Sandbox Resilience** | `0` 2-minute turn timeouts; clean checkpoint resume across daemon restarts; infinite loops in `code_exec` terminated in `<= 5 s` |
-| **`.NET 10` Build, Static Analysis & Secret/PHI Guards** | `0` warnings and `0` errors (`TreatWarningsAsErrors=true`), 100% `NetArchTest` & `verify-repo-guards` pass |
+| **Longitudinal Drift Sensitivity & Panel Calibration (`Setpoint` / `RCV`; `M6`)** | `>= 95%` sensitivity on true intra-reference drift cohorts **paired with `<= 5%` panel-wide false-positive rate** on stationary 20-analyte noise cohorts, and **`0%` false alarms** on pediatric growth, lab-method switches (`ranges_differ`), and post-treatment stabilization windows |
+| **Pre-Egress Pixel & Identity Privacy (`H1`)** | `0` external Vision-LLM calls prior to local header quarantine check or without loopback / explicit ZDR consent; `100%` EXIF/metadata stripped |
+| **Negation-Inversion & Tuple Entailment (`Steward 2.0` + `compute_series_comparison`; `H2`, `H3`)** | `0` negation flips; `100%` of `Steward` tuples jointly match `{rid, value, unit, date, status}`; `0` unverified `code_exec` numbers accepted as `CalculationProvenanceId` |
+| **Durable Job Crash, Revocation & Backup Recovery (`H5`–`H7`, `H13`–`H16`, `M1`)** | `0` lost accepted updates or lost verified replies across simulated mid-stage kills; immediate abort on account revocation; clean-container `aimed restore` passes with Offline Recovery Secret & rejects rolled-back manifests |
+| **`.NET 10` Build, Cross-RID Native Smoke & SQLCipher `STRICT` Invariants (`H8`, `H9`, `H22`)** | `0` warnings/errors (`TreatWarningsAsErrors=true`); SQLite composite FK & single-head negative suite rejects 100% of cross-patient and cyclic-amendment writes; `linux-x64` + `linux-arm64` PDF render tests pass |
 

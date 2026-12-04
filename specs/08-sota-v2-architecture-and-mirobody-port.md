@@ -90,16 +90,22 @@ Evaluation against the official Telegram Mini Apps specification (Bot API 6.9+ /
 2. **4 MiB Hard Storage Ceiling & No Query Engine:** Capped at `1,024` keys × `4,096` characters (`~4 MiB` of flat strings per user). Multi-year biomarker series, encrypted source PDFs/photos, and indexed temporal queries cannot fit.
 3. **Plaintext Cloud Residency:** Storing health state inside messenger-hosted key-value storage violates our zero-trust PHI boundary.
 
-### 4.2 Target v2 Durability Architecture: Local SQLCipher + Automated Zero-Knowledge Cloud Backup
+### 4.2 Target v2 Durability Architecture: Local SQLCipher + Generation-Consistent Zero-Knowledge Cloud Backup
 
 To achieve hardware-failure resilience without sacrificing sub-millisecond local SQL queries or zero-knowledge privacy:
 
-- **Primary Runtime Store:** Remains local per-user SQLCipher 4 (`control.db` and `users/{user_id}/medical.db`) plus `AES-256-GCM` `blobs/{blob_id}.enc`.
-- **Automated Zero-Knowledge Off-Host Backup (`aimed backup` + scheduled worker):**
-  1. Consistent hot snapshots are captured online via the SQLite Online Backup API without pausing bot traffic.
-  2. Database snapshots and incremental `.enc` blobs are sealed into content-addressed chunks encrypted client-side with a dedicated `AES-256-GCM` backup key derived via `HKDF-SHA256`.
-  3. Encrypted chunks upload over outbound HTTPS (`TCP 443`, zero inbound ports) to any S3-compatible bucket (**Cloudflare R2**, **Backblaze B2**, **AWS S3**, **MinIO**) or NAS mount.
-  4. `aimed restore --from <uri>` reconstructs `{DataRoot}` atomically on a fresh host in one command.
+- **Primary Runtime Store & Immutable Versioned Blobs:**
+  - Remains local per-user SQLCipher 4 (`control.db` and `users/{user_id}/medical.db`) plus `AES-256-GCM` `blobs/{blob_version_id}.enc`.
+  - **Immutable Blob Versioning (`H6`):** Encrypted blob files are never overwritten in place. Operations that re-bind AAD (such as quarantine rerouting to another family member) write a fresh `{blob_version_id}.enc` and mark the prior version for deferred garbage collection only after all active backup generations release their pin.
+- **Offline Recovery Key Hierarchy for Clean-Host Disaster Recovery (`H7`):**
+  - `aimed backup init` generates a 256-bit **Offline Recovery Secret** (printed once as a checksummed recovery key for the operator's offline password manager / paper safe, **never** uploaded unwrapped).
+  - Each backup manifest stores `wrapped_vault_master_key` (`{DataRoot}/.master.key` wrapped via `AES-256-GCM` under an `HKDF-SHA256` key derived from the Offline Recovery Secret + per-generation salt), enabling `aimed restore --from <uri> --recovery-key-stdin` on a completely bare replacement host when the original disk is lost.
+- **Generation-Consistent Capture & Anti-Rollback Signed Manifests (`H6`, `M1`):**
+  1. Pin blob garbage collection for the duration of the backup pass.
+  2. Capture `control.db` and every user's `medical.db` via the **SQLite Online Backup API**, recording exact database SHA-256 digests and `control_state.allowlist_revision`.
+  3. Upload referenced immutable `.enc` blobs and encrypted DB chunks (`AES-256-GCM`, fresh 96-bit CSPRNG nonce per chunk, AAD bound to `(installation_id, generation_seq, object_path, chunk_index)`).
+  4. Publish `manifests/{generation_seq:D12}.manifest` **last** (two-phase commit), authenticated with `HMAC-SHA256` (derived from the Offline Recovery Secret) over the complete chunk/blob inventory, monotonic `generation_seq`, `created_at_utc`, and `allowlist_revision`.
+  5. **Anti-Rollback Fence on Restore:** If a restored manifest's `created_at_utc` exceeds the staleness window (`> 24h`) or has no local sequence anchor, `aimed restore` requires `--accept-manifest-timestamp <utc>`, automatically cancels all persisted `background_jobs` (`cancelled_on_restore`), and forces allowlist/invite re-verification before polling resumes — preventing a compromised bucket from replaying stale state or revoked authorizations.
 
 ---
 
@@ -154,17 +160,17 @@ flowchart TB
 
 ---
 
-## 6. Clean-Architecture `.NET 10` Assembly Boundaries in v2
+## 6. Clean-Architecture `.NET 10` Assembly Boundaries & Pinned Native Dependencies in v2
 
-The strict 7-project `src/` DAG enforced by `AiMedical.Architecture.Tests` (`NetArchTest`) is preserved:
+The 7-project `src/` DAG enforced by `AiMedical.Architecture.Tests` (`NetArchTest`) is preserved with one explicit, narrowly scoped ADR-007 amendment (`H23`): **`AiMedical.Cli` is permitted to reference `AiMedical.ClinicalEngine`** (which is 100% pure deterministic offline C# depending only on `AiMedical.Domain`, with zero LLM/network/Copilot SDK packages) so `aimed vocabulary verify` and `aimed recode` reuse the single canonical standardization engine without duplicating logic in `Storage`. `AiMedical.Harness` and `AiMedical.Grounding` remain strictly forbidden in `AiMedical.Cli`.
 
-| Assembly | Project References | New v2 Modules | External NuGet Allowance |
+| Assembly | Project References | New v2 Modules | Pinned External NuGet & Native Allowance |
 | :--- | :--- | :--- | :--- |
 | `AiMedical.Domain` | *(none)* | `SeriesId`, `ObservationRecord`, `CodingDecision`, `MedicationPlan`, `TimelineEvent`, `LongitudinalSeriesStats`, `StewardClinicalPassportDto`, `BackgroundJobRecord`, flat tool DTOs | **Zero external packages** |
-| `AiMedical.ClinicalEngine` | `AiMedical.Domain` | `Terminology` (`BinaryStringTable`, `LoincLexicalResolver`, `Icpc3Resolver`), `Units` (`UcumEssenceCatalog`, `MolarMassBridge`), `Standardization` (`SeriesKeyBuilder`, `TableRuleExtractor`, `NegationGuard`), `Longitudinal` (`SetpointCalculator`, `RcvCalculator`, `TheilSenTrendCalculator`) | **Zero LLM / network SDKs** (100% deterministic C# `decimal`) |
+| `AiMedical.ClinicalEngine` | `AiMedical.Domain` | `Terminology` (`BinaryStringTable`, `LoincLexicalResolver`, `Icpc3Resolver`), `Units` (`UcumEssenceCatalog`, `MolarMassBridge`), `Standardization` (`SeriesKeyBuilder`, `TableRuleExtractor`, `NegationGuard`), `Longitudinal` (`SetpointCalculator`, `RcvCalculator`, `TheilSenTrendCalculator`), `CohortComparisonCalculator` | **Zero LLM / network SDKs** (100% deterministic C# `decimal`) |
 | `AiMedical.Grounding` | `AiMedical.Domain` | PHI-firewalled biomedical & sports-science evidence connectors + public pharmacogenomic/drug-interaction reference lookups (CPIC CC0) | HTTP / Resilience (`Azure.Identity` forbidden) |
-| `AiMedical.Storage` | `AiMedical.Domain` | `medical.db` **Schema v3** migrator & repositories (`observations`, `medication_plans`, `clinical_timeline_events`, `patient_clinical_state_snapshots`, `background_jobs`), in-memory PDF page renderer, `prRI`-annotated PNG charts, encrypted S3 backup client | `Microsoft.Data.Sqlite.Core`, `SQLitePCLRaw.bundle_e_sqlcipher`, in-memory PDF/PNG primitives |
-| `AiMedical.Harness` | `AiMedical.Domain`, `AiMedical.ClinicalEngine`, `AiMedical.Grounding` | Multimodal page/prose extractor, `JournalSentenceExtractor`, `Steward 2.0` + `StewardIntegrityGate`, 4 flat query tools, `DeterministicJsSandbox` (`Jint` with CLR/IO disabled), checkpointed turn orchestrators | `Microsoft.Copilot.SDK`, `Azure.Identity`, `Jint` (strictly sandboxed) |
-| `AiMedical.Bot.Host` | `AiMedical.Domain`, `AiMedical.Harness`, `AiMedical.Storage` | Two-loop update dispatcher, `DurableJobProcessor` hosted worker, interactive VLM confirmation cards, idempotent `ManagedBotHostManager` shutdown | `Telegram.Bot`, `System.CommandLine` |
-| `AiMedical.Cli` (`aimed`) | `AiMedical.Domain`, `AiMedical.Storage` | `aimed backup`, `aimed restore`, `aimed vocabulary verify`, and `aimed recode` (replays standardization across stored records on vocabulary upgrades) | `System.CommandLine`, `Azure.Identity` |
+| `AiMedical.Storage` | `AiMedical.Domain` | `medical.db` **Schema v3** migrator & repositories (`observations`, `medication_plans`, `clinical_timeline_events`, `patient_clinical_state_snapshots`, `background_jobs`), in-memory PDF geometry + rasterizer, `prRI`-annotated PNG charts, encrypted S3 backup client | `Microsoft.Data.Sqlite.Core`, `SQLitePCLRaw.bundle_e_sqlcipher`, **`UglyToad.PdfPig`** (MIT, managed character/image bounding boxes), **`PDFtoImage`** (Apache-2.0) + non-V8 BSD-3 **`bblanchon/pdfium-binaries`** (`linux-x64` & `linux-arm64`) + **`SkiaSharp.NativeAssets.Linux.NoDependencies`** (MIT, zero system font/AGPL dependencies; `H22`) |
+| `AiMedical.Harness` | `AiMedical.Domain`, `AiMedical.ClinicalEngine`, `AiMedical.Grounding` | Multimodal page/prose extractor, `JournalSentenceExtractor`, `Steward 2.0` + tuple-level `StewardIntegrityGate`, 4 flat query tools + deterministic `compute_series_comparison`, exploratory `DeterministicJsSandbox` (`Jint 4.x`), checkpointed turn orchestrators | `Microsoft.Copilot.SDK`, `Azure.Identity`, `Jint` (pinned `4.x`, CLR/IO/Date/randomness disabled) |
+| `AiMedical.Bot.Host` | `AiMedical.Domain`, `AiMedical.Harness`, `AiMedical.Storage` | Two-loop update dispatcher with `control.db` atomic inbox relay, `DurableJobProcessor` hosted worker, pre-egress scan consent & review cards, idempotent `ManagedBotHostManager` shutdown | `Telegram.Bot`, `System.CommandLine` |
+| `AiMedical.Cli` (`aimed`) | `AiMedical.Domain`, `AiMedical.ClinicalEngine`, `AiMedical.Storage` | `aimed backup init / run`, `aimed restore`, `aimed vocabulary verify`, and `aimed recode` | `System.CommandLine`, `Azure.Identity` (`Harness` & `Grounding` forbidden) |
 

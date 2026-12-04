@@ -9,37 +9,48 @@
 
 ## Part A. Hybrid Multimodal Document, Prose & Journal Ingestion
 
-### 1. Per-Page Scan Classifier: Born-Digital Layers vs Watermarked Scans & Photos
+### 1. Per-Page Scan Classifier & Pre-Egress Pixel Privacy Firewall (`H1`, `M4`)
 
-Hospital PDFs frequently embed a rasterized scan of a laboratory table underneath a born-digital letterhead, footer, or `CONFIDENTIAL` text watermark. Naive "does the PDF contain text?" checks misclassify these pages as born-digital and silently drop the entire scanned lab panel.
+Hospital PDFs frequently embed a rasterized scan of a laboratory table underneath a born-digital letterhead, footer, or `CONFIDENTIAL — COPY 2` text watermark. Furthermore, smartphone photos and raster scans contain **unredacted visual identifiers** (patient legal name, DOB, address, national ID, barcodes, EXIF GPS/device tags) embedded directly in pixels, which text-only scrubbers (`LlmPromptPiiScrubber`) cannot remove prior to cloud Vision-LLM transmission.
 
-`ai-medical` v2 evaluates **each page independently** in RAM using three deterministic rules ported from `Mirobody` (`#304` / `#317`):
+`ai-medical` v2 enforces both an upgraded **multi-band scan classifier (`M4`)** and a **fail-closed Pre-Egress Pixel Privacy Gate (`H1`)**:
 
-1. **Minimum Text Layer Threshold (`MinPageTextChars = 40`):** Pages with fewer than 40 characters in their embedded text layer always route to the Vision-LLM reader.
+1. **Minimum Text Layer Threshold (`MinPageTextChars = 40`):** Pages with fewer than 40 characters in their embedded text layer always route to the scan/vision path.
 2. **Dominant Raster Coverage (`ScanImageAreaFraction >= 0.50`):** Any page whose embedded raster images cover at least 50% of the page area becomes a scan candidate, **even when headers and footers exceed 40 characters**.
-3. **Overlaid Numeric Text Check (`MaxOverlaidScanChars = 20` + Digit Presence):** A raster-dominated page stays on the born-digital text path **only** when at least 20 text-layer characters sit geometrically **inside** the image bounding box **and contain at least one digit** (distinguishing born-digital text over letterhead graphics from a scan stamped with a text watermark).
+3. **Multi-Band Numeric Table Proof (`M4`):** A raster-dominated page stays on the born-digital text path **only** when overlaid text geometrically inside the image bounding box spans **at least 3 distinct vertical bands (rows) AND contains at least 3 numeric measurement-like tokens** (or `TableRuleExtractor` extracts `>= 1` valid reading row). Single-line digit watermarks (`COPY 2`) never satisfy this check; ambiguous hybrid pages run both text-layer extraction and vision verification.
+4. **Fail-Closed Pre-Egress Image Privacy Policy (`H1`, ADR-008):**
+   - **Mandatory Local Identity Pre-Check:** Any born-digital header/margin text is evaluated locally by `PdfPatientIdentityEvaluator` **before** any external call; if a hard DOB or household mismatch is already visible, the file is quarantined immediately with **zero external egress**.
+   - **Mandatory Metadata & Filename Stripping:** Raw filenames, PDF metadata dictionaries, and image EXIF/XMP/IPTC segments are stripped in RAM; pages re-encode into clean pixel-only PNG buffers.
+   - **Vision Egress Trust Modes (`AllowExternalVisionIngestion = false` by default):**
+     - **Loopback / Local Vision Mode (`loopback`):** Unrestricted zero-egress processing via a loopback `openai_compatible` VLM (`Ollama` / `llama.cpp` / `vLLM`).
+     - **Redacted + Consent-Gated ZDR Cloud Mode (`zdr_cloud_with_consent`):** Allowed only when operator enables a contractual Zero-Data-Retention endpoint **and** the user explicitly approves a per-upload `[Analyze Scan via Configured ZDR Vision Model]` prompt (or enables persistent vault scan consent), after deterministic header/barcode margin masking where layout permits. Every extracted string returned by the VLM is scrubbed through `LlmPromptPiiScrubber` **before** writing `extractions.raw_draft_json`.
+     - **Disabled (`false`):** Raster scans/photos are stored encrypted in `blobs/*.enc` and prompt the user to upload a digital PDF or enable local/ZDR vision mode — **never leaking identifiable pixels silently**.
 
 ```mermaid
 flowchart TD
-    IN(["Incoming message: PDF, photo (JPEG/PNG/WebP/HEIC/TIFF), or table"]) --> DEDUP["Verify size (&lt;= 20 MiB), magic bytes &amp; SHA-256 dedup;<br/>seal raw file into AES-256-GCM .enc blob"]
-    DEDUP --> SPLIT["Split into page descriptors in RAM"]
+    IN(["Incoming message: PDF, photo (JPEG/PNG/WebP/HEIC/TIFF), or table"]) --> DEDUP["Verify size (&lt;= 20 MiB), magic bytes &amp; SHA-256 dedup;<br/>strip EXIF/metadata &amp; seal immutable versioned .enc blob"]
+    DEDUP --> LOCAL_ID{"Local PDF header/margin identity check:<br/>hard DOB or household conflict?"}
+    LOCAL_ID -- Yes --> QUAR_EARLY["Quarantine immediately BEFORE any external AI call!<br/>Prompt Route to Family / Discard"]
 
-    SPLIT --> PAGE_KIND{"Per-page classifier:<br/>text density, raster area &amp; overlaid digits"}
+    LOCAL_ID -- No --> SPLIT["Split into page descriptors in RAM (UglyToad.PdfPig)"]
+    SPLIT --> PAGE_KIND{"Per-page classifier:<br/>raster area &gt;= 50% vs &gt;= 3 numeric rows overlaid"}
 
     PAGE_KIND -- "Trusted Born-Digital Layer" --> DET_TABLE["Step A1. Deterministic TableRuleExtractor (zero LLM):<br/>maps columns by multilingual header semantics (EN / RU / CS),<br/>splits dual-column panels &amp; 120/80 BP pairs"]
-    DET_TABLE --> REM_CHK{"Unparsed narrative text remains<br/>(clinical notes, diagnoses, med changes)?"}
-    REM_CHK -- Yes --> PROSE_LLM["Step A2. Closed-schema LLM prose extractor<br/>(in-prose readings + diagnoses + meds + follow-ups)"]
+    DET_TABLE --> REM_CHK{"Unparsed narrative text remains?"}
+    REM_CHK -- Yes --> PROSE_LLM["Step A2. Scrubbed text -> closed-schema LLM prose extractor<br/>(in-prose readings + diagnoses + meds + follow-ups)"]
     REM_CHK -- No --> MERGE_DRAFT
 
-    PAGE_KIND -- "Smartphone Photo or Raster Scan" --> RENDER["Render page in RAM (150 DPI, max edge &lt;= 2200 px, &lt;= 6 MiB)<br/>+ optional local header PII crop/mask"]
-    RENDER --> VLM_PAGE["Step B. Page-scoped Vision-LLM extraction (bounded concurrency):<br/>copies printed rows &amp; prose clinical facts verbatim,<br/>NEVER inventing ontology codes"]
+    PAGE_KIND -- "Smartphone Photo or Raster Scan" --> EGRESS_GATE{"Pre-Egress Vision Policy:<br/>Loopback VLM OR ZDR consent granted?"}
+    EGRESS_GATE -- No --> ASK_CONSENT["Hold encrypted blob; prompt user for<br/>explicit ZDR Vision consent or digital PDF"]
+    EGRESS_GATE -- Yes --> RENDER["Render clean pixel-only PNG in RAM (PDFium 150 DPI, &lt;= 2200 px)"]
+    RENDER --> VLM_PAGE["Step B. Page-scoped Vision-LLM extraction:<br/>copies printed rows &amp; prose facts verbatim (zero code guessing);<br/>scrub returned JSON via LlmPromptPiiScrubber"]
 
     PROSE_LLM --> MERGE_DRAFT
-    VLM_PAGE --> MERGE_DRAFT["Assemble document draft + Patient Identity Guard<br/>+ run C# StandardizationEngine (Spec 09) on every item"]
+    VLM_PAGE --> MERGE_DRAFT["Post-extraction Patient Identity Guard<br/>+ C# StandardizationEngine (Spec 09) on every item"]
 
     MERGE_DRAFT --> SOURCE_CHK{"Contains Vision-LLM rows<br/>or unresolved needs_input codes?"}
     SOURCE_CHK -- "Pure digital tables &amp; verified identity" --> AUTO_SAVE["Atomic commit to medical.db<br/>+ Rich summary card + enqueue Steward 2.0 rebuild"]
-    SOURCE_CHK -- "Vision-LLM digits or ambiguous rows" --> HITL_STAGE["Stage draft as awaiting_user_confirmation"]
+    SOURCE_CHK -- "Vision-LLM digits or ambiguous rows" --> HITL_STAGE["Stage scrubbed draft as awaiting_user_confirmation"]
     HITL_STAGE --> HITL_CARD["TELEGRAM OUTBOUND: extracted table &amp; prose summary<br/>Buttons: [Confirm All] [Edit Row] [Resolve Code] [Route to Family] [Discard]"]
 ```
 
@@ -82,48 +93,54 @@ When a user sends an everyday health message in chat (for example: *"headache si
 
 ## Part B. Personalized Longitudinal Biomarker Dynamics (`AiMedical.ClinicalEngine.Longitudinal`)
 
-All longitudinal statistics execute in deterministic C# (`decimal` precision, converting to `double` strictly for transcendental square-root/logarithm steps before rounding back to instrument significant figures). LLMs never compute slopes, setpoints, or percentage shifts in prose.
+All longitudinal statistics execute in deterministic C# using `AiMedical.ClinicalEngine`'s existing `decimal` transcendental helpers (`DecimalMath`), excluding censored measurements (`comparator <> ''`) from parametric calculations. LLMs never compute slopes, setpoints, or percentage shifts in prose.
 
-### 1. Acute-Episode Exclusion Gate
+### 1. Stationarity Eligibility, Assay Comparability & Acute-Episode Gates (`H19`, `H21`)
 
-To prevent acute infections or post-exertional spikes from skewing a patient's healthy baseline:
-- Readings drawn on dates accompanied by an acute inflammatory marker (`CRP > 10 mg/L`, acute fever episode) or flagged inpatient acute illness are excluded from **steady-state Homeostatic Setpoint** estimation while remaining visible in `raw` history and charts.
+Before pooling historical points into a personal baseline, three clinical validity gates run in sequence:
 
-### 2. Homeostatic Setpoint ($\hat{\mu}_{\text{pers}}$) & Personalized Reference Interval (`prRI`)
+1. **Analyte & Developmental Stationarity Gate (`H21`):**
+   - Stationary homeostatic `Setpoint` / `prRI` estimation applies **only** to adult (`Age >= 18y`) analytes marked `homeostatic_eligible = true` in `open_biological_variation.tsv` (e.g., adult CBC indices validated by *Foy et al., Nature 2024*, electrolytes, steady-state metabolic/renal markers).
+   - **Pediatric (`Age < 18y`) Exclusion:** Growth-driven markers (height, weight, serum creatinine, alkaline phosphatase, IGF-1, pediatric age-shifting CBC strata) **never** use stationary adult setpoints; they evaluate strictly against age/sex developmental Z-score trajectories (WHO/CDC/CALIPER).
+   - **Post-Treatment Stabilization Holdout (`H21`):** Initiating or titrating a biomarker-modifying regimen (e.g., statins -> LDL-C, levothyroxine -> TSH, iron supplementation -> ferritin, antihyperglycemics -> HbA1c) opens an analyte-specific **stabilization window** (4–12 weeks) tagged `expected_therapeutic_transition`. Directional changes inside that window are reported as treatment response rather than pathological personal drift; a new stationary baseline epoch opens only after stabilization completes.
+2. **Assay Method Comparability Partitioning (`H19`):**
+   - While discovery and charts group readings under `series_id`, statistical `Setpoint`, `prRI`, and `RCV` pool points **only within matching `(series_id, method_equivalence_key, physiological_epoch_id)`** — and for non-standardized immunoassays (TSH, ferritin, insulin, troponin, tumor markers) also require concordant normalized reference intervals (`ranges_differ == false`). Cross-method transitions emit `unverified_cross_assay_shift` rather than false `RCV` drift alarms.
+3. **Acute-Episode Exclusion:**
+   - Readings drawn on dates accompanied by acute inflammation (`CRP > 10 mg/L`, acute febrile episode) or inpatient acute illness are excluded from steady-state baseline estimation while remaining visible in `raw` history and charts.
 
-Following *Foy et al., Nature (2024)* and *Clinical Chemistry (2025)*:
+### 2. Estimator-Consistent Empirical-Bayes Setpoint ($m_n$) & Scale-Appropriate `prRI` (`H20`)
 
-For a canonical series $S$ (`series_id`) with $n$ steady-state numeric points $x_1, \dots, x_n$, population reference interval $[\text{PopLow}, \text{PopHigh}]$ centered at $\mu_{\text{pop}}$, between-subject variation $\sigma_G = \mu_{\text{pop}} \cdot CV_G$, and EFLM within-subject + analytical variation $\sigma_I = \bar{x} \cdot \sqrt{CV_I^2 + CV_A^2}$:
+Following *Foy et al., Nature (2024)*, *Clinical Chemistry (2025)*, and hierarchical transformed-scale Empirical-Bayes modeling:
 
-1. **Empirical-Bayes Shrinkage Setpoint ($\hat{\mu}_{\text{pers}}$):**
-   - For $n = 0$: status is `insufficient_history`.
-   - For $n \ge 1$, using Winsorized mean $\bar{x}$ and precision weight $w_n = \frac{n / \sigma_I^2}{n / \sigma_I^2 + 1 / \sigma_G^2}$:
-     $$\hat{\mu}_{\text{pers}} = w_n \cdot \bar{x} + (1 - w_n) \cdot \mu_{\text{pop}}$$
-     With 1–2 points the estimate leans conservatively toward the population prior; at **$n \ge 3..5$ points** it converges onto the patient's individual physiological setpoint.
-2. **95% Personalized Reference Interval (`prRI`):**
-   $$\text{prRI}_{95\%} = \hat{\mu}_{\text{pers}} \pm 1.96 \cdot \sqrt{\sigma_I^2 \cdot \left(1 + \frac{1}{n}\right)}$$
-   *(For $n \ge 5$, patient-specific empirical variance blends in with a floor at analytical imprecision $CV_A$ so three identical rounded readings never collapse the interval width to zero.)*
-3. **Physiological Epoch Resets:**
-   Pediatric developmental stratum transitions, pregnancy, or initiation of chronic setpoint-altering therapy (e.g., statins for LDL-C, levothyroxine for TSH) close the prior baseline epoch and start a new epoch cleanly.
+For an eligible stationary comparability group with $n$ uncensored steady-state points:
+- **Scale Selection (`H20-B`):** Analytes with `distribution = normal` (e.g., hemoglobin, sodium, calcium) are modeled on the natural scale $y_k = x_k$. Strictly positive skewed analytes (`distribution = lognormal`, e.g., ALT, AST, GGT, ferritin, triglycerides, TSH) are modeled on the natural-log scale $y_k = \ln(x_k)$, with log-scale variance components $\sigma_{\ln,I}^2 = \ln(1 + CV_I^2)$, $\sigma_{\ln,A}^2 = \ln(1 + CV_A^2)$, and $\tau_{\ln}^2 = \ln(1 + CV_G^2)$, then exponentiated back at the interval endpoints so lower bounds are **guaranteed strictly positive**.
+- **Exact Variance Accounting (`H20-A`):** Let total single-measurement within-person variance on the working scale be $s^2 = \sigma_I^2 + \sigma_A^2$ (counting analytical variance **once**), and between-person prior variance around population center $\mu_0$ be $\tau^2$:
+  1. **Posterior Setpoint Mean ($m_n$) & Posterior Setpoint Variance ($v_n$):**
+     $$v_n = \left(\frac{n}{s^2} + \frac{1}{\tau^2}\right)^{-1}, \qquad w_n = \frac{n / s^2}{n / s^2 + 1 / \tau^2}, \qquad m_n = w_n \cdot \bar{y} + (1 - w_n) \cdot \mu_0$$
+  2. **Estimator-Consistent 95% Predictive Personalized Reference Interval (`prRI`):**
+     $$\text{prRI}_{\text{working}, 95\%} = m_n \pm 1.96 \cdot \sqrt{s^2 + v_n}$$
+     *(At $n = 0$, $v_0 = \tau^2$ recovers the population reference distribution $\mu_0 \pm 1.96\sqrt{s^2 + \tau^2}$; as $n \to \infty$, $v_n \to 0$ converges cleanly to $\mu_i \pm 1.96 s$. On the lognormal path, $\text{prRI}_{95\%} = \left[\exp\left(m_n - 1.96\sqrt{s^2 + v_n}\right),\; \exp\left(m_n + 1.96\sqrt{s^2 + v_n}\right)\right]$.)*
 
-### 3. Reference Change Value (`RCV`) — Biological Shift vs Analytical Noise
+### 3. Qualified Reference Change Value (`RCV`) & Panel Multiplicity Control (`H18`, `M6`)
 
-Evaluates whether the delta between consecutive points $x_{\text{prev}}$ and $x_{\text{curr}}$ exceeds combined analytical ($CV_A$) and within-subject biological ($CV_I$) variation:
+Because consumer lab reports rarely print laboratory-specific analytical imprecision $CV_A$, `open_biological_variation.tsv` stores a documented method-class imprecision range $[CV_{A,\min}, CV_{A,\max}]$ (and abstains with `analytical_precision_unknown` when absent; **never** substituting $CV_A = 0$):
 
-- **Symmetric Normal Formulation ($CV_{\text{total}} \le 15\%$, 95% confidence):**
-  $$\text{RCV}_{95\%} = 1.96 \cdot \sqrt{2} \cdot \sqrt{CV_A^2 + CV_I^2}$$
-- **Log-Normal Asymmetric Fokkema–Fraser Formulation ($CV_{\text{total}} > 15\%$, e.g., ferritin, triglycerides, TSH, ALT):**
-  $$\sigma_{\ln} = \sqrt{\ln\left(1 + CV_A^2 + CV_I^2\right)}$$
-  $$\text{RCV}_{\text{rise}, 95\%} = \left(e^{+1.96 \cdot \sqrt{2} \cdot \sigma_{\ln}} - 1\right) \cdot 100\%, \qquad \text{RCV}_{\text{fall}, 95\%} = \left(e^{-1.96 \cdot \sqrt{2} \cdot \sigma_{\ln}} - 1\right) \cdot 100\%$$
+- **Symmetric Normal Formulation ($CV_{\text{total}} \le 15\%$):**
+  $$\text{RCV}_{Z}(CV_A) = Z \cdot \sqrt{2} \cdot \sqrt{CV_A^2 + CV_I^2}$$
+- **Log-Normal Asymmetric Fokkema–Fraser Formulation ($CV_{\text{total}} > 15\%$):**
+  $$\sigma_{\ln}(CV_A) = \sqrt{\ln\left(1 + CV_A^2 + CV_I^2\right)}, \qquad \text{RCV}_{\text{rise}, Z} = e^{+Z\sqrt{2}\sigma_{\ln}} - 1, \qquad \text{RCV}_{\text{fall}, Z} = e^{-Z\sqrt{2}\sigma_{\ln}} - 1$$
+- **Three-State Assay-Sensitivity Classification (`H18`):**
+  - `exceeds_conservative_rcv` — delta exceeds RCV even at upper bound $CV_{A,\max}$;
+  - `borderline_assay_dependent` — delta exceeds RCV at $CV_{A,\min}$ but not $CV_{A,\max}$ (reported with explicit assay-imprecision qualification);
+  - `within_expected_variation` — inside expected biological + analytical noise.
+- **Multi-Marker Panel Multiplicity Calibration (`M6`):** Across a 20-analyte routine panel, unadjusted $95\%$ ($Z = 1.96$) thresholds yield $1 - 0.95^{20} \approx 64.2\%$ chance of at least one false excursion. Therefore, **unsolicited multi-panel screening drift flags require either $99\%$ ($Z = 2.58$) conservative RCV exceedance OR two-point directional confirmation**, whereas $95\%$ ($Z = 1.96$) sensitivity is reserved for targeted single-marker clinical follow-up.
 
-Whenever a consecutive or baseline shift exceeds $\text{RCV}_{95\%}$ or exits `prRI`, the engine emits a deterministic **`personal_drift_high` / `personal_drift_low` alert** — **even when the value remains inside the laboratory's printed population range**.
+### 4. Finite-Sample `Theil-Sen` Velocity & Trajectory Shape Taxonomy (`M5`)
 
-### 4. Robust Velocity (`Theil-Sen`) & Trajectory Shape Taxonomy
-
-For every series with $n \ge 3$ elected daily points:
-- **Non-Parametric `Theil-Sen` Slope:** Median of all pairwise velocities $\frac{x_j - x_i}{t_j - t_i}$ (reported in canonical units per 30 days and `%` per year), immune to single-point outliers.
-- **Trajectory Shape Classification:** `stable`, `monotonic_rise`, `monotonic_fall`, `hump_recovery`, `dip_recovery`, or `swing` (repeated reversals).
-- **`ranges_differ` Inter-Lab Warning:** Explicitly set to `true` whenever points in the same `series_id` carry distinct lab-printed reference cutoffs after unit normalization, preventing false "abnormal transition" claims caused solely by switching laboratories.
+`Theil-Sen` has an asymptotic breakdown point of $1 - 1/\sqrt{2} \approx 29.3\%$, meaning at $n = 3$ a single corrupted endpoint **can** distort the median pairwise slope:
+- Numeric `Theil-Sen` velocity (median of pairwise slopes $\frac{x_j - x_i}{t_j - t_i}$ in canonical units per 30 days, plus `% / year` normalized by positive baseline $m_n$) requires **$n \ge 4$ uncensored elected daily points spanning $\ge 30$ days**, and always reports the interquartile `[p25, p75]` pairwise slope spread and influence flag when removing one endpoint reverses sign or halves magnitude.
+- **Trajectory Shape Classification:** `insufficient_points`, `stable`, `monotonic_rise`, `monotonic_fall`, `hump_recovery`, `dip_recovery`, or `swing`.
+- **`ranges_differ` Inter-Lab Warning:** Explicitly set to `true` whenever points in the same `series_id` carry distinct lab-printed reference cutoffs after unit normalization.
 
 ### 5. Upgraded In-Memory Longitudinal PNG Charts
 
