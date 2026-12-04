@@ -1,96 +1,103 @@
-# End-to-End Message Flows & Clinical Context Pipeline
+# Сквозные сценарии обработки сообщений и попадания анализов в контекст ИИ
 
-This document maps every runtime message flow in `ai-medical` starting from **Incoming message** (`BotUpdateDispatcher.DispatchUpdateAsync`) through routing, database/vault side effects, LLM context hydration, safety verification, and outbound Telegram delivery.
+Этот документ описывает пошаговый алгоритм работы системы для всех сценариев: от момента **Incoming message** до финального ответа в Telegram — со всеми побочными эффектами (записи в зашифрованную базу, сохранение/удаление файлов, запросы в ИИ, внешние медицинские справочники и действия в Telegram).
 
-> **Legend (used across all diagrams):**
-> - **Blue boxes** — entry / processing stages
-> - **Amber boxes** — persistent side effects (SQLCipher `control.db`, per-user SQLCipher `medical.db`, AES-256-GCM `blobs/*.enc`, audit log)
-> - **Purple boxes** — LLM / Copilot SDK calls and external PHI-firewalled grounding HTTP calls
-> - **Green boxes** — outbound Telegram responses, streaming drafts, pins, deletes, charts
-> - **Red boxes** — security blocks, silent drops, red-flag emergency short-circuits
-
----
-
-## Quick Answer: How Do Uploaded Labs & Medical Results Enter LLM Context?
-
-When you upload a PDF/photo, the binary is sealed to `blobs/<id>.enc` (AES-256-GCM) and **never sent raw to an LLM**. Instead, `DeterministicPdfExtractor` writes:
-1. Normalized analytes into `medical.db.lab_observations` (LOINC code, canonical UCUM unit, numeric value, reference range, abnormal flag, specimen date).
-2. National-ID-redacted narrative text into `medical.db.clinical_documents.extracted_redacted_text`.
-
-On **every clinical/specialty turn**, your data enters the LLM context through **two paths** (both scrubbed by `LlmPromptPiiScrubber` so names, DOBs, national IDs, and contacts become `[PATIENT]` / `[DOB_REDACTED]`):
-1. **Upfront deterministic hydration (`HydrateDeterministicTurnBaselineAsync` -> `ClinicalTurnLedger` -> `BuildLedgerContextPrompt`):**
-   - Up to **100** `lab_observations`, **10** verified `clinical_documents` (up to **4,000 chars** scrubbed excerpt each), active `medications_and_supplements`, **20** `anthropometrics_timeseries`, **20** `symptom_episodes`, `patients` allergies/chronic conditions/age/sex, deterministic `ClinicalEngine` pre-calculations (age, Biotin/drug-lab interferences, Schwartz/CKD-EPI eGFR), and up to **8** prefetched biomedical `EvidenceChunk.VerbatimExcerpt`s (up to **700 chars** each) are injected directly into the `ScrubbedUserPrompt` for Stage 2 (`ClinicalLabAnalyst`), Stage 3 (Specialists), and Stage 4 (`ClinicalSynthesis`).
-2. **On-demand scoped tools (`ClinicalScopedToolFactory`):**
-   - During a turn, the model can call closure-pinned tools (`get_patient_clinical_snapshot`, `get_lab_observations`, `get_clinical_document_excerpts`, `get_medications`, `get_anthropometrics`, `get_symptom_episodes`, `ClinicalEngine` calculators, `search_biomedical_evidence`, `consult_specialist_persona`) — all filtered through `LlmPromptPiiScrubber` and recorded in `ClinicalTurnLedger`.
-3. **Personal Trainer isolation (`ITrainerPatientScope`):**
-   - The Personal Trainer **cannot** read raw `lab_observations` or `clinical_documents` text directly. It receives only a distilled read-only medical safety snapshot (`get_readonly_medical_training_profile`: injury/orthopedic/medication/glycemic flags) plus the workout diary (`training_goals`, `workout_sessions`, `workout_sets`), and can consult local clinical personas via `consult_specialist_persona`.
+> **Цветовая легенда на всех схемах:**
+> - **Синие блоки** — шаги логики и проверок
+> - **Жёлтые блоки** — побочные эффекты в хранилище (зашифрованная база данных, зашифрованные файлы анализов, журнал безопасности)
+> - **Фиолетовые блоки** — вызовы ИИ и внешних медицинских справочников
+> - **Зелёные блоки** — действия в Telegram (ответы, потоковые черновики, закрепление, удаление сообщений, графики)
+> - **Красные блоки** — блокировки безопасности, тихое игнорирование, экстренная остановка при опасных симптомах
 
 ---
 
-## Flow 1: Ingress, Security Gates & Routing
+## Коротко: как загруженные анализы и выписки попадают в контекст ИИ?
 
-Every Telegram update (`Message`, `CallbackQuery`, `ManagedBotUpdated`, `StoppedMessageGeneration`) enters `BotUpdateDispatcher.DispatchUpdateAsync` from either the coordinator polling loop or a managed specialist bot worker.
+Когда вы отправляете PDF или фото анализа:
+1. Сам файл **шифруется в оперативной памяти и сохраняется на диск в зашифрованном виде**. Исходный PDF/фото **никогда не отправляется в ИИ**.
+2. Внутри сервера программа сама (без участия ИИ) извлекает из PDF:
+   - **табличные показатели анализов** (название показателя, стандартизированный медицинский код, числовое значение, единицы измерения, норма, флаг «ниже/выше нормы», дата сдачи);
+   - **общий текст выписки**, из которого уже вырезаны номера документов и персональные идентификаторы.
+3. После проверки, что документ действительно принадлежит нужному члену семьи, эти данные сохраняются в **личную зашифрованную базу пользователя**. Если документ попал в карантин (например, не совпала дата рождения), ИИ его **не видит**, пока вы сами не подтвердите или не перенаправите документ.
+
+Когда вы затем задаёте вопрос врачу (терапевту, диабетологу или нутрициологу), ваши данные попадают в контекст ИИ **двумя способами**, причём перед любой отправкой в модель из текста автоматически вырезаются ФИО, дата рождения, номера документов, телефоны и email (заменяются на обезличенные метки вроде `[PATIENT]`):
+1. **Автоматическая подгрузка в начало промпта (на каждом вопросе):**
+   - до **100 последних лабораторных показателей**;
+   - до **10 последних проверенных медицинских документов** (очищенный текст до 4 000 символов на документ);
+   - активные лекарства и добавки, до 20 последних измерений веса/давления/роста, до 20 текущих симптомов, аллергии и хронические диагнозы;
+   - **заранее посчитанные точные формулы** (возраст, детский/взрослый режим, предупреждения о влиянии добавок вроде биотина на анализы, расчёт функции почек eGFR — ИИ не считает математику «в уме»);
+   - до **8 дословных цитат** из медицинских справочников по теме вопроса.
+2. **Дополнительный запрос по ходу рассуждения (инструменты модели):**
+   - во время ответа модель может сама точечно запросить конкретные показатели анализов, фрагменты документов, список лекарств, медицинские калькуляторы, поиск по справочникам или консультацию другого локального специалиста. Все эти данные тоже проходят через обезличивание.
+3. **Изоляция Персонального тренера:**
+   - Тренер **не имеет доступа** к вашим сырым анализам и текстам выписок. Он получает только краткую сводку ограничений безопасности для тренировок (травмы, противопоказания, риски по лекарствам/сахару) и ваш дневник тренировок. При необходимости тренер может локально проконсультироваться с «врачом».
+
+---
+
+## Сценарий 1. Вход сообщения, проверки безопасности и маршрутизация
+
+Любое событие от Telegram (текст, файл, нажатие кнопки, кнопка «Стоп» или создание выделенного бота-специалиста) проходит единый входной фильтр.
 
 ```mermaid
 flowchart TD
-    IN(["Incoming message / Telegram Update"]) --> STOP_CHK{"StoppedMessageGeneration?"}
-    STOP_CHK -- Yes --> CANCEL_DRAFT["DraftGenerationCoordinator.TryStopGeneration<br/>Cancels active turn CancellationTokenSource"]
-    CANCEL_DRAFT --> DONE_STOP(["Return immediately (bypasses turn lock)"])
+    IN(["Incoming message (текст, файл, кнопка или системное событие Telegram)"]) --> STOP_CHK{"Пользователь нажал кнопку 'Стоп'<br/>во время генерации ответа?"}
+    STOP_CHK -- Да --> CANCEL_DRAFT["Мгновенно отменяет текущую генерацию ответа<br/>(без ожидания очереди чата)"]
+    CANCEL_DRAFT --> DONE_STOP(["Завершение: генерация прервана"])
 
-    STOP_CHK -- No --> INGRESS_LOCK["Acquire per-chat _chatIngressGate"]
-    INGRESS_LOCK --> DEDUP{"control.db.processed_updates<br/>TryRecordProcessedUpdateAsync"}
-    DEDUP -- Duplicate --> DROP_DUP(["Skip duplicate silently"])
+    STOP_CHK -- Нет --> INGRESS_LOCK["Блокировка входа для этого чата<br/>(защита от гонок)"]
+    INGRESS_LOCK --> DEDUP{"Это событие уже обрабатывалось раньше?"}
+    DEDUP -- Дубликат --> DROP_DUP(["Тихо пропускаем дубликат"])
 
-    DEDUP -- New --> PRIV_CHK{"IsPrivateChat?"}
-    PRIV_CHK -- No --> LEAK_CHK{"Contains leaked /start token?"}
-    LEAK_CHK -- Yes --> BURN_TOK["SIDE EFFECT: control.db.onboarding_invites<br/>state = revoked_leaked_in_group<br/>+ security_audit_events"]
-    LEAK_CHK -- No --> AUDIT_NONPRIV["SIDE EFFECT: control.db.security_audit_events<br/>unauthorized_update_dropped"]
-    BURN_TOK --> SILENT_DROP(["Silent drop (0 outbound calls)"])
+    DEDUP -- Новое --> PRIV_CHK{"Сообщение пришло в личный чат с ботом?"}
+    PRIV_CHK -- "Нет (группа или канал)" --> LEAK_CHK{"В сообщении засветился<br/>одноразовый токен приглашения /start?"}
+    LEAK_CHK -- Да --> BURN_TOK["САЙД-ЭФФЕКТ (база): немедленно сжигаем токен приглашения<br/>+ запись инцидента в журнал безопасности"]
+    LEAK_CHK -- Нет --> AUDIT_NONPRIV["САЙД-ЭФФЕКТ (база): запись в журнал безопасности<br/>(неавторизованный чат)"]
+    BURN_TOK --> SILENT_DROP(["Тихий сброс: бот ничего не отвечает"])
     AUDIT_NONPRIV --> SILENT_DROP
 
-    PRIV_CHK -- Yes --> SENDER_CHK{"Human sender & valid IDs?"}
-    SENDER_CHK -- No --> AUDIT_UNAUTH["SIDE EFFECT: control.db.security_audit_events<br/>unauthorized_update_dropped"] --> SILENT_DROP
+    PRIV_CHK -- Да --> SENDER_CHK{"Отправитель — реальный пользователь<br/>(не бот, корректные идентификаторы)?"}
+    SENDER_CHK -- Нет --> AUDIT_UNAUTH["САЙД-ЭФФЕКТ (база): запись в журнал безопасности"] --> SILENT_DROP
 
-    SENDER_CHK -- Yes --> BIND_CHK{"Active control.db.telegram_bindings?"}
-    BIND_CHK -- No --> START_TOK{"Well-formed /start token & rate-limit ok?"}
-    START_TOK -- No --> AUDIT_REJ["SIDE EFFECT: control.db.security_audit_events<br/>invite_rejected / unauthorized_update_dropped"] --> SILENT_DROP
-    START_TOK -- Yes --> FLOW2(["Enqueue on _chatTurnGate -> Flow 2: Onboarding"])
+    SENDER_CHK -- Да --> BIND_CHK{"Пользователь уже привязан к аккаунту?"}
+    BIND_CHK -- Нет --> START_TOK{"Это корректная команда /start с приглашением<br/>и не превышен лимит попыток?"}
+    START_TOK -- Нет --> AUDIT_REJ["САЙД-ЭФФЕКТ (база): отказ по белому списку / приглашению"] --> SILENT_DROP
+    START_TOK -- Да --> FLOW2(["Переход в Сценарий 2: Подключение по приглашению"])
 
-    BIND_CHK -- Yes --> STATUS_CHK{"Account active or pending?"}
-    STATUS_CHK -- Suspended / Revoked --> AUDIT_REV["SIDE EFFECT: security_audit_events<br/>unauthorized_update_dropped"] --> SILENT_DROP
+    BIND_CHK -- Да --> STATUS_CHK{"Аккаунт активен?"}
+    STATUS_CHK -- "Заблокирован / отозван" --> AUDIT_REV["САЙД-ЭФФЕКТ (база): запись о заблокированном доступе"] --> SILENT_DROP
 
-    STATUS_CHK -- Active / Pending --> ELI_CHK{"Matches pending mid-turn elicitation?"}
-    ELI_CHK -- Yes --> ELI_RESOLVE["PendingElicitationCoordinator.TryResolveFastPathAsync<br/>Resolves awaiting TaskCompletionSource<br/>+ AnswerCallbackQuery"]
-    ELI_RESOLVE --> DONE_ELI(["Unblocks in-flight LLM turn immediately"])
+    STATUS_CHK -- "Активен / ожидает активации" --> ELI_CHK{"Это ответ на уточняющий вопрос,<br/>который ИИ прямо сейчас ждёт?"}
+    ELI_CHK -- Да --> ELI_RESOLVE["Передаём ответ прямо в ожидающий диалог ИИ<br/>TELEGRAM: убираем индикатор загрузки с кнопки"]
+    ELI_RESOLVE --> DONE_ELI(["Текущий ответ ИИ сразу продолжает работу"])
 
-    ELI_CHK -- No --> MBOT_CHK{"ManagedBotUpdate payload?"}
-    MBOT_CHK -- Yes --> FLOW7_MB(["Enqueue -> Flow 7: Register Managed Bot"])
+    ELI_CHK -- Нет --> MBOT_CHK{"Это уведомление от Telegram,<br/>что пользователь создал нового бота-специалиста?"}
+    MBOT_CHK -- Да --> FLOW7_MB(["Переход в Сценарий 7: Регистрация выделенного бота"])
 
-    MBOT_CHK -- No --> TURN_LOCK["Enqueue FIFO on per-chat _chatTurnGate<br/>ExecuteAuthorizedTurnWithErrorBoundaryAsync"]
-    TURN_LOCK --> PENDING_CHK{"Account status == PendingOnboarding?"}
-    PENDING_CHK -- Yes --> AUTO_ACT["Auto-activate account & provision topics (Flow 2)"] --> CB_CHK
-    PENDING_CHK -- No --> CB_CHK{"CallbackQuery?"}
+    MBOT_CHK -- Нет --> TURN_LOCK["Ставим сообщение в последовательную очередь чата<br/>(обработка по одному за раз)"]
+    TURN_LOCK --> PENDING_CHK{"Аккаунт ещё не завершил первичную настройку?"}
+    PENDING_CHK -- Да --> AUTO_ACT["Автоматически активируем аккаунт и создаём базовые темы (Сценарий 2)"] --> CB_CHK
+    PENDING_CHK -- Нет --> CB_CHK{"Это нажатие на кнопку под сообщением?"}
 
-    CB_CHK -- Yes --> CB_ROUTE["DispatchCallbackQueryAsync:<br/>topic:add:* -> Flow 7<br/>dep:* / utop:* -> Dependant / Topic Bind<br/>qdoc:* -> Flow 3 Quarantine Resolution<br/>chart:* -> Clinical PNG Chart<br/>wset:* / tprg:* -> Flow 5 Trainer Inline"]
+    CB_CHK -- Да --> CB_ROUTE["Разбор нажатой кнопки:<br/>- добавить тему специалиста -> Сценарий 7<br/>- управление членами семьи и привязкой тем<br/>- решение по документу в карантине -> Сценарий 3<br/>- построить график анализа -> картинка PNG в чат<br/>- изменить подход или отметить боль -> Сценарий 5"]
 
-    CB_CHK -- No --> GLOBAL_CMD{"Global command or active thread wizard?"}
-    GLOBAL_CMD -- "/cancel" --> CMD_CANCEL["Clear wizards & cancel elicitation<br/>Send confirmation"]
-    GLOBAL_CMD -- "/help" --> CMD_HELP["Send Rich Markdown Help Card"]
-    GLOBAL_CMD -- "/agents" --> FLOW7_AG(["Flow 7: Managed Specialist Bots Card"])
-    GLOBAL_CMD -- "/consult" --> FLOW6(["Flow 6: Explicit Local Persona Consultation"])
-    GLOBAL_CMD -- "/patients" --> CMD_PAT["List household patients & routes<br/>+ Add Dependant button"]
-    GLOBAL_CMD -- "/topics or root /start" --> CMD_TOP["Ensure General Physician + Personal Trainer topics<br/>Send Rich Care Team Workspace Hub"]
-    GLOBAL_CMD -- "/dependant" --> CMD_DEP["Start/advance dependant wizard<br/>or inline create dependant + Forum Topic"]
-    GLOBAL_CMD -- "Active wizard reply" --> WIZ_ADV["Advance dependant or workout edit/pain prompt"]
+    CB_CHK -- Нет --> GLOBAL_CMD{"Это системная команда или шаг диалога-мастера?"}
+    GLOBAL_CMD -- "/cancel" --> CMD_CANCEL["Сбрасываем активные мастера и ожидания<br/>TELEGRAM: отправляем подтверждение отмены"]
+    GLOBAL_CMD -- "/help" --> CMD_HELP["TELEGRAM: отправляем справку по командам и темам"]
+    GLOBAL_CMD -- "/agents" --> FLOW7_AG(["Переход в Сценарий 7: Управление выделенными ботами"])
+    GLOBAL_CMD -- "/consult" --> FLOW6(["Переход в Сценарий 6: Прямая консультация специалиста"])
+    GLOBAL_CMD -- "/patients" --> CMD_PAT["TELEGRAM: список членов семьи, их тем и кнопка 'Добавить'"]
+    GLOBAL_CMD -- "/topics или /start" --> CMD_TOP["Проверяем наличие базовых тем (Терапевт, Тренер)<br/>TELEGRAM: отправляем хаб с кнопками быстрого перехода"]
+    GLOBAL_CMD -- "/dependant" --> CMD_DEP["Запускаем или завершаем добавление члена семьи + его тему"]
+    GLOBAL_CMD -- "Ответ в активном мастере" --> WIZ_ADV["Сохраняем ответ в мастере (новый член семьи / правка подхода / боль)"]
 
-    GLOBAL_CMD -- No --> DED_BOT{"Arrived on Dedicated Managed Bot?"}
-    DED_BOT -- Yes --> DED_DISPATCH["Route directly to DedicatedBotPersona:<br/>PersonalTrainer -> Flow 5<br/>GeneralPhysician / Nutritionist / Diabetologist -> Flow 4"]
+    GLOBAL_CMD -- Нет --> DED_BOT{"Сообщение пришло в выделенного бота-специалиста?"}
+    DED_BOT -- Да --> DED_DISPATCH["Сразу направляем закреплённому специалисту:<br/>Персональный тренер -> Сценарий 5<br/>Терапевт / Нутрициолог / Диабетолог -> Сценарий 3 или 4"]
 
-    DED_BOT -- No --> ROUTE_LOOKUP{"Resolve control.db.topic_patient_routes<br/>(chatId, messageThreadId)"}
-    ROUTE_LOOKUP -- "Found: PersonalTrainer" --> FLOW5(["Flow 5: Personal Trainer"])
-    ROUTE_LOOKUP -- "Found: Clinical / Nutritionist / Diabetologist" --> FLOW4(["Flow 4: Clinical / Specialty Consultation or Flow 3 Upload"])
-    ROUTE_LOOKUP -- "Unmapped & threadId == 0" --> ROOT_FALLBACK["Ensure self topics & route as General Physician (Flow 3 / Flow 4)"]
-    ROUTE_LOOKUP -- "Unmapped & threadId &gt; 0" --> BLOCK_UNMAPPED["SIDE EFFECT: security_audit_events (unmapped_topic_blocked)<br/>Send bind-to-dependant / register-dependant buttons"]
+    DED_BOT -- Нет --> ROUTE_LOOKUP{"Определяем тему (топик) в чате"}
+    ROUTE_LOOKUP -- "Тема: Персональный тренер" --> FLOW5(["Переход в Сценарий 5: Персональный тренер"])
+    ROUTE_LOOKUP -- "Тема: Терапевт / Нутрициолог / Диабетолог" --> FLOW4(["Переход в Сценарий 3 (если файл) или Сценарий 4 (если вопрос)"])
+    ROUTE_LOOKUP -- "Общий чат (без темы)" --> ROOT_FALLBACK["Проверяем базовые темы и обрабатываем как Терапевт (Сценарий 3 или 4)"]
+    ROUTE_LOOKUP -- "Новая непривязанная тема" --> BLOCK_UNMAPPED["САЙД-ЭФФЕКТ (база): запись о блокировке непривязанной темы<br/>TELEGRAM: предлагаем привязать тему к члену семьи или создать нового"]
 
     classDef db fill:#fff3cd,stroke:#d39e00,color:#1f1f1f
     classDef tg fill:#d1e7dd,stroke:#198754,color:#1f1f1f
@@ -102,27 +109,26 @@ flowchart TD
 
 ---
 
-## Flow 2: Onboarding (`/start <token>`) & Workspace Provisioning
+## Сценарий 2. Первый вход по приглашению (`/start`) и создание рабочего пространства
 
 ```mermaid
 flowchart TD
-    IN(["Incoming message: /start &lt;token&gt;"]) --> REDEEM["control.db: RedeemInviteAtomicallyAsync<br/>Constant-time SHA-256 verify<br/>Mark invite redeemed + insert telegram_bindings"]
-    REDEEM -- Invalid / Expired / Used --> FAIL_RATE["Record failed attempt in BotSessionStateStore<br/>Silent drop"]
+    IN(["Incoming message: команда /start с кодом приглашения"]) --> REDEEM["САЙД-ЭФФЕКТ (управляющая база):<br/>сверяем хэш кода, помечаем приглашение использованным<br/>и привязываем Telegram-аккаунт к пользователю"]
+    REDEEM -- "Неверный / просрочен / уже использован" --> FAIL_RATE["Фиксируем неудачную попытку (защита от перебора)<br/>Тихий сброс без ответа"]
 
-    REDEEM -- Redeemed --> DEL_START["TELEGRAM SIDE EFFECT: DeleteMessageIfPossibleAsync<br/>Removes /start &lt;token&gt; from Telegram cloud"]
-    DEL_START --> PROV_VAULT["SIDE EFFECT: Provision & migrate SQLCipher<br/>users/&lt;userId&gt;/medical.db (schema v2) + blobs/"]
-    PROV_VAULT --> SELF_ROW["SIDE EFFECT: medical.db.patients<br/>Insert unconfirmed Self profile (no rigid DOB wizard)"]
+    REDEEM -- Успешно --> DEL_START["САЙД-ЭФФЕКТ (Telegram): удаляем исходное сообщение /start с кодом,<br/>чтобы секрет не остался в облачной истории Telegram"]
+    DEL_START --> PROV_VAULT["САЙД-ЭФФЕКТ (диск и база): создаём личную зашифрованную<br/>медицинскую базу пользователя и папку для зашифрованных файлов"]
+    PROV_VAULT --> SELF_ROW["САЙД-ЭФФЕКТ (медицинская база): создаём базовый профиль владельца<br/>(без навязчивых анкет — дата рождения и детали уточнятся позже из PDF или диалога)"]
 
-    SELF_ROW --> CREATE_GP["TELEGRAM SIDE EFFECT: CreateForumTopicAsync<br/>'General Physician — Name' (iconColor: Blue 0x6FB9F0)"]
-    CREATE_GP --> ACTIVATE["SIDE EFFECT: control.db<br/>ActivateAccountOnboardingAsync:<br/>accounts.status = active<br/>topic_patient_routes (Self, clinical -> gpThreadId)<br/>security_audit_events (onboarding_completed)"]
+    SELF_ROW --> CREATE_GP["САЙД-ЭФФЕКТ (Telegram): создаём отдельную тему (топик)<br/>'Терапевт' (синий цвет)"]
+    CREATE_GP --> ACTIVATE["САЙД-ЭФФЕКТ (управляющая база): переводим аккаунт в активный статус,<br/>привязываем тему к владельцу и пишем событие в журнал безопасности"]
 
-    ACTIVATE --> PIN_GP["TELEGRAM SIDE EFFECT: SendRichMessageAsync<br/>Welcome card in General Physician topic<br/>+ PinChatMessageIfPossibleAsync"]
+    ACTIVATE --> PIN_GP["САЙД-ЭФФЕКТ (Telegram): отправляем приветственную карточку<br/>в тему 'Терапевт' и закрепляем её"]
+    PIN_GP --> CREATE_PT["САЙД-ЭФФЕКТ (Telegram): создаём отдельную тему (топик)<br/>'Персональный тренер' (зелёный цвет)"]
+    CREATE_PT --> ROUTE_PT["САЙД-ЭФФЕКТ (управляющая база): привязываем тему тренера к владельцу<br/>+ запись в журнал безопасности"]
+    ROUTE_PT --> PIN_PT["САЙД-ЭФФЕКТ (Telegram): отправляем приветственную карточку<br/>в тему 'Персональный тренер' и закрепляем её"]
 
-    PIN_GP --> CREATE_PT["TELEGRAM SIDE EFFECT: CreateForumTopicAsync<br/>'Personal Trainer — Name' (iconColor: Green 0x8EEE98)"]
-    CREATE_PT --> ROUTE_PT["SIDE EFFECT: control.db.topic_patient_routes<br/>Upsert (Self, personal_trainer -> ptThreadId)<br/>+ security_audit_events (topic_route_bound)"]
-    ROUTE_PT --> PIN_PT["TELEGRAM SIDE EFFECT: SendTextMessageAsync<br/>Trainer welcome card in Personal Trainer topic<br/>+ PinChatMessageIfPossibleAsync"]
-
-    PIN_PT --> HUB["TELEGRAM OUTBOUND: SendRichMessageAsync (root thread #0)<br/>Care Team Workspace Hub with 1-tap URL buttons:<br/>Open General Physician | Open Personal Trainer<br/>Add Nutritionist Topic | Add Diabetologist Topic"]
+    PIN_PT --> HUB["ОТВЕТ В TELEGRAM (главный экран чата):<br/>Карточка-хаб команды специалистов с кнопками в 1 нажатие:<br/>Открыть Терапевта | Открыть Тренера<br/>Добавить тему Нутрициолога | Добавить тему Диабетолога"]
 
     classDef db fill:#fff3cd,stroke:#d39e00,color:#1f1f1f
     classDef tg fill:#d1e7dd,stroke:#198754,color:#1f1f1f
@@ -134,50 +140,50 @@ flowchart TD
 
 ---
 
-## Flow 3: Medical Document / Lab PDF / Photo Upload & Identity Quarantine
+## Сценарий 3. Загрузка PDF / фото анализов, разбор и защита от чужих документов (карантин)
 
-Shows exactly how a lab report or hospital PDF is verified, encrypted, parsed into `lab_observations` and `clinical_documents.extracted_redacted_text`, or quarantined on identity mismatch.
+Показывает полный путь медицинского файла: шифрование, извлечение показателей без участия ИИ, проверку принадлежности пациенту и сохранение в базу (откуда данные попадут в контекст в Сценарии 4).
 
 ```mermaid
 flowchart TD
-    IN(["Incoming message: PDF or Photo attachment<br/>(in Clinical/Generalist/Specialty topic)"]) --> SIZE_CHK{"FileSizeBytes &lt;= 20 MiB?"}
-    SIZE_CHK -- No --> ERR_SIZE["TELEGRAM OUTBOUND: File exceeds 20 MB notice"]
+    IN(["Incoming message: PDF или фото анализа<br/>(в теме Терапевта, Нутрициолога или Диабетолога)"]) --> SIZE_CHK{"Размер файла до 20 МБ?"}
+    SIZE_CHK -- Нет --> ERR_SIZE["ОТВЕТ В TELEGRAM: файл превышает лимит 20 МБ"]
 
-    SIZE_CHK -- Yes --> TYPING["TELEGRAM SIDE EFFECT: StartTypingPulseAsync"]
-    TYPING --> DL["DownloadFileToMemoryAsync into byte[] in RAM<br/>(zero plaintext temp files on disk)"]
-    DL --> MAGIC{"Magic bytes match<br/>PDF / PNG / JPEG / WebP / TIFF?"}
-    MAGIC -- No --> ZERO1["CryptographicOperations.ZeroMemory(rawBytes)"] --> ERR_TYPE["TELEGRAM OUTBOUND: Unsupported file type notice"]
+    SIZE_CHK -- Да --> TYPING["САЙД-ЭФФЕКТ (Telegram): включаем индикатор 'печатает...'"]
+    TYPING --> DL["Скачиваем файл строго в оперативную память<br/>(незашифрованный файл на диск не пишется никогда)"]
+    DL --> MAGIC{"Реальный формат файла — PDF или изображение<br/>(PNG / JPEG / WebP / TIFF)?"}
+    MAGIC -- Нет --> ZERO1["Стираем байты файла из оперативной памяти"] --> ERR_TYPE["ОТВЕТ В TELEGRAM: неподдерживаемый формат файла"]
 
-    MAGIC -- Yes --> SHA["Compute SHA-256 hex digest"]
-    SHA --> DUP_CHK{"SHA-256 already in<br/>medical.db.clinical_documents?"}
-    DUP_CHK -- Yes --> ZERO2["ZeroMemory(rawBytes)"] --> ERR_DUP["TELEGRAM OUTBOUND: Already stored notice"]
+    MAGIC -- Да --> SHA["Считаем контрольную сумму файла (SHA-256)"]
+    SHA --> DUP_CHK{"Точно такой же файл уже загружен<br/>в медицинскую базу?"}
+    DUP_CHK -- Да --> ZERO2["Стираем байты файла из оперативной памяти"] --> ERR_DUP["ОТВЕТ В TELEGRAM: этот документ уже есть в базе"]
 
-    DUP_CHK -- No --> SEAL["SIDE EFFECT: AesGcmEncryptedBlobStore.SaveEncryptedAsync<br/>Encrypt in RAM -> users/&lt;userId&gt;/blobs/&lt;blobId&gt;.enc<br/>(AES-256-GCM with per-account HKDF key + patient AAD)"]
-    SEAL --> EXTRACT["DeterministicPdfExtractor.ExtractAsync (in RAM):<br/>- FlateDecode / PNG-TIFF predictor decompression<br/>- Header patient name, DOB & national ID redaction<br/>- Inline & tabular EN/RU/CS lab row extraction<br/>- Redacted full narrative text lines"]
-    EXTRACT --> ZERO3["FINALLY: CryptographicOperations.ZeroMemory(rawBytes)"]
+    DUP_CHK -- Нет --> SEAL["САЙД-ЭФФЕКТ (диск): шифруем исходный файл в памяти (AES-256-GCM)<br/>личным ключом аккаунта + привязкой к пациенту и сохраняем как .enc"]
+    SEAL --> EXTRACT["Локальный разбор PDF в оперативной памяти (БЕЗ отправки в ИИ):<br/>- распаковка потоков текста PDF<br/>- поиск ФИО и даты рождения в шапке документа<br/>- вырезание номеров документов и персональных идентификаторов<br/>- извлечение строчек с анализами (EN / RU / CS)<br/>- сохранение очищенного текста всей выписки"]
+    EXTRACT --> ZERO3["ОБЯЗАТЕЛЬНО: стираем сырые байты файла из оперативной памяти"]
 
-    ZERO3 --> ID_EVAL{"PdfPatientIdentityEvaluator.Evaluate<br/>against active patient & household"}
+    ZERO3 --> ID_EVAL{"Сверяем ФИО и дату рождения из шапки документа<br/>с текущим пациентом и членами семьи"}
 
-    ID_EVAL -- "Direct Match / Unconfirmed Self /<br/>Single-patient no-conflict" --> DEMO_CONF{"Unconfirmed Self & PDF has DOB?"}
-    DEMO_CONF -- Yes --> UPD_SELF["SIDE EFFECT: medical.db.patients<br/>Confirm DateOfBirth & append verified name alias"]
-    DEMO_CONF -- No --> NORM_LABS
-    UPD_SELF --> NORM_LABS["Normalize each extracted lab row:<br/>- EmbeddedLoincRxNormCatalog -> LOINC code<br/>- UcumUnitConverter -> canonical UCUM unit<br/>- ReferenceIntervalEvaluator (lab / CALIPER pediatric / adult)<br/>- Abnormal flag (N / L / LL / H / HH)"]
+    ID_EVAL -- "Совпадает / владелец ещё без ДР /<br/>один пациент без конфликтов" --> DEMO_CONF{"У владельца ещё не была подтверждена дата рождения,<br/>а в PDF она есть?"}
+    DEMO_CONF -- Да --> UPD_SELF["САЙД-ЭФФЕКТ (медицинская база): фиксируем дату рождения<br/>и добавляем вариант написания имени из бланка"]
+    DEMO_CONF -- Нет --> NORM_LABS
+    UPD_SELF --> NORM_LABS["Приводим каждый найденный анализ к единому стандарту:<br/>- сопоставляем с международным кодом показателя (LOINC)<br/>- пересчитываем единицы измерения в стандартные (UCUM)<br/>- проверяем норму (с учётом возраста: детские/взрослые нормы)<br/>- ставим флаг: норма / ниже / критично ниже / выше / критично выше"]
 
-    NORM_LABS --> COMMIT_DB["SIDE EFFECT: medical.db (atomic tx)<br/>CommitVerifiedDocumentWithObservationsAsync:<br/>1. INSERT clinical_documents (+ extracted_redacted_text)<br/>2. INSERT lab_observations (all normalized rows)"]
-    COMMIT_DB --> AUDIT_OK["SIDE EFFECT: control.db.security_audit_events<br/>pdf_identity_verified"]
-    AUDIT_OK --> RICH_SUM["TELEGRAM OUTBOUND: SendRichMessageAsync<br/>Markdown lab table (Analyte | Value | Flag)<br/>+ collapsible Clinical Notice<br/>+ inline button 'View Trend Chart' (chart:&lt;loinc&gt;)"]
-    RICH_SUM --> CAPTION_CHK{"Message also had a text question caption?"}
-    CAPTION_CHK -- Yes --> CHAIN_FLOW4(["Immediately triggers Flow 4 Clinical Consultation<br/>with newly persisted labs & document text in context"])
-    CAPTION_CHK -- No --> END_OK(["Done"])
+    NORM_LABS --> COMMIT_DB["САЙД-ЭФФЕКТ (медицинская база, одной транзакцией):<br/>1. Сохраняем карточку документа + очищенный текст выписки<br/>2. Сохраняем все нормализованные лабораторные показатели"]
+    COMMIT_DB --> AUDIT_OK["САЙД-ЭФФЕКТ (журнал безопасности): документ проверен и принят"]
+    AUDIT_OK --> RICH_SUM["ОТВЕТ В TELEGRAM (форматированная карточка):<br/>Таблица распознанных анализов (Показатель | Значение | Флаг)<br/>+ сворачиваемая медицинская заметка<br/>+ кнопка 'Показать график динамики'"]
+    RICH_SUM --> CAPTION_CHK{"К файлу была подпись с вопросом?"}
+    CAPTION_CHK -- Да --> CHAIN_FLOW4(["Сразу запускаем Сценарий 4 (консультация):<br/>новые анализы и текст документа уже в базе и сразу попадут в контекст ИИ"])
+    CAPTION_CHK -- Нет --> END_OK(["Готово"])
 
-    ID_EVAL -- "Hard DOB Conflict /<br/>Household Mismatch /<br/>Unrecognized Name / Missing DOB" --> STAGE["SIDE EFFECT: medical.db.document_intake_staging<br/>StageQuarantinedDocumentAsync (resolution_state = awaiting_user)<br/>+ control.db.security_audit_events (pdf_identity_quarantined)<br/>+ Register 8-char token in BotSessionStateStore"]
-    STAGE --> PROMPT_Q["TELEGRAM OUTBOUND: SendTextMessageAsync<br/>Quarantine prompt with allowed buttons only:<br/>- Hard DOB mismatch: Route to Dependant | Add Family Member | Discard<br/>  (NO 'Import Anyway' override allowed)<br/>- Soft mismatch: Confirm Alias / Confirm | Route | Discard"]
+    ID_EVAL -- "Жёсткий конфликт даты рождения /<br/>совпадает с другим членом семьи /<br/>незнакомое имя / нет даты рождения" --> STAGE["САЙД-ЭФФЕКТ (медицинская база): кладём документ в КАРАНТИН<br/>(в контекст ИИ он НЕ попадает!)<br/>+ запись в журнал безопасности + временный токен выбора"]
+    STAGE --> PROMPT_Q["ОТВЕТ В TELEGRAM: предупреждение о несовпадении личности + кнопки:<br/>- При конфликте даты рождения: Перенаправить члену семьи | Добавить члена семьи | Удалить<br/>  (кнопки 'Всё равно импортировать сюда' НЕТ — защита от смешивания карт)<br/>- При мягком несовпадении: Подтвердить | Перенаправить | Удалить"]
 
-    PROMPT_Q --> CB_Q(["Incoming CallbackQuery: qdoc:&lt;token&gt;:&lt;action&gt;"])
-    CB_Q -- discard --> ACT_DISC["SIDE EFFECT: Delete blobs/&lt;id&gt;.enc<br/>staging.resolution_state = discarded<br/>+ security_audit_events (pdf_identity_discarded)"] --> EDIT_Q["Edit message: Discarded"]
-    CB_Q -- route --> ACT_ROUTE["Verify target dependant DOB compatibility<br/>Reseal AES-GCM blob with target patient AAD<br/>Ensure dependant Forum Topic -> Commit to target patient<br/>+ security_audit_events (pdf_identity_rerouted)"] --> EDIT_R["Edit message: Routed to Dependant Topic"]
-    CB_Q -- newdep --> ACT_NEWDEP["Start dependant wizard linked to quarantine token<br/>On completion: create dependant + topic + commit"]
-    CB_Q -- "alias / nohdr (soft only)" --> ACT_CONF["Optionally append verified alias to patients<br/>staging.resolution_state = committed<br/>CommitVerifiedDocumentWithObservationsAsync"] --> EDIT_C["Edit message: Confirmed"]
+    PROMPT_Q --> CB_Q(["Incoming message: нажатие кнопки по карантину"])
+    CB_Q -- Удалить --> ACT_DISC["САЙД-ЭФФЕКТ (диск и база): удаляем зашифрованный файл с диска,<br/>помечаем запись отклонённой + пишем в журнал безопасности"] --> EDIT_Q["TELEGRAM: меняем сообщение на 'Документ удалён'"]
+    CB_Q -- Перенаправить --> ACT_ROUTE["Проверяем совместимость даты рождения с выбранным членом семьи,<br/>перешифровываем файл под нового пациента, создаём его тему при необходимости,<br/>сохраняем документ и анализы в его карту + запись в журнал"] --> EDIT_R["TELEGRAM: меняем сообщение на 'Перенаправлено в тему члена семьи'"]
+    CB_Q -- "Добавить члена семьи" --> ACT_NEWDEP["Запускаем диалог добавления члена семьи,<br/>после завершения создаём его тему и сохраняем документ туда"]
+    CB_Q -- "Подтвердить (только мягкий случай)" --> ACT_CONF["При необходимости добавляем вариант имени в профиль,<br/>переносим документ и анализы из карантина в основную карту"] --> EDIT_C["TELEGRAM: меняем сообщение на 'Подтверждено и сохранено'"]
 
     classDef db fill:#fff3cd,stroke:#d39e00,color:#1f1f1f
     classDef tg fill:#d1e7dd,stroke:#198754,color:#1f1f1f
@@ -189,67 +195,66 @@ flowchart TD
 
 ---
 
-## Flow 4: Clinical & Specialty Consultation — How Labs & Documents Enter LLM Context
+## Сценарий 4. Консультация врача и точный путь данных в контекст ИИ
 
-Covers **General Physician**, **Diabetologist**, and **Nutritionist** (whether in a Private-Chat Forum Topic, root thread `#0`, or a dedicated Managed Specialist Bot).
+Работает для **Терапевта**, **Диабетолога** и **Нутрициолога** (в темах личного чата или в выделенных ботах).
 
 ```mermaid
 flowchart TD
-    IN(["Incoming message: Clinical / Nutrition / Diabetes question"]) --> START_DRAFT["TELEGRAM SIDE EFFECT: DraftGenerationCoordinator<br/>SendMessageDraftAsync (text = empty, canStop = true)<br/>Shows native Telegram 'Thinking...' animation + Stop button<br/>+ StartTypingPulseAsync"]
-    START_DRAFT --> NAMES["Load household names & doc header names<br/>for LlmPromptPiiScrubber blocklist"]
-    NAMES --> HUB_INIT["Create LocalPersonaConsultationHub (MaxDepth = 2)<br/>& scoped IElicitationBridge"]
-    HUB_INIT --> STAGE_BASE["STREAMING DRAFT: sendRichMessageDraft<br/>'Persona: reviewing medical record and clinical context...'"]
+    IN(["Incoming message: медицинский вопрос<br/>(или подпись к загруженному анализу)"]) --> START_DRAFT["САЙД-ЭФФЕКТ (Telegram): запускаем живой черновик ответа<br/>(анимация 'Думает...' + кнопка 'Стоп') + индикатор 'печатает...'"]
+    START_DRAFT --> NAMES["Собираем список всех имён семьи и имён из шапок PDF,<br/>чтобы гарантированно вырезать их перед отправкой в ИИ"]
+    NAMES --> STAGE_BASE["ЧЕРНОВИК В TELEGRAM: 'изучаю медкарту и контекст...'"]
 
-    STAGE_BASE --> HYDRATE["HYDRATE FROM SQLCIPHER medical.db -> ClinicalTurnLedger:<br/>1. patients (profile, DOB, sex, allergies, chronic conditions)<br/>2. lab_observations (up to 100 rows: LOINC, canonical value, unit, flag)<br/>3. clinical_documents (top 10 verified docs + extracted_redacted_text up to 4000 chars)<br/>4. medications_and_supplements (active & recent regimens)<br/>5. anthropometrics_timeseries (up to 20 rows)<br/>6. symptom_episodes (up to 20 ongoing rows)"]
+    STAGE_BASE --> HYDRATE["ЗАГРУЗКА ИЗ ЗАШИФРОВАННОЙ МЕДБАЗЫ В КОНТЕКСТ ТЕКУЩЕГО ХОДА:<br/>1. Профиль пациента (возраст, пол, аллергии, хронические диагнозы)<br/>2. До 100 последних лабораторных анализов (значение, единицы, норма, флаг)<br/>3. До 10 последних проверенных документов (очищенный текст до 4000 символов каждый)<br/>4. Активные лекарства и добавки<br/>5. До 20 последних измерений (вес, рост, давление и т.д.)<br/>6. До 20 актуальных симптомов"]
 
-    HYDRATE --> PRECALC["DETERMINISTIC ClinicalEngine PRECOMPUTATION (zero LLM math):<br/>- ChronologicalAge & Pediatric (&lt;18y) vs Adult mode<br/>- EvaluateLabInterferences (e.g., Biotin 72h washout)<br/>- ComputeEgfrAuto (Bedside Schwartz &lt;18y / CKD-EPI 2021 &gt;=18y)<br/>Store provenance IDs in ClinicalTurnLedger"]
+    HYDRATE --> PRECALC["ЛОКАЛЬНЫЕ ТОЧНЫЕ РАСЧЁТЫ (БЕЗ ИИ — никакой 'устной' математики от модели):<br/>- точный возраст и выбор режима: педиатрический (младше 18 лет) или взрослый<br/>- проверка лекарственно-лабораторных интерференций (например, биотин искажает анализы)<br/>- расчёт функции почек eGFR по детской или взрослой формуле<br/>Все результаты расчётов получают уникальные идентификаторы для проверки"]
 
-    PRECALC --> SESS_DB["SIDE EFFECT: medical.db.copilot_sessions<br/>Upsert session binding if missing or pediatric/adult mode changed"]
+    PRECALC --> SESS_DB["САЙД-ЭФФЕКТ (медбаза): сохраняем/обновляем привязку сессии диалога<br/>(при смене детского/взрослого режима сессия сбрасывается на новую)"]
 
-    SESS_DB --> REDFLAG{"ClinicalRedFlagDetector.Detect<br/>Acute symptom or panic lab?"}
-    REDFLAG -- Yes --> EMERG_SHORT["Short-circuit LLM! Build immediate localized emergency directive (112/155/911)"] --> FORMAT_OUT
+    SESS_DB --> REDFLAG{"Локальный детектор опасных состояний:<br/>есть критические симптомы или 'панические' значения анализов?"}
+    REDFLAG -- Да --> EMERG_SHORT["Останавливаем цепочку ИИ!<br/>Сразу формируем экстренную инструкцию (вызов 112 / 155 / 911)"] --> FORMAT_OUT
 
-    REDFLAG -- No --> SCRUB["LlmPromptPiiScrubber.Scrub<br/>Replaces names, DOBs, national IDs, phones, emails<br/>with [PATIENT] / [DOB_REDACTED]"]
+    REDFLAG -- Нет --> SCRUB["ОБЕЗЛИЧИВАНИЕ ПЕРЕД ОТПРАВКОЙ В ИИ:<br/>вырезаем ФИО, даты рождения, номера документов, телефоны, email<br/>и заменяем на безопасные метки вроде [PATIENT]"]
 
-    SCRUB --> STAGE1["LLM STAGE 1: ClinicalTriageRouter<br/>(Primary model, ReasoningEffort = low)<br/>Tools: get_patient_clinical_snapshot, get_lab_observations,<br/>get_medications, get_anthropometrics, get_symptom_episodes,<br/>update_patient_demographics"]
-    STAGE1 -. "if user shared DOB/sex/allergy" .-> DEMO_WR["SIDE EFFECT: medical.db.patients<br/>Update demographics/allergies/chronic conditions<br/>(confirmed DOB is immutable)"]
-    STAGE1 --> ELI_NEED{"RequiresClarificationBeforeAdvice?"}
-    ELI_NEED -- Yes --> ELI_ASK["TELEGRAM SIDE EFFECT: Send clarifying question + inline choices<br/>Awaits user reply resolved via Flow 1 elicitation fast-path<br/>Scrubs reply -> appends [Clarification] to prompt"]
-    ELI_NEED -- No --> STAGE2_CHK
+    SCRUB --> STAGE1["ЭТАП 1 ИИ — Первичная сортировка (основная модель, быстрый режим):<br/>понимает суть запроса, каких профильных специалистов подключить<br/>и нужно ли уточнить детали у пациента.<br/>Может прочитать данные карты или сохранить новые факты (например, вес/аллергию)"]
+    STAGE1 -. "если пользователь сообщил аллергию, диагноз или ДР" .-> DEMO_WR["САЙД-ЭФФЕКТ (медбаза): обновляем профиль пациента<br/>(уже подтверждённую дату рождения изменить нельзя)"]
+    STAGE1 --> ELI_NEED{"Нужно срочно уточнить симптомы или контекст<br/>до того, как давать совет?"}
+    ELI_NEED -- Да --> ELI_ASK["САЙД-ЭФФЕКТ (Telegram): бот задаёт короткий уточняющий вопрос с кнопками<br/>и ждёт ответ пользователя (ответ приходит мгновенно в обход очереди из Сценария 1),<br/>затем обезличивает его и добавляет к вопросу"]
+    ELI_NEED -- Нет --> STAGE2_CHK
     ELI_ASK --> STAGE2_CHK
 
-    STAGE2_CHK{"Parallel Stage 2:<br/>Vault has labs or docs?"}
-    STAGE2_CHK -- Yes --> STAGE2_LAB["LLM STAGE 2: ClinicalLabAnalyst<br/>(Primary model, ReasoningEffort = low)<br/>Input: BuildLedgerContextPrompt (ALL hydrated labs, doc excerpts,<br/>meds, symptoms, calculations, evidence chunks)<br/>Tools: vault reads + get_clinical_document_excerpts + ClinicalEngine calculators"]
-    STAGE2_CHK -- No --> SKIP_LAB["Skip LabAnalyst LLM call (empty LabAnalystReportDto)"]
+    STAGE2_CHK{"Параллельный Этап 2:<br/>есть ли у пациента анализы или документы в карте?"}
+    STAGE2_CHK -- Да --> STAGE2_LAB["ЭТАП 2 ИИ — Аналитик лаборатории (основная модель, быстрый режим):<br/>ПОЛУЧАЕТ В ПРОМПТ все загруженные анализы, тексты документов (до 4000 симв.),<br/>лекарства, симптомы и точные расчёты + может точечно добирать выдержки и калькуляторы"]
+    STAGE2_CHK -- Нет --> SKIP_LAB["Пропускаем вызов Аналитика лаборатории (экономим время)"]
 
-    STAGE2_CHK --> GROUND["EXTERNAL HTTP (Parallel): CompositeBiomedicalEvidenceProvider<br/>1. OutboundPhiQueryFirewall strips/blocks ANY PHI<br/>2. Query PubMed / MedlinePlus / OpenFDA / DailyMed / etc.<br/>3. SIDE EFFECT: Cache in medical.db.grounding_evidence_cache & chunks<br/>4. Record EvidenceChunk (with VerbatimExcerpt) in ClinicalTurnLedger"]
+    STAGE2_CHK --> GROUND["ВНЕШНИЙ ПОИСК ДОКАЗАТЕЛЬНОЙ МЕДИЦИНЫ (параллельно):<br/>1. Жёсткий фильтр проверяет, что в поисковом запросе НЕТ персональных данных<br/>2. Поиск по открытым источникам (PubMed, MedlinePlus, OpenFDA, DailyMed и др.)<br/>3. САЙД-ЭФФЕКТ (медбаза): кэшируем найденные статьи и дословные фрагменты<br/>4. Сохраняем дословные цитаты в контекст текущего хода"]
 
     STAGE2_LAB --> STAGE3
     SKIP_LAB --> STAGE3
-    GROUND --> STAGE3["STREAMING DRAFT: 'consulting clinical specialties and evidence...'<br/>LLM STAGE 3 (Parallel): Domain Specialists<br/>EndocrinologyMetabolic / Gastroenterology / Dermatology / Pediatrics (&lt;18y mandatory)<br/>Input: BuildLedgerContextPrompt + LabAnalystReport<br/>Tools: vault reads + calculators + search_biomedical_evidence"]
+    GROUND --> STAGE3["ЧЕРНОВИК В TELEGRAM: 'советуюсь с профильными специалистами и справочниками...'<br/>ЭТАП 3 ИИ (параллельно) — Профильные специалисты:<br/>Эндокринолог / Гастроэнтеролог / Дерматолог / Педиатр (обязателен младше 18 лет)<br/>ПОЛУЧАЮТ В ПРОМПТ: весь срез медкарты + отчёт аналитика лаборатории + инструменты"]
 
-    STAGE3 --> STAGE4["STREAMING DRAFT: 'drafting structured clinical guidance...'<br/>LLM STAGE 4: ClinicalSynthesis<br/>(Primary model, ReasoningEffort = medium, persona framing)<br/>Input: BuildLedgerContextPrompt (labs, doc excerpts up to 4000 chars,<br/>verbatim evidence chunks up to 700 chars) + LabReport + SpecialistOpinions<br/>Tools: vault reads + search_biomedical_evidence + consult_specialist_persona"]
-    STAGE4 -. "optional tool call" .-> FLOW6_CALL(["Flow 6: Local Persona-to-Persona Consultation<br/>Records SpecialistConsultationRecord"])
+    STAGE3 --> STAGE4["ЧЕРНОВИК В TELEGRAM: 'готовлю структурированный ответ...'<br/>ЭТАП 4 ИИ — Главный синтезатор (основная модель, средний режим, роль активной персоны):<br/>ПОЛУЧАЕТ В ПРОМПТ:<br/>- все анализы и выдержки из документов (до 4000 симв.)<br/>- дословные цитаты из мед. справочников (до 8 штук по 700 симв.)<br/>- отчёт аналитика лаборатории и мнения профильных специалистов<br/>Может дополнительно позвать другого локального специалиста (Сценарий 6)"]
+    STAGE4 -. "если нужен совет другой локальной персоны" .-> FLOW6_CALL(["Сценарий 6: Локальная консультация специалиста<br/>(например, Терапевт спрашивает Нутрициолога или Тренера)"])
 
-    STAGE4 --> EMOJI1["ADR-012 StripEmojisAndDecorativeSymbols"]
-    EMOJI1 --> STAGE5["STREAMING DRAFT: 'verifying clinical safety and citations...'<br/>STAGE 5: ClinicalEntailmentGate (OnAgentStop)<br/>A) Deterministic checks: valid ledger IDs, pediatric bounds, anti-sycophancy, disclaimer, locale<br/>B) Cross-Model LLM Verifier (VerifierModel, ReasoningEffort = low, tools = none)<br/>   Receives: InTurnObservations, InTurnClinicalDocuments (&lt;=2000 chars),<br/>   InTurnCalculationProvenanceIds, InTurnEvidenceChunks (VerbatimExcerpt &lt;=900 chars)"]
+    STAGE4 --> EMOJI1["Очищаем текст от лишних эмодзи и декоративных символов"]
+    EMOJI1 --> STAGE5["ЧЕРНОВИК В TELEGRAM: 'проверяю безопасность и точность ссылок...'<br/>ЭТАП 5 — Двойной контроль безопасности и фактов:<br/>А) Жёсткие локальные правила: все упомянутые ID анализов/расчётов реально существуют,<br/>   соблюдены детские ограничения, нет поддакивания, есть медицинский дисклеймер<br/>Б) НЕЗАВИСИМАЯ ВТОРАЯ МОДЕЛЬ-ПРОВЕРЯЮЩИЙ (без инструментов):<br/>   сверяет текст ответа с реальными анализами, текстами документов (до 2000 симв.),<br/>   точными расчётами и цитатами справочников — нет ли выдумок или галлюцинаций"]
 
-    STAGE5 --> VERDICT{"Approved?"}
-    VERDICT -- "Blocked (first pass)" --> REV["Bounded 1-pass revision:<br/>Re-run Stage 4 with scrubbed MANDATORY_REVISION_DIRECTIVES<br/>-> Re-run Stage 5 Verifier"]
-    REV --> REV_CHK{"Revised Approved?"}
-    REV_CHK -- Yes --> FORMAT_OUT
-    REV_CHK -- No --> SAFE_FALLBACK["Build deterministic grounded safe fallback advice"] --> FORMAT_OUT
-    VERDICT -- Yes --> FORMAT_OUT
+    STAGE5 --> VERDICT{"Проверка пройдена?"}
+    VERDICT -- "Нет (первая попытка)" --> REV["1 автоматическая доработка:<br/>отправляем замечания обратно в Этап 4 -> повторная проверка на Этапе 5"]
+    REV --> REV_CHK{"После доработки пройдено?"}
+    REV_CHK -- Да --> FORMAT_OUT
+    REV_CHK -- Нет --> SAFE_FALLBACK["Подставляем безопасный проверенный шаблонный ответ<br/>(сырой непроверенный текст пользователю не уходит)"] --> FORMAT_OUT
+    VERDICT -- Да --> FORMAT_OUT
 
-    FORMAT_OUT["RichMessageFormatter.FormatClinicalTurnMarkdown:<br/>- Heading: Persona — Patient<br/>- Bullet findings & follow-up questions<br/>- Collapsible details: Local Specialist Consultations<br/>- Collapsible details: Clinical Notice / Disclaimer"]
-    FORMAT_OUT --> PREVIEW["TELEGRAM SIDE EFFECT: SendRichMessageDraftAsync<br/>Animated preview of verified Markdown"]
-    PREVIEW --> SEND_FINAL["TELEGRAM OUTBOUND: SendRichMessageAsync<br/>(auto-fallback to SendTextMessageAsync if needed)"]
-    SEND_FINAL --> CHART_CHK{"RequestedCharts present?"}
-    CHART_CHK -- Yes --> CHART_PNG["Render in-memory PNG via InMemoryClinicalChartRenderer (0 disk files)<br/>TELEGRAM OUTBOUND: SendPhotoPngAsync"]
-    CHART_CHK -- No --> END_CLIN(["Dispose DraftStreamSession & TypingIndicatorLease"])
+    FORMAT_OUT["Сборка красивого сообщения:<br/>- Заголовок (Специалист — Пациент)<br/>- Структурированные выводы и вопросы на уточнение<br/>- Сворачиваемый блок: консультации локальных специалистов (если были)<br/>- Сворачиваемый блок: медицинское предупреждение"]
+    FORMAT_OUT --> PREVIEW["САЙД-ЭФФЕКТ (Telegram): обновляем живой черновик финальным текстом"]
+    PREVIEW --> SEND_FINAL["ОТВЕТ В TELEGRAM: отправляем финальное форматированное сообщение<br/>(с защитой от пересылки при необходимости)"]
+    SEND_FINAL --> CHART_CHK{"Нужно приложить график динамики анализов?"}
+    CHART_CHK -- Да --> CHART_PNG["Рисуем график PNG строго в оперативной памяти (0 файлов на диске)<br/>ОТВЕТ В TELEGRAM: отправляем картинку графика"]
+    CHART_CHK -- Нет --> END_CLIN(["Завершаем сессию черновика и выключаем 'печатает...'"])
     CHART_PNG --> END_CLIN
 
-    START_DRAFT -. "User taps Stop button" .-> USER_STOP["OperationCanceledException caught cleanly<br/>TELEGRAM OUTBOUND: 'Response generation stopped.'"]
+    START_DRAFT -. "Пользователь нажал 'Стоп'" .-> USER_STOP["Генерация корректно прерывается<br/>ОТВЕТ В TELEGRAM: 'Генерация ответа остановлена.'"]
 
     classDef db fill:#fff3cd,stroke:#d39e00,color:#1f1f1f
     classDef llm fill:#e2d9f3,stroke:#6f42c1,color:#1f1f1f
@@ -263,49 +268,49 @@ flowchart TD
 
 ---
 
-## Flow 5: Personal Trainer Coaching, Workout Logging & Inline Edits
+## Сценарий 5. Персональный тренер, быстрый лог тренировок и правка подходов
 
-Shows how Personal Trainer operates strictly inside `ITrainerPatientScope` (zero raw lab/document write or raw lab read access — only a read-only medical safety snapshot + workout diary).
+Тренер **строго изолирован** от сырых медицинских анализов и PDF-выписок: он видит только краткий срез противопоказаний и ограничений для спорта + ваш дневник тренировок.
 
 ```mermaid
 flowchart TD
-    IN(["Incoming message in Personal Trainer topic or managed bot"]) --> DOC_CHK{"Has PDF or photo attachment?"}
-    DOC_CHK -- Yes --> REFUSE_DOC["TELEGRAM SIDE EFFECT: DeleteMessageIfPossibleAsync<br/>Zero bytes downloaded or stored<br/>TELEGRAM OUTBOUND: Localized refusal pointing to General Physician topic"]
+    IN(["Incoming message в теме Персонального тренера<br/>(или в выделенном боте Тренера)"]) --> DOC_CHK{"Прикреплён PDF или фото?"}
+    DOC_CHK -- Да --> REFUSE_DOC["САЙД-ЭФФЕКТ (Telegram): немедленно удаляем сообщение с файлом<br/>(файл даже не скачивается на сервер)<br/>ОТВЕТ В TELEGRAM: медицинские файлы нужно отправлять в тему Терапевта"]
 
-    DOC_CHK -- No --> SESS_UP["SIDE EFFECT: medical.db.copilot_sessions<br/>Upsert personal_trainer session"]
-    SESS_UP --> SUBCMD{"Command type?"}
+    DOC_CHK -- Нет --> SESS_UP["САЙД-ЭФФЕКТ (медбаза): обновляем сессию тренера"]
+    SESS_UP --> SUBCMD{"Тип сообщения?"}
 
-    SUBCMD -- "/trainer progress [exercise]" --> CHART_TR["Load workout_sessions & workout_sets<br/>Render in-memory PNG via InMemoryTrainingProgressionChartRenderer<br/>TELEGRAM OUTBOUND: SendPhotoPngAsync + exercise quick-pick buttons"]
+    SUBCMD -- "Команда прогресса по тренировкам" --> CHART_TR["Читаем историю тренировок и подходов из базы,<br/>рисуем график прогресса PNG в памяти<br/>ОТВЕТ В TELEGRAM: график + кнопки быстрого выбора упражнений"]
 
-    SUBCMD -- "/trainer start" --> START_TR["Ensure Personal Trainer Forum Topic (Green 0x8EEE98)<br/>Send & pin status card"]
+    SUBCMD -- "Запуск / статус тренера" --> START_TR["Проверяем тему 'Персональный тренер' (зелёный цвет)<br/>TELEGRAM: отправляем и закрепляем карточку статуса"]
 
-    SUBCMD -- "Free text or /trainer goal / routine" --> DRAFT_TR["TELEGRAM SIDE EFFECT: StartDraftSessionAsync ('Thinking...', canStop = true)<br/>+ StartTypingPulseAsync"]
-    DRAFT_TR --> EXERT_CHK{"ExertionalRedFlagDetector.Detect<br/>(chest pain, syncope, acute tear, radicular deficit)?"}
-    EXERT_CHK -- Yes --> STOP_EXERT["Short-circuit LLM!<br/>TELEGRAM OUTBOUND: Urgent stop-exertion & medical evaluation Rich Message"]
+    SUBCMD -- "Текст тренировки, цель или вопрос" --> DRAFT_TR["САЙД-ЭФФЕКТ (Telegram): запускаем живой черновик ('Думает...' + 'Стоп')<br/>+ индикатор 'печатает...'"]
+    DRAFT_TR --> EXERT_CHK{"Локальный детектор опасных симптомов на нагрузке:<br/>боль в груди, обморок, острый разрыв, онемение?"}
+    EXERT_CHK -- Да --> STOP_EXERT["Останавливаем ИИ!<br/>ОТВЕТ В TELEGRAM: немедленно прекратить тренировку и обратиться к врачу"]
 
-    EXERT_CHK -- No --> FAST_LOG{"Pure workout log fast-path?<br/>(WorkoutFeedbackParser succeeds, no coaching question)"}
-    FAST_LOG -- Yes --> DET_LOG["Deterministic WorkoutFeedbackParser + TrainingAnalyticsCalculator:<br/>Exact decimal tonnage & rep-capped Epley/Brzycki e1RM (suppressed if &lt;18y)<br/>SIDE EFFECT: INSERT medical.db.workout_sessions & workout_sets"]
-    DET_LOG --> LOG_CARD["Register Edit/Pain callback token in BotSessionStateStore<br/>TELEGRAM OUTBOUND: SendRichMessageAsync<br/>Markdown workout table + [Edit Set] [Report Pain] buttons"]
+    EXERT_CHK -- Нет --> FAST_LOG{"Это просто запись выполненной тренировки<br/>(подходы/веса/повторы) без вопроса?"}
+    FAST_LOG -- Да --> DET_LOG["Локальный парсер и калькулятор (БЕЗ ИИ):<br/>точно считает тоннаж и расчётный разовый максимум (отключается младше 18 лет)<br/>САЙД-ЭФФЕКТ (медбаза): сохраняем тренировку и подходы"]
+    DET_LOG --> LOG_CARD["ОТВЕТ В TELEGRAM: таблица записанной тренировки<br/>+ кнопки 'Изменить подход' и 'Сообщить о боли'"]
 
-    LOG_CARD -. "User taps [Edit Set] or [Report Pain]" .-> MUT_PROMPT["Send ForceReply prompt -> User replies with new reps/load or pain details<br/>SIDE EFFECT: UPDATE medical.db.workout_sets & recompute tonnage/e1RM<br/>TELEGRAM OUTBOUND: EditMessageTextAsync on confirmation card"]
+    LOG_CARD -. "Пользователь нажал 'Изменить подход' или 'Сообщить о боли'" .-> MUT_PROMPT["TELEGRAM: просим ввести новый вес/повторы или описание боли<br/>САЙД-ЭФФЕКТ (медбаза): обновляем подход и пересчитываем тоннаж<br/>TELEGRAM: обновляем карточку тренировки на месте"]
 
-    FAST_LOG -- No --> LOAD_GOAL["Read active training_goals from medical.db"]
-    LOAD_GOAL --> COACH["STREAMING DRAFT: 'drafting strength and progression guidance...'<br/>LLM: PersonalTrainerCoach (Primary model, ReasoningEffort = medium)<br/>Scoped tools (ITrainerPatientScope ONLY — zero clinical writes):<br/>- get_active_training_goal / set_training_goal (writes training_goals)<br/>- log_workout_feedback / update_workout_set (writes workout_sessions/sets)<br/>- get_training_diary_analysis (deterministic ACWR, tonnage, e1RM, plateaus)<br/>- get_readonly_medical_training_profile (distilled safety constraints ONLY)<br/>- search_sports_medicine_evidence (PHI-firewalled grounding)<br/>- consult_specialist_persona -> Flow 6 (consult Physician / Diabetologist / Nutritionist)"]
+    FAST_LOG -- Нет --> LOAD_GOAL["Читаем текущую тренировочную цель из базы"]
+    LOAD_GOAL --> COACH["ЧЕРНОВИК В TELEGRAM: 'составляю рекомендации по тренировкам...'<br/>ИИ-Тренер (основная модель, средний режим)<br/>Доступные инструменты (БЕЗ права менять медкарту и читать сырые анализы):<br/>- читать/обновлять цель тренировок<br/>- записывать/править тренировку<br/>- локальная аналитика нагрузки (тоннаж, плато, перетренированность)<br/>- ТОЛЬКО read-only сводка медицинских ограничений безопасности<br/>- поиск по спортивной медицине (без персональных данных)<br/>- локальная консультация врача/диабетолога/нутрициолога (Сценарий 6)"]
 
-    COACH --> EMOJI_TR["ADR-012 StripEmojisAndDecorativeSymbols"]
-    EMOJI_TR --> GATE_TR["STREAMING DRAFT: 'verifying training load safety...'<br/>PersonalTrainerSafetyGate (OnAgentStop):<br/>A) Deterministic checks: prerequisite tools called, decimal metrics, youth &lt;18y bounds<br/>B) Cross-Model PersonalTrainerSafetyVerifier (VerifierModel, ReasoningEffort = low, tools = none)"]
+    COACH --> EMOJI_TR["Убираем лишние эмодзи"]
+    EMOJI_TR --> GATE_TR["ЧЕРНОВИК В TELEGRAM: 'проверяю безопасность тренировочной нагрузки...'<br/>Двойной контроль безопасности тренера:<br/>А) Локальные правила: проверены ли мед. ограничения, точная ли математика,<br/>   соблюдены ли возрастные ограничения (младше 18 лет)<br/>Б) Независимая вторая модель-проверяющий (без инструментов)"]
 
-    GATE_TR --> TR_OK{"Approved?"}
-    TR_OK -- "Blocked (first pass)" --> TR_REV["Bounded 1-pass coach revision -> re-verify"]
-    TR_REV --> TR_REV_OK{"Approved?"}
-    TR_REV_OK -- No --> TR_FALLBACK["Deterministic safe trainer fallback"] --> TR_SEND
-    TR_REV_OK -- Yes --> SAVE_ROUT
-    TR_OK -- Yes --> SAVE_ROUT{"Has non-red-flag ProposedRoutine?"}
+    GATE_TR --> TR_OK{"Проверка пройдена?"}
+    TR_OK -- "Нет (первая попытка)" --> TR_REV["1 автоматическая доработка плана -> повторная проверка"]
+    TR_REV --> TR_REV_OK{"После доработки пройдено?"}
+    TR_REV_OK -- Нет --> TR_FALLBACK["Безопасный шаблонный ответ тренера"] --> TR_SEND
+    TR_REV_OK -- Да --> SAVE_ROUT
+    TR_OK -- Да --> SAVE_ROUT{"В ответе есть новая программа тренировок?"}
 
-    SAVE_ROUT -- Yes --> NORM_UUID["Normalize RoutineId & GoalId to valid RFC 9562 UUIDv7<br/>SIDE EFFECT: INSERT medical.db.training_routines<br/>(bound to in-turn medical safety snapshot JSON)"] --> TR_SEND
-    SAVE_ROUT -- No --> TR_SEND
+    SAVE_ROUT -- Да --> NORM_UUID["Приводим идентификаторы программы и цели к корректному формату<br/>САЙД-ЭФФЕКТ (медбаза): сохраняем программу тренировок<br/>вместе со снимком актуальных мед. ограничений"] --> TR_SEND
+    SAVE_ROUT -- Нет --> TR_SEND
 
-    TR_SEND["RichMessageFormatter.FormatTrainerTurnMarkdown:<br/>- Coaching text + Markdown routine tables per day<br/>- Collapsible details: Local Specialist Consultations<br/>- Collapsible details: Training Safety Notice<br/>SendRichMessageDraftAsync -> SendRichMessageAsync"]
+    TR_SEND["Сборка красивого сообщения:<br/>- Рекомендации + таблицы программы тренировок по дням<br/>- Сворачиваемый блок: консультации локальных врачей (если были)<br/>- Сворачиваемый блок: заметка по безопасности<br/>ЧЕРНОВИК -> ОТВЕТ В TELEGRAM"]
 
     classDef db fill:#fff3cd,stroke:#d39e00,color:#1f1f1f
     classDef llm fill:#e2d9f3,stroke:#6f42c1,color:#1f1f1f
@@ -319,35 +324,35 @@ flowchart TD
 
 ---
 
-## Flow 6: Local Persona-to-Persona Collaboration (`consult_specialist_persona` & `/consult`)
+## Сценарий 6. Локальное общение специалистов между собой (внутри сервера)
 
-Local specialist personas (**General Physician**, **Personal Trainer**, **Nutritionist**, **Diabetologist**) talk to each other strictly in-process inside the same encrypted user vault — no PHI ever leaves via Telegram bot-to-bot network messages.
+Локальные персоны (**Терапевт**, **Персональный тренер**, **Нутрициолог**, **Диабетолог**) советуются друг с другом **напрямую внутри памяти сервера** на той же зашифрованной карте пользователя — никакие медицинские данные не пересылаются через сеть Telegram между ботами.
 
 ```mermaid
 flowchart TD
-    IN(["Incoming message:<br/>A) Explicit '/consult &lt;persona&gt; &lt;question&gt;'<br/>OR B) Active LLM calls tool consult_specialist_persona"]) --> PARSE["SpecialistPersonaPromptCatalog.TryParsePersonaAlias<br/>Resolves: general_physician | personal_trainer | nutritionist | diabetologist"]
-    PARSE -- Unknown --> ERR_P["Return invalid_persona error to caller / usage hint to user"]
+    IN(["Incoming message:<br/>А) Команда пользователя '/consult специалист вопрос'<br/>ИЛИ Б) Активная модель сама вызывает консультацию другого специалиста"]) --> PARSE["Определяем целевого специалиста:<br/>Терапевт | Персональный тренер | Нутрициолог | Диабетолог"]
+    PARSE -- "Неизвестная роль" --> ERR_P["Возвращаем подсказку со списком доступных специалистов"]
 
-    PARSE -- Valid --> SELF_CHK{"fromPersona == targetPersona?"}
-    SELF_CHK -- Yes --> BLOCK_SELF["Reject self_consultation_blocked (no recursive self-calls)"]
+    PARSE -- Найден --> SELF_CHK{"Специалист пытается спросить сам себя?"}
+    SELF_CHK -- Да --> BLOCK_SELF["Блокируем самовызов (защита от рекурсии)"]
 
-    SELF_CHK -- No --> DEPTH_CHK{"CurrentDepth &lt; MaxDepth (2)?"}
-    DEPTH_CHK -- No --> BLOCK_DEPTH["Enforce depth cap (no infinite persona loops)"]
+    SELF_CHK -- Нет --> DEPTH_CHK{"Глубина цепочки меньше лимита (максимум 2 уровня)?"}
+    DEPTH_CHK -- Нет --> BLOCK_DEPTH["Останавливаем цепочку (защита от бесконечного пинг-понга)"]
 
-    DEPTH_CHK -- Yes --> SCRUB_Q["LlmPromptPiiScrubber.Scrub(question, knownPatientNames)"]
-    SCRUB_Q --> DRAFT_UPD["TELEGRAM STREAMING DRAFT: sendRichMessageDraft<br/>'Persona A is consulting local specialist: Persona B...'"]
-    DRAFT_UPD --> CHILD_HUB["Create child LocalPersonaConsultationHub (CurrentDepth + 1)<br/>sharing CompletedConsultations queue"]
+    DEPTH_CHK -- Да --> SCRUB_Q["Обезличиваем текст вопроса (вырезаем имена и персональные данные)"]
+    SCRUB_Q --> DRAFT_UPD["ЧЕРНОВИК В TELEGRAM: 'Специалист А советуется со специалистом Б...'"]
+    DRAFT_UPD --> CHILD_HUB["Создаём вложенный контекст консультации (глубина + 1)"]
 
-    CHILD_HUB --> TARGET_BRANCH{"Target Persona?"}
-    TARGET_BRANCH -- "GeneralPhysician / Nutritionist / Diabetologist" --> RUN_CLIN["In-process ClinicalHarnessOrchestrator.ExecuteTurnAsync<br/>with activePersona = targetPersona & SqlitePatientClinicalScope<br/>(full PII scrubbing + ClinicalEntailmentGate verification)"]
-    TARGET_BRANCH -- "PersonalTrainer" --> RUN_TR["In-process PersonalTrainerHarnessOrchestrator.ExecuteTurnAsync<br/>with SqliteTrainerPatientScope (read-only medical snapshot)<br/>(full PII scrubbing + PersonalTrainerSafetyGate verification)"]
+    CHILD_HUB --> TARGET_BRANCH{"Кого вызвали?"}
+    TARGET_BRANCH -- "Терапевт / Нутрициолог / Диабетолог" --> RUN_CLIN["Внутри процесса запускается полная клиническая цепочка (Сценарий 4)<br/>с доступом к анализам, обезличиванием и проверкой второй моделью"]
+    TARGET_BRANCH -- "Персональный тренер" --> RUN_TR["Внутри процесса запускается цепочка тренера (Сценарий 5)<br/>только со сводкой ограничений и проверкой безопасности"]
 
-    RUN_CLIN --> RECORD["Record verified SpecialistConsultationRecord<br/>in shared CompletedConsultations queue"]
+    RUN_CLIN --> RECORD["Сохраняем проверенное заключение специалиста в общий список хода"]
     RUN_TR --> RECORD
 
-    RECORD --> RETURN_CALLER{"How was it triggered?"}
-    RETURN_CALLER -- "Tool call from parent persona" --> BACK_LLM["Return verified summary + citations to calling persona<br/>Parent persona synthesizes unified answer<br/>RichMessageFormatter appends collapsible<br/>'Local Specialist Consultations (Persona B)' details block"]
-    RETURN_CALLER -- "Explicit /consult command" --> DIRECT_OUT["TELEGRAM OUTBOUND: SendRichMessageAsync<br/>Formatted response under target persona heading"]
+    RECORD --> RETURN_CALLER{"Кто инициировал консультацию?"}
+    RETURN_CALLER -- "Другая модель внутри ответа" --> BACK_LLM["Возвращаем проверенное заключение и ссылки обратно вызвавшему специалисту.<br/>Он собирает единый ответ для пользователя, а внизу прикладывается<br/>сворачиваемый блок 'Консультация локального специалиста'"]
+    RETURN_CALLER -- "Команда /consult от пользователя" --> DIRECT_OUT["ОТВЕТ В TELEGRAM: форматированный ответ от имени вызванного специалиста"]
 
     classDef llm fill:#e2d9f3,stroke:#6f42c1,color:#1f1f1f
     classDef tg fill:#d1e7dd,stroke:#198754,color:#1f1f1f
@@ -359,30 +364,30 @@ flowchart TD
 
 ---
 
-## Flow 7: Managed Specialist Bots (`/agents` & `ManagedBotUpdated`) & On-Demand Topics (`topic:add:*`)
+## Сценарий 7. Выделенные боты-специалисты (`/agents`) и добавление новых тем по кнопке
 
 ```mermaid
 flowchart TD
-    IN1(["Incoming message: /agents"]) --> CAP_CHK{"Coordinator getMe().CanManageBots?"}
-    CAP_CHK -- No --> HINT_BF["TELEGRAM OUTBOUND: SendRichMessageAsync<br/>Explain how to enable Bot Management Mode in @BotFather Mini App<br/>(all specialists remain available via /topics)"]
-    CAP_CHK -- Yes --> LIST_MB["Query control.db.managed_specialist_bots (active)<br/>Build Rich Message with 1-tap URL buttons:<br/>- Existing bots: https://t.me/&lt;specialist_bot&gt;<br/>- Missing bots: https://t.me/newbot/&lt;manager&gt;/&lt;suggested&gt;?name=..."]
-    LIST_MB --> SEND_AG["TELEGRAM OUTBOUND: SendRichMessageAsync"]
+    IN1(["Incoming message: команда /agents"]) --> CAP_CHK{"У главного бота включён режим управления<br/>дочерними ботами в BotFather?"}
+    CAP_CHK -- Нет --> HINT_BF["ОТВЕТ В TELEGRAM: инструкция, как включить режим в BotFather<br/>(при этом все специалисты уже доступны через /topics)"]
+    CAP_CHK -- Да --> LIST_MB["Читаем список уже созданных дочерних ботов из управляющей базы<br/>Собираем карточку с кнопками в 1 нажатие:<br/>- для созданных: открыть чат с ботом<br/>- для отсутствующих: создать бота в Telegram одним тапом"]
+    LIST_MB --> SEND_AG["ОТВЕТ В TELEGRAM: карточка управления ботами-специалистами"]
 
-    IN2(["Incoming Telegram Update: ManagedBotUpdated<br/>(user confirmed new bot creation in Telegram)"]) --> VERIFY_OWN["Verify OwnerTelegramUserId belongs to active allowlisted account"]
-    VERIFY_OWN -- Unauthorized --> DROP_MB["Silent drop"]
-    VERIFY_OWN -- Authorized --> INFER["SpecialistPersonaRegistry.InferPersonaFromManagedBotMetadata<br/>(general_physician | personal_trainer | nutritionist | diabetologist)"]
-    INFER --> SAVE_MB["SIDE EFFECT: control.db.managed_specialist_bots<br/>UpsertManagedSpecialistBotAsync<br/>(stores metadata ONLY — zero plaintext tokens in SQLite)"]
-    SAVE_MB --> LOCK_ACCESS["TELEGRAM SIDE EFFECT: SetManagedBotAccessSettingsAsync<br/>isAccessRestricted = true (owner-only access lockdown)"]
-    LOCK_ACCESS --> GET_TOK["TELEGRAM SIDE EFFECT: GetManagedBotTokenAsync<br/>+ BotSecretRedactor.RegisterDynamicSecret(token)"]
-    GET_TOK --> REG_CMD["TELEGRAM SIDE EFFECT on Managed Bot:<br/>DeleteWebhookAsync + SetMyCommandsAsync (EN / RU / CS)"]
-    REG_CMD --> SPAWN_POLL["SIDE EFFECT: ManagedBotHostManager starts background<br/>outbound long-polling worker (no daemon restart required)<br/>Tags incoming updates with DedicatedBotPersona<br/>& routes replies via dedicated bot transport"]
-    SPAWN_POLL --> CONFIRM_MB["TELEGRAM OUTBOUND (Coordinator chat): SendRichMessageAsync<br/>'Managed Specialist Bot Ready' + 1-tap Open @bot URL button"]
+    IN2(["Incoming message: событие от Telegram,<br/>что пользователь подтвердил создание нового бота"]) --> VERIFY_OWN["Проверяем, что создатель бота — активный разрешённый владелец"]
+    VERIFY_OWN -- Чужой --> DROP_MB["Тихий сброс"]
+    VERIFY_OWN -- Свой --> INFER["Определяем роль по имени бота:<br/>Терапевт / Тренер / Нутрициолог / Диабетолог"]
+    INFER --> SAVE_MB["САЙД-ЭФФЕКТ (управляющая база): сохраняем карточку бота<br/>(только метаданные — секретный токен в базу НЕ пишется)"]
+    SAVE_MB --> LOCK_ACCESS["САЙД-ЭФФЕКТ (Telegram): закрываем доступ к новому боту для всех,<br/>кроме владельца"]
+    LOCK_ACCESS --> GET_TOK["САЙД-ЭФФЕКТ (Telegram): запрашиваем рабочий токен в память<br/>и добавляем его в фильтр скрытия секретов в логах"]
+    GET_TOK --> REG_CMD["САЙД-ЭФФЕКТ (Telegram): сбрасываем webhook нового бота<br/>и настраиваем ему меню команд (EN / RU / CS)"]
+    REG_CMD --> SPAWN_POLL["САЙД-ЭФФЕКТ (сервер): сразу запускаем фонового слушателя для нового бота<br/>(без перезапуска службы); все сообщения туда идут в нужную персону"]
+    SPAWN_POLL --> CONFIRM_MB["ОТВЕТ В TELEGRAM (в главном боте):<br/>'Бот-специалист готов' + кнопка быстрого перехода"]
 
-    IN3(["Incoming CallbackQuery: topic:add:&lt;persona&gt;"]) --> ANS_CB["AnswerCallbackQueryAsync"]
-    ANS_CB --> CREATE_T["TELEGRAM SIDE EFFECT: CreateForumTopicAsync<br/>Nutritionist (Amber 0xFFD67E) / Diabetologist (Lavender 0xCB86DB)"]
-    CREATE_T --> SAVE_ROUTE["SIDE EFFECT: control.db.topic_patient_routes<br/>Upsert route + security_audit_events (topic_route_bound)"]
-    SAVE_ROUTE --> PIN_T["Send & pin localized specialty welcome card inside new topic"]
-    PIN_T --> REPLY_T["TELEGRAM OUTBOUND: SendRichMessageAsync<br/>1-tap Open Topic URL button (https://t.me/&lt;bot&gt;/&lt;threadId&gt;)"]
+    IN3(["Incoming message: нажатие кнопки 'Добавить тему Нутрициолога / Диабетолога'"]) --> ANS_CB["САЙД-ЭФФЕКТ (Telegram): подтверждаем нажатие кнопки"]
+    ANS_CB --> CREATE_T["САЙД-ЭФФЕКТ (Telegram): создаём новую цветную тему в чате<br/>(Нутрициолог — янтарный, Диабетолог — лавандовый)"]
+    CREATE_T --> SAVE_ROUTE["САЙД-ЭФФЕКТ (управляющая база): привязываем тему к пациенту<br/>+ запись в журнал безопасности"]
+    SAVE_ROUTE --> PIN_T["САЙД-ЭФФЕКТ (Telegram): отправляем и закрепляем приветствие в новой теме"]
+    PIN_T --> REPLY_T["ОТВЕТ В TELEGRAM: кнопка быстрого перехода в созданную тему"]
 
     classDef db fill:#fff3cd,stroke:#d39e00,color:#1f1f1f
     classDef tg fill:#d1e7dd,stroke:#198754,color:#1f1f1f
@@ -394,16 +399,16 @@ flowchart TD
 
 ---
 
-## Side-Effects & Data-Flow Summary Matrix
+## Сводная таблица: где что хранится и что попадает в ИИ
 
-| Store / Channel | Exact Location / Table | Written When | Read Into LLM Context? |
+| Данные / хранилище | Где лежит | Когда меняется | Попадает ли в контекст ИИ? |
 | --- | --- | --- | --- |
-| **Encrypted raw PDFs / images** | `users/<uid>/blobs/<blobId>.enc` (AES-256-GCM) | On every clinical upload (quarantined or verified); deleted on discard or account purge | **Never** — binary blobs are never sent to LLMs |
-| **Normalized lab results** | `medical.db.lab_observations` (SQLCipher) | On verified PDF upload / quarantine commit | **Yes (Clinical/Specialty personas only):** up to 100 rows hydrated upfront + on-demand `get_lab_observations`, scrubbed by `LlmPromptPiiScrubber`; **No** for Personal Trainer |
-| **Redacted narrative document text** | `medical.db.clinical_documents.extracted_redacted_text` | On verified PDF upload / quarantine commit | **Yes (Clinical/Specialty personas only):** top 10 docs hydrated upfront (up to 4,000 chars each, PII-scrubbed) + `get_clinical_document_excerpts`; **No** for Personal Trainer |
-| **Quarantined uploads** | `medical.db.document_intake_staging` | On identity/DOB mismatch during upload | **Never** until user confirms/reroutes into verified tables |
-| **Patient demographics & history** | `medical.db.patients`, `medications_and_supplements`, `anthropometrics_timeseries`, `symptom_episodes` | Onboarding, PDF DOB confirmation, or Stage 1 `update_patient_demographics` | **Yes (scrubbed):** age, sex, allergies, conditions, meds, anthropometrics, symptoms hydrated upfront; Personal Trainer gets distilled safety flags only |
-| **Biomedical grounding cache** | `medical.db.grounding_evidence_cache`, `grounding_evidence_chunks` | After PHI-firewalled PubMed/MedlinePlus/OpenFDA/DailyMed lookups | **Yes (zero PHI):** up to 8 `VerbatimExcerpt`s injected into synthesis & verifier prompts |
-| **Workout diary & plans** | `medical.db.training_goals`, `training_routines`, `workout_sessions`, `workout_sets` | Deterministic workout logs, inline set edits/pain flags, trainer goal tool, safety-verified routine saves | **Yes (Personal Trainer):** deterministic `TrainingAnalyticsCalculator` metrics + active goal |
-| **Control plane & audit** | `control.db` (`accounts`, `onboarding_invites`, `telegram_bindings`, `topic_patient_routes`, `managed_specialist_bots`, `processed_updates`, `security_audit_events`) | Provisioning, invite redemption/burn, topic/bot binding, every update dedup, security drops/quarantines | **Never** — used strictly for allowlist gating, topic routing, and managed-bot lifecycle |
-| **Telegram cloud minimization** | Telegram API (`deleteMessage`, `protect_content = true`, ephemeral `sendMessageDraft`) | `/start <token>` and refused trainer uploads deleted; drafts auto-expire; PNG charts rendered strictly in RAM | N/A |
+| **Исходные PDF и фото анализов** | Зашифрованные файлы `.enc` на диске (личный ключ пользователя) | При любой загрузке анализа; удаляется при отказе в карантине или удалении аккаунта | **Никогда** — сырые файлы в ИИ не отправляются |
+| **Распознанные показатели анализов** | Личная зашифрованная медицинская база (таблица анализов) | После проверки документа или подтверждения в карантине | **Да, только для врачей (Терапевт / Диабетолог / Нутрициолог):** до 100 показателей сразу в промпт + добор инструментами, всё обезличено. **Нет** для Тренера |
+| **Очищенный текст медицинских выписок** | Личная зашифрованная медицинская база (таблица документов) | После проверки документа или подтверждения в карантине | **Да, только для врачей:** до 10 последних документов (до 4 000 символов каждый, без ФИО и номеров). **Нет** для Тренера |
+| **Документы в карантине** | Личная зашифрованная база (временная таблица ожидания) | При несовпадении имени или даты рождения в PDF | **Никогда**, пока пользователь сам не подтвердит или не перенаправит |
+| **Профиль, лекарства, измерения, симптомы** | Личная зашифрованная медицинская база | При старте, из подтверждённого PDF или по ходу диалога | **Да (обезличенно):** возраст, пол, аллергии, диагнозы, лекарства, измерения и симптомы. Тренер видит только краткий срез ограничений |
+| **Статьи и цитаты из мед. справочников** | Кэш в зашифрованной базе | После обезличенного поиска по PubMed / MedlinePlus / OpenFDA / DailyMed | **Да (без персональных данных):** до 8 дословных цитат передаются в синтез и на проверку второй моделью |
+| **Цели, дневник и программы тренировок** | Личная зашифрованная медицинская база | При логировании тренировок, правке подходов, смене цели, сохранении проверенного плана | **Да (для Тренера):** точная локальная аналитика нагрузки и текущая цель |
+| **Доступы, привязки тем, боты, журнал безопасности** | Управляющая зашифрованная база | При онбординге, создании тем/ботов, каждом входящем обновлении, блокировках | **Никогда** — используется только для маршрутизации и защиты |
+| **Минимизация следов в облаке Telegram** | API Telegram | Сообщения с кодом `/start` и запрещённые файлы в теме тренера удаляются; черновики временные; графики рисуются только в памяти | Не применимо |
