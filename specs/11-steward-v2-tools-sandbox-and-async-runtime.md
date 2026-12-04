@@ -173,7 +173,6 @@ CREATE TABLE IF NOT EXISTS background_jobs (
                                      'completed',
                                      'cancelled_by_user',
                                      'cancelled_auth_revoked',
-                                     'cancelled_on_restore',
                                      'failed'
                                  )),
     current_stage                TEXT    NOT NULL DEFAULT 'queued',

@@ -8,7 +8,7 @@
 
 ## 1. Six-Wave Rollout Sequence (`v0.1.5` -> `v0.6.0`)
 
-Delivery is structured into six independently shippable release waves: **Wave 0** immediately resolves live production timeout and shutdown defects, while **Waves 1–5** layer the standardization engine, longitudinal biomarker dynamics, multimodal ingestion, `Steward 2.0` + `code_exec`, and encrypted off-host backups without losing existing patient data.
+Delivery is structured into six independently shippable release waves: **Wave 0** immediately resolves live production timeout and shutdown defects, while **Waves 1–5** layer the standardization engine, longitudinal biomarker dynamics, multimodal ingestion, `Steward 2.0` + `code_exec`, and the full longitudinal evaluation gate without losing existing patient data.
 
 ```mermaid
 flowchart LR
@@ -17,7 +17,7 @@ flowchart LR
     W1 --> W3["Wave 3 (v0.4.0)<br/>Hybrid PDF + VLM scan/photo/prose ingest,<br/>Telegram review cards &amp;<br/>negation-aware journal parser"]
     W2 --> W4["Wave 4 (v0.5.0)<br/>Steward 2.0 clinical passport,<br/>4 flat query tools &amp;<br/>sandboxed code_exec"]
     W3 --> W4
-    W4 --> W5["Wave 5 (v0.6.0)<br/>Zero-Knowledge S3/R2/B2 backup<br/>(aimed backup / restore) &amp;<br/>full longitudinal eval suite"]
+    W4 --> W5["Wave 5 (v0.6.0)<br/>End-to-end longitudinal,<br/>multimodal &amp; calibration<br/>evaluation suite"]
 ```
 
 ---
@@ -41,7 +41,7 @@ flowchart LR
 ---
 
 ### Wave 2 (`v0.3.0`) — Personalized Longitudinal Math (`Setpoint`, `prRI`, `RCV`), Event Graph & Charts v2
-- **`W2-1` `AiMedical.ClinicalEngine.Longitudinal` Module:** Curated EFLM biological variation catalog ($CV_I$, $CV_G$), acute-inflammation outlier gate, Empirical-Bayes `Setpoint` and 95% `prRI` estimator, symmetric and log-normal Fokkema–Fraser `RCV` calculator, `Theil-Sen` velocity estimator, trajectory shape classifier, and `ranges_differ` detector.
+- **`W2-1` `AiMedical.ClinicalEngine.Longitudinal` Module:** Open-licensed biological variation catalog ($CV_I$, $CV_G$, $[CV_{A,\min}, CV_{A,\max}]$), stationarity/pediatric/titration eligibility gates, Empirical-Bayes `Setpoint` and 95% `prRI` estimator, symmetric and log-normal Fokkema–Fraser `RCV` calculator, `Theil-Sen` velocity estimator ($n \ge 4$), trajectory shape classifier, and `ranges_differ` detector.
 - **`W2-2` `TimelineEventProjector`:** Automatically project abnormal/`RCV` shifts, medication starts/titrations/stops, symptom transitions, and workout load/pain events into `clinical_timeline_events`.
 - **`W2-3` Upgraded `InMemoryClinicalChartRenderer`:** Render cross-lab unified `series_id` PNG charts in RAM showing population reference shading, translucent green personal `prRI` bands, `RCV` callouts, and medication timeline markers.
 - **Exit Criteria:** Deterministic detection of 100% of synthetic 5-year intra-reference personal drift cases (e.g., steady hemoglobin `155 -> 133 g/L` or creatinine `62 -> 89 umol/L`).
@@ -57,17 +57,16 @@ flowchart LR
 
 ---
 
-### Wave 4 (`v0.5.0`) — `Steward 2.0` Clinical Passport, Flat Tools & `code_exec` Sandbox
-- **`W4-1` Background `Steward 2.0` Compiler & `StewardIntegrityGate`:** Recompute bounded clinical passports strictly from primary tables and longitudinal stats with mechanical verification of all `source_rids`, numeric values, and negation polarities.
-- **`W4-2` Flat Closed-Schema Tool Suite:** Replace legacy row-dump tools with `query_health_indicators` (self-teaching `catalogue` fallback, top-line `cut` notices, `longitudinal` view), `query_medications`, `query_temporal_events`, and `query_clinical_documents` with data-gated visibility.
-- **`W4-3` Managed `code_exec` Sandbox:** Integrate hardened `Jint` evaluator (`DisableClr`, `64 MiB` RAM cap, `100,000` statement cap, `5 s` timeout) receiving `data` and `results` globals and propagating `source_rids` into `ClinicalEntailmentGate`.
-- **Exit Criteria:** Constant $O(1)$ prompt token footprint across 5-year longitudinal records; `0%` negation-inversion or unverified-claim leakage into `Steward 2.0`; deterministic `code_exec` pre/post-therapy comparisons verified end-to-end.
+### Wave 4 (`v0.5.0`) — `Steward 2.0` Clinical Passport, Flat Tools & Calculation Engine
+- **`W4-1` Background `Steward 2.0` Compiler & Tuple-Level `StewardIntegrityGate`:** Recompute bounded clinical passports strictly from primary tables and longitudinal stats with joint verification of `{source_rid, value, unit, date, status, polarity}` and clock-boundary expiry (`valid_until_utc`).
+- **`W4-2` Flat Closed-Schema Tool Suite + `compute_series_comparison`:** Replace legacy row-dump tools with `query_health_indicators` (self-teaching `catalogue` fallback, top-line `cut` notices, `longitudinal` view), `query_medications`, `query_temporal_events`, `query_clinical_documents`, and deterministic C# `compute_series_comparison` (minting verified `CalculationProvenanceId`s) with data-gated visibility.
+- **`W4-3` Exploratory `code_exec` Scratchpad:** Integrate hardened `Jint 4.x` evaluator (`DisableClr`, `Date`/`Math.random` removed, `64 MiB` RAM cap, `100,000` statement cap, `5 s` timeout) over frozen detached inputs (`exploratory_untrusted` — never minting trusted provenance IDs).
+- **Exit Criteria:** Constant $O(1)$ prompt token footprint across 5-year longitudinal records; `0%` negation-inversion or unverified-claim leakage into `Steward 2.0`; deterministic `compute_series_comparison` pre/post-therapy comparisons verified end-to-end.
 
 ---
 
-### Wave 5 (`v0.6.0`) — Zero-Knowledge Off-Host Backup & Full Clinical Evaluation Gate
-- **`W5-1` Encrypted Cloud Backup (`aimed backup` / `aimed restore` + scheduled worker):** Online SQLCipher snapshot + incremental `.enc` blob sync sealed with client-side `AES-256-GCM` to S3-compatible storage (Cloudflare R2 / Backblaze B2 / MinIO) or external mount.
-- **`W5-2` Automated Longitudinal & Multimodal CI Benchmark Suite:** Full regression gate executed before every release tag.
+### Wave 5 (`v0.6.0`) — Full Longitudinal, Multimodal & Calibration Evaluation Gate
+- **`W5-1` Automated Longitudinal, Multimodal & Multi-Panel Calibration Benchmark Suite:** End-to-end synthetic multi-year cohorts (EN / RU / CS), stationary negative-control panels, pediatric growth controls, and crash/revocation resilience gates executed in CI before every release tag.
 
 ---
 
@@ -90,6 +89,6 @@ On startup against an existing v2 vault, `MedicalVaultMigrator` executes inside 
 | **Longitudinal Drift Sensitivity & Panel Calibration (`Setpoint` / `RCV`; `M6`)** | `>= 95%` sensitivity on true intra-reference drift cohorts **paired with `<= 5%` panel-wide false-positive rate** on stationary 20-analyte noise cohorts, and **`0%` false alarms** on pediatric growth, lab-method switches (`ranges_differ`), and post-treatment stabilization windows |
 | **Pre-Egress Pixel & Identity Privacy (`H1`)** | `0` external Vision-LLM calls prior to local header quarantine check or without loopback / explicit ZDR consent; `100%` EXIF/metadata stripped |
 | **Negation-Inversion & Tuple Entailment (`Steward 2.0` + `compute_series_comparison`; `H2`, `H3`)** | `0` negation flips; `100%` of `Steward` tuples jointly match `{rid, value, unit, date, status}`; `0` unverified `code_exec` numbers accepted as `CalculationProvenanceId` |
-| **Durable Job Crash, Revocation & Backup Recovery (`H5`–`H7`, `H13`–`H16`, `M1`)** | `0` lost accepted updates or lost verified replies across simulated mid-stage kills; immediate abort on account revocation; clean-container `aimed restore` passes with Offline Recovery Secret & rejects rolled-back manifests |
+| **Durable Job Crash & Revocation Resilience (`H5`, `H13`–`H16`)** | `0` lost accepted updates or lost verified replies across simulated mid-stage kills; immediate abort on account/route revocation |
 | **`.NET 10` Build, Cross-RID Native Smoke & SQLCipher `STRICT` Invariants (`H8`, `H9`, `H22`)** | `0` warnings/errors (`TreatWarningsAsErrors=true`); SQLite composite FK & single-head negative suite rejects 100% of cross-patient and cyclic-amendment writes; `linux-x64` + `linux-arm64` PDF render tests pass |
 
