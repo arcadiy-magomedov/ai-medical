@@ -266,10 +266,28 @@ internal static partial class BotHostCommandLine
         configureOverrides?.Invoke(builder.Services);
         builder.Services.UseRedactingLoggerProviders();
 
-        using IHost host = builder.Build();
-        await host.StartAsync(ct).ConfigureAwait(false);
-        await host.WaitForShutdownAsync(ct).ConfigureAwait(false);
-        return ExitSuccess;
+        return await RunBuiltHostUntilShutdownAsync(builder.Build(), ct).ConfigureAwait(false);
+    }
+
+    private static async Task<int> RunBuiltHostUntilShutdownAsync(IHost host, CancellationToken ct)
+    {
+        try
+        {
+            await host.StartAsync(ct).ConfigureAwait(false);
+            await host.WaitForShutdownAsync(ct).ConfigureAwait(false);
+            return ExitSuccess;
+        }
+        finally
+        {
+            if (host is IAsyncDisposable asyncDisposable)
+            {
+                await asyncDisposable.DisposeAsync().ConfigureAwait(false);
+            }
+            else
+            {
+                host.Dispose();
+            }
+        }
     }
 
     private static async Task ReportStartupConfigurationFailureAsync(

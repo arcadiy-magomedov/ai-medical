@@ -714,6 +714,7 @@ public sealed partial class ClinicalHarnessOrchestrator : IClinicalHarnessOrches
             ScrubbedUserPrompt: sb.ToString(),
             AllowedTools: ClinicalScopedToolFactory.CreateToolsForRole(AgentRoleKind.ClinicalSynthesis, ctx),
             TargetLocale: locale,
+            Timeout: TimeSpan.FromMinutes(5),
             KnownPatientNames: ctx.KnownPatientNames,
             ProgressSink: ctx.ProgressSink);
 

@@ -3,10 +3,12 @@ using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using AiMedical.Bot.Host.Jobs;
 using AiMedical.Bot.Host.Transport;
 using AiMedical.ClinicalEngine.ReferenceRanges;
 using AiMedical.Domain.Clinical;
 using AiMedical.Domain.ControlPlane;
+using AiMedical.Domain.Jobs;
 using AiMedical.Domain.Ports;
 using AiMedical.Domain.Primitives;
 using AiMedical.Harness.Abstractions;
@@ -72,8 +74,22 @@ internal sealed partial class BotUpdateDispatcher
 
         if (!string.IsNullOrWhiteSpace(trimmedText))
         {
-            await RunSpecialtyClinicalTurnAsync(update.ChatId, activeRoute.MessageThreadId, senderUserId, account.UserId, activePatient, activePersona, trimmedText, detectedLocale, nowUtc, ct)
-                .ConfigureAwait(false);
+            Guid? persistedRouteId = update.DedicatedBotPersona is null && activeRoute.MessageThreadId > 0
+                ? activeRoute.RouteId
+                : null;
+            await RunSpecialtyClinicalTurnAsync(
+                update.ChatId,
+                activeRoute.MessageThreadId,
+                senderUserId,
+                account.UserId,
+                activePatient,
+                activePersona,
+                trimmedText,
+                detectedLocale,
+                nowUtc,
+                ct,
+                sourceUpdateId: update.UpdateId,
+                routeId: persistedRouteId).ConfigureAwait(false);
         }
     }
 
@@ -119,7 +135,9 @@ internal sealed partial class BotUpdateDispatcher
         string trimmedText,
         string detectedLocale,
         DateTimeOffset nowUtc,
-        CancellationToken ct)
+        CancellationToken ct,
+        long sourceUpdateId = 0L,
+        Guid? routeId = null)
     {
         SqlitePatientClinicalScope clinicalScope = CreateClinicalScope(userId, activePatient, chatId, threadId, detectedLocale);
         DraftStreamSession draft = await _draftCoordinator
@@ -133,11 +151,14 @@ internal sealed partial class BotUpdateDispatcher
                 try
                 {
                     await ExecuteStreamedClinicalTurnCoreAsync(
-                        chatId, threadId, senderUserId, userId, activePatient, clinicalScope, activePersona, trimmedText, detectedLocale, nowUtc, draft)
+                        chatId, threadId, senderUserId, userId, activePatient, clinicalScope, activePersona, trimmedText, detectedLocale, nowUtc, draft, sourceUpdateId, routeId)
                         .ConfigureAwait(false);
                 }
                 catch (OperationCanceledException) when (draft.WasStoppedByUser && !ct.IsCancellationRequested)
                 {
+                    _ = await _jobRepository
+                        .CancelActiveJobsInThreadAsync(userId, chatId, threadId, _timeProvider.GetUtcNow(), ct)
+                        .ConfigureAwait(false);
                     _ = await ActiveTransport
                         .SendTextMessageAsync(chatId, threadId, FormatGenerationStoppedNotice(detectedLocale), protectContent: true, ct: ct)
                         .ConfigureAwait(false);
@@ -146,7 +167,7 @@ internal sealed partial class BotUpdateDispatcher
         }
     }
 
-    [SuppressMessage("Major Code Smell", "S107:Methods should not have too many parameters", Justification = "Streams live progress drafts, runs local specialist consultations, and persists rich clinical guidance.")]
+    [SuppressMessage("Major Code Smell", "S107:Methods should not have too many parameters", Justification = "Streams live progress drafts, runs local specialist consultations, and persists rich clinical guidance via durable outbox.")]
     private async Task ExecuteStreamedClinicalTurnCoreAsync(
         long chatId,
         int threadId,
@@ -158,9 +179,34 @@ internal sealed partial class BotUpdateDispatcher
         string trimmedText,
         string detectedLocale,
         DateTimeOffset nowUtc,
-        DraftStreamSession draft)
+        DraftStreamSession draft,
+        long sourceUpdateId,
+        Guid? routeId)
     {
         CancellationToken turnCt = draft.TurnToken;
+        TopicPurpose purpose = SpecialistPersonaRegistry.GetByPersona(activePersona).Purpose;
+        DurableTurnEnvelope envelope = new(
+            SourceUpdateId: sourceUpdateId,
+            UserId: userId,
+            PatientId: activePatient.PatientId,
+            SenderUserId: senderUserId,
+            TelegramChatId: chatId,
+            MessageThreadId: threadId,
+            RouteId: routeId,
+            TopicPurpose: purpose,
+            ActivePersona: activePersona,
+            DetectedLocale: detectedLocale,
+            PromptText: trimmedText,
+            ForceTrainerOrchestrator: false,
+            ReceivedAtUtc: nowUtc);
+
+        BackgroundJobRecord? claimedJob = await AcceptRelayAndClaimLiveTurnJobAsync(envelope, BackgroundJobKind.ClinicalConsultation, turnCt)
+            .ConfigureAwait(false);
+        if (claimedJob is null)
+        {
+            return;
+        }
+
         IReadOnlySet<string> knownPatientNames = await ResolveKnownPatientNamesAsync(userId, activePatient, turnCt).ConfigureAwait(false);
         ExactClinicalAge initialAge = activePatient.GetCurrentAge(_timeProvider);
         string headerLine = BotLocalizedTextCatalog.FormatPatientContextHeader(detectedLocale, activePatient, initialAge, TopicPurpose.Clinical);
@@ -177,21 +223,18 @@ internal sealed partial class BotUpdateDispatcher
         string formattedMarkdown = RichMessageFormatter.FormatClinicalTurnMarkdown(
             activePersona, latestPatient, latestAge, turnResult, consultationHub.CompletedConsultations, detectedLocale);
 
-        await draft.StreamVerifiedPreviewAsync(formattedMarkdown, turnCt).ConfigureAwait(false);
-        _ = await ActiveTransport.SendRichMessageAsync(chatId, threadId, formattedMarkdown, inlineKeyboard: null, protectContent: true, ct: turnCt).ConfigureAwait(false);
+        string[] chartLoincCodes = turnResult.Advice.RequestedCharts?
+            .Select(static c => c.LoincCode?.Value)
+            .OfType<string>()
+            .Where(static v => !string.IsNullOrWhiteSpace(v))
+            .ToArray() ?? [];
 
-        if (turnResult.Advice.RequestedCharts is { Count: > 0 } requestedCharts)
-        {
-            SqlitePatientClinicalScope chartScope = CreateClinicalScope(userId, latestPatient, chatId, threadId, detectedLocale);
-            foreach (ClinicalChartRequestDto chartReq in requestedCharts)
-            {
-                if (chartReq.LoincCode is LoincCode reqLoinc)
-                {
-                    await RenderAndSendClinicalBiomarkerChartAsync(chatId, threadId, latestPatient, chartScope, reqLoinc.Value, detectedLocale, nowUtc, turnCt)
-                        .ConfigureAwait(false);
-                }
-            }
-        }
+        _ = await StageAndDeliverOutboxAsync(
+            userId,
+            claimedJob,
+            new DurableOutboxPayload(formattedMarkdown, chartLoincCodes),
+            draft,
+            turnCt).ConfigureAwait(false);
     }
 
     [SuppressMessage("Major Code Smell", "S107:Methods should not have too many parameters", Justification = "Internal upload pipeline binding verified account, patient, scope, and timestamp.")]
@@ -1002,6 +1045,11 @@ internal sealed partial class BotUpdateDispatcher
             locale,
             nowUtc,
             ct).ConfigureAwait(false);
+
+        if (resealed.BlobId != quarantined.BlobId)
+        {
+            _ = await _blobStore.DeleteBlobAsync(account.UserId, quarantined.BlobId, ct).ConfigureAwait(false);
+        }
     }
 
     private static bool IsQuarantinedDocumentCompatibleWithTargetPatient(
@@ -1134,18 +1182,7 @@ internal sealed partial class BotUpdateDispatcher
         DateTimeOffset nowUtc,
         CancellationToken ct)
     {
-        if (_blobStore is AesGcmEncryptedBlobStore aesStore)
-        {
-            return await aesStore.ResealForPatientAsync(
-                userId,
-                sourcePatientId,
-                targetPatientId,
-                blobId,
-                sha256Hex,
-                nowUtc,
-                ct).ConfigureAwait(false);
-        }
-
+        Guid immutableVersionBlobId = UuidV7.NewUuidV7(nowUtc);
         Stream plaintextStream = await _blobStore
             .OpenDecryptedReadAsync(userId, sourcePatientId, blobId, sha256Hex, ct)
             .ConfigureAwait(false);
@@ -1155,7 +1192,7 @@ internal sealed partial class BotUpdateDispatcher
                 new SaveEncryptedBlobRequest(
                     UserId: userId,
                     PatientId: targetPatientId,
-                    BlobId: blobId,
+                    BlobId: immutableVersionBlobId,
                     ExpectedPlaintextSha256Hex: sha256Hex,
                     EncryptedAtUtc: nowUtc),
                 plaintextStream,
