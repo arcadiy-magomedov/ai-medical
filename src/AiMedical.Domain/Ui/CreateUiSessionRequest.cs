@@ -12,12 +12,10 @@ namespace AiMedical.Domain.Ui;
 /// <param name="BoundRoutineId">Optional linked <c>training_routines.routine_id</c>.</param>
 /// <param name="TelegramChatId">Originating private Telegram chat ID.</param>
 /// <param name="MessageThreadId">Originating Forum Topic ID (<c>0</c> for General).</param>
-/// <param name="AuthenticatingBotUserId">Pinned bot user ID (<c>0</c> for coordinator bot, <c>&gt; 0</c> for managed specialist bot).</param>
 /// <param name="TopicPurpose">Isolated <see cref="Primitives.TopicPurpose"/>.</param>
 /// <param name="Mode">Surface interaction mode.</param>
 /// <param name="PrimaryKind">Primary UI block kind.</param>
-/// <param name="MailboxId">Base64url 128-bit mailbox ID (<c>22</c> chars).</param>
-/// <param name="BootKeyB64">Base64url 256-bit <c>K_boot</c> seed.</param>
+/// <param name="SessionNonce">Base64url 128-bit CSPRNG anti-forgery token (<c>22</c> chars).</param>
 /// <param name="SurfaceSpecJson">Serialized <see cref="UiSurfaceSpecDto"/> JSON.</param>
 /// <param name="CurrentStateJson">Initial serialized state JSON.</param>
 /// <param name="InitialStatus">Initial <see cref="UiSessionStatus"/>.</param>
@@ -31,12 +29,10 @@ public sealed record CreateUiSessionRequest(
     Guid? BoundRoutineId,
     long TelegramChatId,
     int MessageThreadId,
-    long AuthenticatingBotUserId,
     TopicPurpose TopicPurpose,
     UiSurfaceMode Mode,
     UiPrimaryKind PrimaryKind,
-    string MailboxId,
-    string BootKeyB64,
+    string SessionNonce,
     string SurfaceSpecJson,
     string CurrentStateJson,
     UiSessionStatus InitialStatus,

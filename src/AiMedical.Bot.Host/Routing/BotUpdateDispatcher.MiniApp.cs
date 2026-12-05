@@ -1,6 +1,7 @@
 using System.Diagnostics.CodeAnalysis;
 using System.Text.Json;
 using AiMedical.Bot.Host.Jobs;
+using AiMedical.Bot.Host.MiniApp;
 using AiMedical.Bot.Host.MiniApp.Projectors;
 using AiMedical.Bot.Host.Transport;
 using AiMedical.Domain.Clinical;
@@ -19,16 +20,110 @@ namespace AiMedical.Bot.Host.Routing;
 internal sealed partial class BotUpdateDispatcher
 {
     private bool IsMiniAppProvisioningAvailable =>
-        _miniAppOptions.Enabled && _miniAppRelayService is not null;
+        _miniAppOptions.Enabled && !string.IsNullOrWhiteSpace(_miniAppOptions.PublicBaseUrl);
 
-    private static IReadOnlyList<IReadOnlyList<BotInlineButton>>? BuildOptionalOutboxWebAppKeyboard(DurableOutboxPayload payload)
+    private static BotWebAppKeyboardButton? BuildOptionalOutboxWebAppButton(DurableOutboxPayload payload)
     {
         if (string.IsNullOrWhiteSpace(payload.WebAppButtonText) || string.IsNullOrWhiteSpace(payload.WebAppLaunchUrl))
         {
             return null;
         }
 
-        return [[BotInlineButton.FromWebApp(payload.WebAppButtonText, payload.WebAppLaunchUrl)]];
+        return new BotWebAppKeyboardButton(payload.WebAppButtonText, payload.WebAppLaunchUrl);
+    }
+
+    [SuppressMessage("Major Code Smell", "S107:Methods should not have too many parameters", Justification = "Routes inbound Message.WebAppData into MiniAppSessionReducer and resumes pending jobs.")]
+    private async Task HandleInboundWebAppDataAsync(
+        BotInboundUpdate update,
+        long senderUserId,
+        AccountRecord account,
+        PatientProfile activePatient,
+        TopicPurpose activePurpose,
+        string detectedLocale,
+        DateTimeOffset nowUtc,
+        CancellationToken ct)
+    {
+        (bool accepted, bool resumedIntakeJob) = await _miniAppReducer.ProcessWebAppDataAsync(
+            ActiveTransport,
+            account,
+            activePatient,
+            senderUserId,
+            update.ChatId,
+            update.MessageThreadId,
+            activePurpose,
+            detectedLocale,
+            update.WebAppDataJson,
+            nowUtc,
+            ct).ConfigureAwait(false);
+
+        if (accepted && resumedIntakeJob)
+        {
+            _ = await RecoverAccountClaimableJobsAsync(account, ct).ConfigureAwait(false);
+        }
+    }
+
+    [SuppressMessage("Major Code Smell", "S107:Methods should not have too many parameters", Justification = "Mints CSPRNG session_nonce, encodes #p= launch URL (<= 4096 chars), and persists ui_sessions row.")]
+    private async Task<(UiSessionRecord Session, BotWebAppKeyboardButton Button)?> TryProvisionStaticMiniAppButtonAsync(
+        Guid userId,
+        PatientProfile patient,
+        ExactClinicalAge age,
+        long telegramChatId,
+        int messageThreadId,
+        TopicPurpose topicPurpose,
+        SpecialistPersonaKind? explicitPersona,
+        UiSurfaceSpecDto surfaceSpec,
+        string buttonLabelLocalized,
+        string locale,
+        DateTimeOffset nowUtc,
+        Guid? parentJobId = null,
+        Guid? boundExtractionId = null,
+        Guid? boundRoutineId = null,
+        CancellationToken ct = default)
+    {
+        if (!IsMiniAppProvisioningAvailable)
+        {
+            return null;
+        }
+
+        Guid uiSessionId = UuidV7.NewUuidV7(nowUtc);
+        string sessionNonce = MiniAppFragmentCodec.MintSessionNonce();
+        UiSessionStatus initialStatus = surfaceSpec.Mode == UiSurfaceMode.Collect
+            ? UiSessionStatus.AwaitingSubmission
+            : UiSessionStatus.Active;
+
+        PatientHeaderBadgeDto header = PatientHeaderBadgeFactory.Create(patient, age, topicPurpose, locale, explicitPersona);
+        var envelope = new UiSurfaceEnvelopeDto(uiSessionId, header, surfaceSpec, "{}", initialStatus);
+        var fragment = new MiniAppFragmentPayloadDto(1, uiSessionId, sessionNonce, envelope);
+
+        if (!MiniAppFragmentCodec.TryBuildLaunchUrl(_miniAppOptions.PublicBaseUrl, fragment, out string? launchUrl)
+            || string.IsNullOrWhiteSpace(launchUrl))
+        {
+            return null;
+        }
+
+        TimeSpan ttl = TimeSpan.FromMinutes(Math.Clamp(_miniAppOptions.SessionTtlMinutes, 5, 10080));
+        UiSessionRecord created = await _uiSessionRepository.CreateSessionAsync(
+            userId,
+            new CreateUiSessionRequest(
+                UiSessionId: uiSessionId,
+                PatientId: patient.PatientId,
+                ParentJobId: parentJobId,
+                BoundExtractionId: boundExtractionId,
+                BoundRoutineId: boundRoutineId,
+                TelegramChatId: telegramChatId,
+                MessageThreadId: messageThreadId,
+                TopicPurpose: topicPurpose,
+                Mode: surfaceSpec.Mode,
+                PrimaryKind: surfaceSpec.PrimaryKind,
+                SessionNonce: sessionNonce,
+                SurfaceSpecJson: JsonSerializer.Serialize(surfaceSpec),
+                CurrentStateJson: "{}",
+                InitialStatus: initialStatus,
+                CreatedAtUtc: nowUtc,
+                ExpiresAtUtc: nowUtc + ttl),
+            ct).ConfigureAwait(false);
+
+        return (created, new BotWebAppKeyboardButton(buttonLabelLocalized, launchUrl));
     }
 
     [SuppressMessage("Major Code Smell", "S107:Methods should not have too many parameters", Justification = "Disambiguates cancellation vs chat fallback while a Mini App intake session is awaiting_submission (SPEC-13 F6).")]
@@ -54,12 +149,13 @@ internal sealed partial class BotUpdateDispatcher
         {
             IntakeResolutionResult cancelled = await _uiSessionRepository.TryResolveIntakeSessionAtomicallyAsync(
                 account.UserId, patient.PatientId, pending.UiSessionId, UiSessionStatus.Cancelled,
-                sourceChannel: null, validatedPayload: null, eventSeq: null, eventPayloadSha256Hex: null, nowUtc, ct)
+                sourceChannel: null, validatedPayload: null, nowUtc, ct)
                 .ConfigureAwait(false);
             if (cancelled.Outcome == IntakeCasOutcome.Won)
             {
                 _ = await ActiveTransport.SendTextMessageAsync(
-                    update.ChatId, route.MessageThreadId, FormatGenerationStoppedNotice(locale), protectContent: true, ct: ct)
+                    update.ChatId, route.MessageThreadId, FormatGenerationStoppedNotice(locale),
+                    webAppReplyButton: null, removeReplyKeyboard: true, protectContent: true, ct: ct)
                     .ConfigureAwait(false);
             }
 
@@ -80,8 +176,6 @@ internal sealed partial class BotUpdateDispatcher
             UiSessionStatus.SupersededByChat,
             IntakeSubmissionSourceChannel.ChatFallback,
             chatPayload,
-            eventSeq: null,
-            eventPayloadSha256Hex: null,
             nowUtc,
             ct).ConfigureAwait(false);
 
@@ -94,7 +188,7 @@ internal sealed partial class BotUpdateDispatcher
         return true;
     }
 
-    [SuppressMessage("Major Code Smell", "S107:Methods should not have too many parameters", Justification = "Parks clinical job in awaiting_user_input and delivers Two-Phase E2EE Mini App card (SPEC-13 F5).")]
+    [SuppressMessage("Major Code Smell", "S107:Methods should not have too many parameters", Justification = "Parks clinical job in awaiting_user_input and delivers static #p= Mini App reply button (SPEC-13 F5).")]
     private async Task<bool> TryParkAndDeliverClinicalIntakeMiniAppAsync(
         Guid userId,
         PatientProfile patient,
@@ -107,27 +201,29 @@ internal sealed partial class BotUpdateDispatcher
         DraftStreamSession draft,
         CancellationToken ct)
     {
-        if (!IsMiniAppProvisioningAvailable)
+        ExactClinicalAge age = patient.GetCurrentAge(_timeProvider);
+        string buttonLabel = LocalizeOpenIntakeButton(locale);
+        (UiSessionRecord Session, BotWebAppKeyboardButton Button)? provisioned = await TryProvisionStaticMiniAppButtonAsync(
+            userId,
+            patient,
+            age,
+            claimedJob.TelegramChatId,
+            claimedJob.MessageThreadId,
+            claimedJob.TopicPurpose,
+            persona,
+            pendingIntake.SurfaceSpec,
+            buttonLabel,
+            locale,
+            nowUtc,
+            parentJobId: claimedJob.JobId,
+            ct: ct).ConfigureAwait(false);
+
+        if (provisioned is null)
         {
             return false;
         }
 
-        long botId = claimedJob.DedicatedBotUserId ?? 0L;
-        string buttonLabel = LocalizeOpenIntakeButton(locale);
-        (UiSessionRecord createdSession, BotInlineButton webAppButton) = await _miniAppRelayService!
-            .ProvisionSessionAndCreateButtonAsync(
-                userId,
-                patient.PatientId,
-                claimedJob.TelegramChatId,
-                claimedJob.MessageThreadId,
-                botId,
-                claimedJob.TopicPurpose,
-                pendingIntake.SurfaceSpec,
-                buttonLabel,
-                parentJobId: claimedJob.JobId,
-                ct: ct)
-            .ConfigureAwait(false);
-
+        (UiSessionRecord createdSession, BotWebAppKeyboardButton webAppButton) = provisioned.Value;
         string checkpointJson = JsonSerializer.Serialize(new CheckpointedIntakeJobState(
             Stage: "post_intake_resume",
             UiSessionId: UuidV7.FormatCanonical(createdSession.UiSessionId),
@@ -144,7 +240,6 @@ internal sealed partial class BotUpdateDispatcher
             return false;
         }
 
-        ExactClinicalAge age = patient.GetCurrentAge(_timeProvider);
         string cardMarkdown = RichMessageFormatter.FormatClinicalTurnMarkdown(persona, patient, age, turnResult, [], locale);
         await draft.StreamVerifiedPreviewAsync(cardMarkdown, ct).ConfigureAwait(false);
 
@@ -152,7 +247,8 @@ internal sealed partial class BotUpdateDispatcher
             claimedJob.TelegramChatId,
             claimedJob.MessageThreadId,
             cardMarkdown,
-            inlineKeyboard: [[webAppButton]],
+            webAppReplyButton: webAppButton,
+            removeReplyKeyboard: false,
             protectContent: true,
             ct: ct).ConfigureAwait(false);
         await _uiSessionRepository.AttachTelegramMessageIdAsync(userId, createdSession.UiSessionId, msgId, ct).ConfigureAwait(false);
@@ -186,23 +282,19 @@ internal sealed partial class BotUpdateDispatcher
         return (sub, state.TriagePlan);
     }
 
-    [SuppressMessage("Major Code Smell", "S107:Methods should not have too many parameters", Justification = "Projects approved Personal Trainer routine into DurableOutboxPayload with Two-Phase E2EE Mini App button.")]
+    [SuppressMessage("Major Code Smell", "S107:Methods should not have too many parameters", Justification = "Projects approved Personal Trainer routine into DurableOutboxPayload with static #p= Mini App button.")]
     private async Task<DurableOutboxPayload> BuildTrainerOutboxWithOptionalMiniAppAsync(
         Guid userId,
-        Guid patientId,
+        PatientProfile patient,
         BackgroundJobRecord claimedJob,
         PersonalTrainerTurnResultDto result,
-        bool isPediatric,
+        ExactClinicalAge currentAge,
         string formattedMarkdown,
         string locale,
+        DateTimeOffset nowUtc,
         CancellationToken ct)
     {
-        if (!IsMiniAppProvisioningAvailable)
-        {
-            return new DurableOutboxPayload(formattedMarkdown, []);
-        }
-
-        UiSurfaceSpecDto? workoutSurface = WorkoutUiSurfaceProjector.TryProjectApprovedTurn(result, isPediatric);
+        UiSurfaceSpecDto? workoutSurface = WorkoutUiSurfaceProjector.TryProjectApprovedTurn(result, currentAge.IsPediatric);
         if (workoutSurface is null)
         {
             return new DurableOutboxPayload(formattedMarkdown, []);
@@ -210,27 +302,33 @@ internal sealed partial class BotUpdateDispatcher
 
         Guid? boundRoutineId = result.SavedRoutine?.RoutineId;
         string btnLabel = LocalizeOpenWorkoutButton(locale);
-        (UiSessionRecord created, BotInlineButton btn) = await _miniAppRelayService!
-            .ProvisionSessionAndCreateButtonAsync(
-                userId,
-                patientId,
-                claimedJob.TelegramChatId,
-                claimedJob.MessageThreadId,
-                claimedJob.DedicatedBotUserId ?? 0L,
-                TopicPurpose.PersonalTrainer,
-                workoutSurface,
-                btnLabel,
-                boundRoutineId: boundRoutineId,
-                ct: ct)
-            .ConfigureAwait(false);
+        (UiSessionRecord Session, BotWebAppKeyboardButton Button)? provisioned = await TryProvisionStaticMiniAppButtonAsync(
+            userId,
+            patient,
+            currentAge,
+            claimedJob.TelegramChatId,
+            claimedJob.MessageThreadId,
+            TopicPurpose.PersonalTrainer,
+            SpecialistPersonaKind.PersonalTrainer,
+            workoutSurface,
+            btnLabel,
+            locale,
+            nowUtc,
+            boundRoutineId: boundRoutineId,
+            ct: ct).ConfigureAwait(false);
+
+        if (provisioned is null)
+        {
+            return new DurableOutboxPayload(formattedMarkdown, []);
+        }
 
         return new DurableOutboxPayload(
             FormattedMarkdown: formattedMarkdown,
             RequestedChartLoincCodes: [],
             ProtectContent: true,
-            WebAppButtonText: btn.Text,
-            WebAppLaunchUrl: btn.WebAppUrl,
-            AttachedUiSessionId: created.UiSessionId);
+            WebAppButtonText: provisioned.Value.Button.Text,
+            WebAppLaunchUrl: provisioned.Value.Button.WebAppUrl,
+            AttachedUiSessionId: provisioned.Value.Session.UiSessionId);
     }
 
     [SuppressMessage("Major Code Smell", "S107:Methods should not have too many parameters", Justification = "Internal clinical turn envelope factory.")]
@@ -266,42 +364,61 @@ internal sealed partial class BotUpdateDispatcher
             AttachedBlobSha256Hex: attachedBlob?.PlaintextSha256Hex,
             AttachedBlobMimeType: attachedBlobMimeType);
 
-    private async Task<BotInlineButton?> TryProvisionHitlTableMiniAppButtonAsync(
+    [SuppressMessage("Major Code Smell", "S107:Methods should not have too many parameters", Justification = "Attaches optional static #p= table editor KeyboardButton.WithWebApp below staged HITL extraction card.")]
+    private async Task MaybeSendHitlTableMiniAppReplyKeyboardAsync(
         AccountRecord account,
         PatientProfile patient,
         long chatId,
         int threadId,
         StagedExtractionDraftRecord draft,
         string locale,
+        DateTimeOffset nowUtc,
         CancellationToken ct)
     {
         if (!IsMiniAppProvisioningAvailable)
         {
-            return null;
+            return;
         }
 
         UiSurfaceSpecDto? tableSurface = HitlTableUiSurfaceProjector.TryProjectStagedDraft(
             draft, patient, expectedRevision: 1, hasHardDobQuarantine: false, locale);
         if (tableSurface is null)
         {
-            return null;
+            return;
         }
 
+        ExactClinicalAge age = patient.GetCurrentAge(_timeProvider);
         string label = LocalizeOpenTableEditorButton(locale);
-        (_, BotInlineButton btn) = await _miniAppRelayService!
-            .ProvisionSessionAndCreateButtonAsync(
-                account.UserId,
-                patient.PatientId,
-                chatId,
-                threadId,
-                authenticatingBotUserId: 0L,
-                TopicPurpose.Clinical,
-                tableSurface,
-                label,
-                boundExtractionId: draft.ExtractionId,
-                ct: ct)
+        (UiSessionRecord Session, BotWebAppKeyboardButton Button)? provisioned = await TryProvisionStaticMiniAppButtonAsync(
+            account.UserId,
+            patient,
+            age,
+            chatId,
+            threadId,
+            TopicPurpose.Clinical,
+            SpecialistPersonaKind.GeneralPhysician,
+            tableSurface,
+            label,
+            locale,
+            nowUtc,
+            boundExtractionId: draft.ExtractionId,
+            ct: ct).ConfigureAwait(false);
+
+        if (provisioned is null)
+        {
+            return;
+        }
+
+        int msgId = await _transport.SendTextMessageAsync(
+            chatId,
+            threadId,
+            label,
+            webAppReplyButton: provisioned.Value.Button,
+            removeReplyKeyboard: false,
+            protectContent: true,
+            ct: ct).ConfigureAwait(false);
+        await _uiSessionRepository.AttachTelegramMessageIdAsync(account.UserId, provisioned.Value.Session.UiSessionId, msgId, ct)
             .ConfigureAwait(false);
-        return btn;
     }
 
     private static bool IsCancellationPhrase(string text)

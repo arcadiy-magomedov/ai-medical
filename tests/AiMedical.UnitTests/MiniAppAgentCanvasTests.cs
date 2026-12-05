@@ -5,7 +5,6 @@ using System.Text.Json;
 using AiMedical.Bot.Host.Configuration;
 using AiMedical.Bot.Host.MiniApp;
 using AiMedical.Bot.Host.MiniApp.Projectors;
-using AiMedical.Bot.Host.MiniApp.Relay;
 using AiMedical.Bot.Host.Observability;
 using AiMedical.Bot.Host.Transport;
 using AiMedical.ClinicalEngine.Standardization;
@@ -38,8 +37,6 @@ namespace AiMedical.UnitTests;
 
 public sealed partial class MiniAppAgentCanvasTests : IDisposable
 {
-    private const string SyntheticHostPublishToken = "SYNTH_RELAY_HOST_PUBLISH_TOKEN_FOR_SPEC13_TESTS";
-
     private readonly TempVaultWorkspace _workspace = new();
     private readonly VaultKeyManager _keyManager;
 
@@ -194,7 +191,7 @@ public sealed partial class MiniAppAgentCanvasTests : IDisposable
 
     [Fact]
     [Trait("Tier", "Integration")]
-    public async Task SqliteUiSessionRepository_EnforcesSingleWinnerCas_ContiguousSeqDedup_AndHardDobQuarantineBlock_Async()
+    public async Task SqliteUiSessionRepository_EnforcesSingleWinnerCas_SessionNonceGuards_AndHardDobQuarantineBlock_Async()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
         (Guid userId, ReadOnlyMemory<byte> salt, PatientProfile patient, SqlCipherConnectionFactory factory, SqliteControlPlaneRepository controlRepo) =
@@ -211,14 +208,22 @@ public sealed partial class MiniAppAgentCanvasTests : IDisposable
 
         var payload = new ValidatedIntakePayloadDto(
             [new ValidatedIntakeAnswerItemDto("severity_0_10", IntakeQuestionCatalog.SeverityScale, IntakeFieldKind.ScaleZeroToTen, ScaleValue: 5)], []);
-        string sha1 = Convert.ToHexStringLower(SHA256.HashData("form_submitted|1"u8));
+
+        IntakeResolutionResult forgedLose = await uiRepo.TryResolveIntakeSessionAtomicallyAsync(
+            userId, patient.PatientId, intakeSession.UiSessionId, UiSessionStatus.Completed,
+            IntakeSubmissionSourceChannel.MiniAppForm, payload, now.AddSeconds(1), ct,
+            requiredSessionNonce: MiniAppFragmentCodec.MintSessionNonce(), requiredChatId: 777001L, requiredPurpose: TopicPurpose.Clinical)
+            .ConfigureAwait(true);
+        Assert.Equal(IntakeCasOutcome.NotFound, forgedLose.Outcome);
 
         IntakeResolutionResult winner = await uiRepo.TryResolveIntakeSessionAtomicallyAsync(
             userId, patient.PatientId, intakeSession.UiSessionId, UiSessionStatus.Completed,
-            IntakeSubmissionSourceChannel.MiniAppForm, payload, 1, sha1, now.AddSeconds(2), ct).ConfigureAwait(true);
+            IntakeSubmissionSourceChannel.MiniAppForm, payload, now.AddSeconds(2), ct,
+            requiredSessionNonce: intakeSession.SessionNonce, requiredChatId: 777001L, requiredPurpose: TopicPurpose.Clinical)
+            .ConfigureAwait(true);
         IntakeResolutionResult loserChat = await uiRepo.TryResolveIntakeSessionAtomicallyAsync(
             userId, patient.PatientId, intakeSession.UiSessionId, UiSessionStatus.SupersededByChat,
-            IntakeSubmissionSourceChannel.ChatFallback, payload, null, null, now.AddSeconds(3), ct).ConfigureAwait(true);
+            IntakeSubmissionSourceChannel.ChatFallback, payload, now.AddSeconds(3), ct).ConfigureAwait(true);
 
         Assert.Equal(IntakeCasOutcome.Won, winner.Outcome);
         Assert.NotNull(winner.PersistedSubmission);
@@ -231,53 +236,49 @@ public sealed partial class MiniAppAgentCanvasTests : IDisposable
         Assert.Contains("dermatology_trichology", resumedJob.CheckpointJson, StringComparison.Ordinal);
         Assert.Contains(UuidV7.FormatCanonical(winner.PersistedSubmission.SubmissionId), resumedJob.CheckpointJson, StringComparison.Ordinal);
 
-        await VerifyContiguousSeqAndRetryDedupAsync(uiRepo, userId, patient.PatientId, now, ct).ConfigureAwait(true);
+        await VerifyWebAppSessionTransitionGuardsAsync(uiRepo, userId, patient.PatientId, now, ct).ConfigureAwait(true);
         await VerifyHardDobQuarantineBlocksEditableTableCommitAsync(userId, salt, patient, factory, now, ct).ConfigureAwait(true);
     }
 
     [Fact]
     [Trait("Tier", "Unit")]
-    public void E2eeMiniAppCryptoCodec_EnforcesTwoPhaseAeadBinding_PinnedBotHmac_AndSecretRedaction()
+    public void MiniAppFragmentCodec_PacksAndDecodesDeflateFragment_Enforces4096Limits_AndRedactsFragmentUrls()
     {
-        DateTimeOffset t0 = new(2026, 12, 5, 10, 0, 0, TimeSpan.Zero);
-        DateTimeOffset expires = t0.AddHours(24);
-        string mailboxId = E2eeMiniAppCryptoCodec.MintMailboxId();
-        string bootKey = E2eeMiniAppCryptoCodec.MintBootKeyB64();
-        string launchNonce = E2eeMiniAppCryptoCodec.MintLaunchNonceB64();
+        DateTimeOffset now = _workspace.Clock.GetUtcNow();
+        Guid sid = UuidV7.NewUuidV7(now);
+        string nonce = MiniAppFragmentCodec.MintSessionNonce();
+        UiSurfaceSpecDto spec = IntakeQuestionCatalog.BuildCollectSurface(
+            [IntakeQuestionCatalog.SymptomOnset, IntakeQuestionCatalog.FeverCheck, IntakeQuestionCatalog.BodyMap],
+            "en",
+            isPediatric: false,
+            DateOnly.FromDateTime(now.UtcDateTime));
+        var header = new PatientHeaderBadgeDto("Eva Novakova", "34y", ClinicalMode.Adult, "GP", "en");
+        var env = new UiSurfaceEnvelopeDto(sid, header, spec, "{}", UiSessionStatus.AwaitingSubmission);
+        var fragment = new MiniAppFragmentPayloadDto(1, sid, nonce, env);
 
-        string rawInitData = BuildSignedTelegramInitData(TestConstants.GuardSafeTelegramBotToken, 777001L, t0.AddHours(6));
-        OpenFrameDto openFrame = E2eeMiniAppCryptoCodec.EncryptOpenFrame(
-            mailboxId, bootKey, launchNonce, new OpenFramePlaintextDto(rawInitData));
-        Assert.Equal(rawInitData, E2eeMiniAppCryptoCodec.DecryptOpenFrame(mailboxId, bootKey, openFrame).RawTelegramInitData);
+        Assert.True(MiniAppFragmentCodec.TryBuildLaunchUrl("https://miniapp.example", fragment, out string? launchUrl));
+        Assert.NotNull(launchUrl);
+        Assert.StartsWith("https://miniapp.example/#p=", launchUrl, StringComparison.Ordinal);
+        Assert.True(launchUrl.Length <= MiniAppFragmentCodec.MaxLaunchUrlLength);
 
-        OpenFrameDto tamperedOpen = openFrame with { LaunchNonceB64 = E2eeMiniAppCryptoCodec.MintLaunchNonceB64() };
-        _ = Assert.ThrowsAny<CryptographicException>(() => E2eeMiniAppCryptoCodec.DecryptOpenFrame(mailboxId, bootKey, tamperedOpen));
+        string encodedP = launchUrl["https://miniapp.example/#p=".Length..];
+        MiniAppFragmentPayloadDto decoded = MiniAppFragmentCodec.DecodeLaunchFragment(encodedP);
+        Assert.Equal(sid, decoded.UiSessionId);
+        Assert.Equal(nonce, decoded.SessionNonce);
+        Assert.Equal(UiPrimaryKind.IntakeForm, decoded.Envelope.SurfaceSpec.PrimaryKind);
 
-        TelegramInitDataVerificationResult sixHoursLaterOk = E2eeMiniAppCryptoCodec.VerifyTelegramInitData(
-            rawInitData, TestConstants.GuardSafeTelegramBotToken, t0.AddHours(6).AddMinutes(5), expires);
-        Assert.True(sixHoursLaterOk.IsValid);
-        Assert.Equal(777001L, sixHoursLaterOk.TelegramUserId);
+        string randomHighEntropy = Convert.ToBase64String(RandomNumberGenerator.GetBytes(3600));
+        var oversizedFragment = fragment with { Envelope = env with { CurrentStateJson = JsonSerializer.Serialize(new { blob = randomHighEntropy }) } };
+        Assert.False(MiniAppFragmentCodec.TryBuildLaunchUrl("https://miniapp.example", oversizedFragment, out _));
 
-        TelegramInitDataVerificationResult wrongPinnedBot = E2eeMiniAppCryptoCodec.VerifyTelegramInitData(
-            rawInitData, "SYNTH_DIFFERENT_PINNED_BOT_SECRET_FOR_HMAC_TEST", t0.AddHours(6).AddMinutes(5), expires);
-        Assert.False(wrongPinnedBot.IsValid);
-        Assert.Equal("invalid_hmac_signature", wrongPinnedBot.RejectReason);
+        string oversizedWebAppData = $"{{\"v\":1,\"sid\":\"{UuidV7.FormatCanonical(sid)}\",\"nonce\":\"{nonce}\",\"kind\":\"form_submitted\",\"payload\":{{\"pad\":\"{new string('x', 4200)}\"}}}}";
+        Assert.False(MiniAppFragmentCodec.TryParseWebAppDataJson(oversizedWebAppData, out _, out string? overErr));
+        Assert.Equal("web_app_data_exceeds_4096_bytes", overErr);
 
-        TelegramInitDataVerificationResult staleInitData = E2eeMiniAppCryptoCodec.VerifyTelegramInitData(
-            rawInitData, TestConstants.GuardSafeTelegramBotToken, t0.AddHours(11), expires);
-        Assert.False(staleInitData.IsValid);
-        Assert.Equal("auth_date_stale", staleInitData.RejectReason);
-
-        var miniOpts = new MiniAppOptions { Enabled = true, PublicBaseUrl = "https://app.example", HostPublishToken = SyntheticHostPublishToken };
-        var redactor = new BotSecretRedactor(miniAppOptions: miniOpts);
-        string launchUrl = miniOpts.BuildLaunchUrl(mailboxId, bootKey);
-        string scrubbed = redactor.Redact($"url={launchUrl} X-Client-Cap: {E2eeMiniAppCryptoCodec.DeriveClientCapabilityTokenB64(mailboxId, bootKey)} token={SyntheticHostPublishToken}");
-        Assert.DoesNotContain(bootKey, scrubbed, StringComparison.Ordinal);
-        Assert.DoesNotContain(SyntheticHostPublishToken, scrubbed, StringComparison.Ordinal);
-
-        BotInlineButton webBtn = BotInlineButton.FromWebApp("Open Workout", launchUrl);
-        Assert.True(webBtn.IsWebAppButton);
-        _ = InlineKeyboardButton.WithWebApp(webBtn.Text, new Telegram.Bot.Types.WebAppInfo { Url = webBtn.WebAppUrl! });
+        var redactor = new BotSecretRedactor();
+        string scrubbed = redactor.Redact($"Opening {launchUrl} for patient");
+        Assert.DoesNotContain(encodedP, scrubbed, StringComparison.Ordinal);
+        Assert.Contains("#p=[REDACTED]", scrubbed, StringComparison.Ordinal);
     }
 
     private static async Task<PresentIntakeFormToolResultDto> InvokeIntakeToolAsync(
@@ -341,7 +342,7 @@ public sealed partial class MiniAppAgentCanvasTests : IDisposable
         return jobId;
     }
 
-    private static async Task VerifyContiguousSeqAndRetryDedupAsync(
+    private static async Task VerifyWebAppSessionTransitionGuardsAsync(
         SqliteUiSessionRepository uiRepo,
         Guid userId,
         Guid patientId,
@@ -352,28 +353,31 @@ public sealed partial class MiniAppAgentCanvasTests : IDisposable
             uiRepo, userId, patientId, UiSurfaceMode.DisplayAndTrack, UiPrimaryKind.WorkoutSessionTracker, TopicPurpose.PersonalTrainer, now, ct: ct)
             .ConfigureAwait(false);
 
-        UiEventApplyResult gap = await uiRepo.TryApplyContiguousEventAsync(
-            userId, patientId, tracker.UiSessionId, 2, "workout_set_updated", "set2",
-            static s => ("{\"s\":2}", s.Status, s.SurfaceRev + 1), now.AddSeconds(1), ct).ConfigureAwait(false);
-        Assert.Equal(UiEventSeqOutcome.GapDetected, gap.Outcome);
-        Assert.Equal(1, gap.ExpectedSeq);
-        Assert.Equal(0, gap.DurableAckSeq);
+        (WebAppSessionClaimOutcome badNonce, _) = await uiRepo.TryVerifyAndTransitionWebAppSessionAsync(
+            userId, patientId, tracker.UiSessionId, MiniAppFragmentCodec.MintSessionNonce(), 777001L,
+            TopicPurpose.PersonalTrainer, UiSessionStatus.Completed, "{\"done\":true}", now.AddSeconds(1), ct).ConfigureAwait(false);
+        Assert.Equal(WebAppSessionClaimOutcome.InvalidNonce, badNonce);
 
-        UiEventApplyResult seq1 = await uiRepo.TryApplyContiguousEventAsync(
-            userId, patientId, tracker.UiSessionId, 1, "workout_set_updated", "set1-v1",
-            static s => ("{\"s\":1}", s.Status, s.SurfaceRev + 1), now.AddSeconds(2), ct).ConfigureAwait(false);
-        Assert.Equal(UiEventSeqOutcome.Applied, seq1.Outcome);
+        (WebAppSessionClaimOutcome wrongTopic, _) = await uiRepo.TryVerifyAndTransitionWebAppSessionAsync(
+            userId, patientId, tracker.UiSessionId, tracker.SessionNonce, 777001L,
+            TopicPurpose.Clinical, UiSessionStatus.Completed, "{\"done\":true}", now.AddSeconds(2), ct).ConfigureAwait(false);
+        Assert.Equal(WebAppSessionClaimOutcome.WrongPatientOrCompartment, wrongTopic);
 
-        UiEventApplyResult retrySame = await uiRepo.TryApplyContiguousEventAsync(
-            userId, patientId, tracker.UiSessionId, 1, "workout_set_updated", "set1-v1",
-            static _ => throw new InvalidOperationException("Projector must not run on duplicate retry."), now.AddSeconds(3), ct).ConfigureAwait(false);
-        Assert.Equal(UiEventSeqOutcome.DuplicateRetry, retrySame.Outcome);
+        (WebAppSessionClaimOutcome wrongPatient, _) = await uiRepo.TryVerifyAndTransitionWebAppSessionAsync(
+            userId, UuidV7.NewUuidV7(now.AddSeconds(2)), tracker.UiSessionId, tracker.SessionNonce, 777001L,
+            TopicPurpose.PersonalTrainer, UiSessionStatus.Completed, "{\"done\":true}", now.AddSeconds(2), ct).ConfigureAwait(false);
+        Assert.Equal(WebAppSessionClaimOutcome.WrongPatientOrCompartment, wrongPatient);
 
-        UiEventApplyResult conflictDiff = await uiRepo.TryApplyContiguousEventAsync(
-            userId, patientId, tracker.UiSessionId, 1, "workout_set_updated", "set1-DIFFERENT",
-            static s => ("{\"s\":99}", s.Status, s.SurfaceRev + 1), now.AddSeconds(4), ct).ConfigureAwait(false);
-        Assert.Equal(UiEventSeqOutcome.ConflictNeedsResync, conflictDiff.Outcome);
-        Assert.Equal(409, conflictDiff.StatusCode);
+        (WebAppSessionClaimOutcome accepted, UiSessionRecord? updated) = await uiRepo.TryVerifyAndTransitionWebAppSessionAsync(
+            userId, patientId, tracker.UiSessionId, tracker.SessionNonce, 777001L,
+            TopicPurpose.PersonalTrainer, UiSessionStatus.Completed, "{\"done\":true}", now.AddSeconds(3), ct).ConfigureAwait(false);
+        Assert.Equal(WebAppSessionClaimOutcome.Accepted, accepted);
+        Assert.Equal(UiSessionStatus.Completed, updated?.Status);
+
+        (WebAppSessionClaimOutcome replay, _) = await uiRepo.TryVerifyAndTransitionWebAppSessionAsync(
+            userId, patientId, tracker.UiSessionId, tracker.SessionNonce, 777001L,
+            TopicPurpose.PersonalTrainer, UiSessionStatus.Completed, "{\"done\":true}", now.AddSeconds(4), ct).ConfigureAwait(false);
+        Assert.Equal(WebAppSessionClaimOutcome.ExpiredOrAlreadyResolved, replay);
     }
 
     private static async Task VerifyHardDobQuarantineBlocksEditableTableCommitAsync(
@@ -473,17 +477,15 @@ public sealed partial class MiniAppAgentCanvasTests : IDisposable
                 null,
                 777001L,
                 10,
-                0L,
-                purpose,
-                mode,
-                kind,
-                E2eeMiniAppCryptoCodec.MintMailboxId(),
-                E2eeMiniAppCryptoCodec.MintBootKeyB64(),
-                JsonSerializer.Serialize(spec),
-                "{}",
-                mode == UiSurfaceMode.Collect ? UiSessionStatus.AwaitingSubmission : UiSessionStatus.Active,
-                now,
-                now.AddHours(24)),
+                TopicPurpose: purpose,
+                Mode: mode,
+                PrimaryKind: kind,
+                SessionNonce: MiniAppFragmentCodec.MintSessionNonce(),
+                SurfaceSpecJson: JsonSerializer.Serialize(spec),
+                CurrentStateJson: "{}",
+                InitialStatus: mode == UiSurfaceMode.Collect ? UiSessionStatus.AwaitingSubmission : UiSessionStatus.Active,
+                CreatedAtUtc: now,
+                ExpiresAtUtc: now.AddHours(24)),
             ct);
     }
 
@@ -527,22 +529,5 @@ public sealed partial class MiniAppAgentCanvasTests : IDisposable
             ct).ConfigureAwait(false);
 
         return (userId, salt, patient, factory, controlRepo);
-    }
-
-    private static string BuildSignedTelegramInitData(string botToken, long telegramUserId, DateTimeOffset authDateUtc)
-    {
-        string userJson = JsonSerializer.Serialize(new { id = telegramUserId, first_name = "Eva", language_code = "en" });
-        string authUnix = authDateUtc.ToUnixTimeSeconds().ToString(CultureInfo.InvariantCulture);
-        var sorted = new SortedDictionary<string, string>(StringComparer.Ordinal)
-        {
-            ["auth_date"] = authUnix,
-            ["query_id"] = "AAHdF6IQAAAAAN0XohDhrOrc",
-            ["user"] = userJson,
-        };
-        string dataCheck = string.Join('\n', sorted.Select(static kv => $"{kv.Key}={kv.Value}"));
-        byte[] secretKey = HMACSHA256.HashData("WebAppData"u8, Encoding.UTF8.GetBytes(botToken));
-        string hashHex = Convert.ToHexStringLower(HMACSHA256.HashData(secretKey, Encoding.UTF8.GetBytes(dataCheck)));
-
-        return $"query_id={Uri.EscapeDataString(sorted["query_id"])}&user={Uri.EscapeDataString(userJson)}&auth_date={authUnix}&hash={hashHex}";
     }
 }

@@ -34,26 +34,17 @@ internal sealed record BotInlineButton
         Text = text.Trim();
         CallbackData = callbackData;
         Url = null;
-        WebAppUrl = null;
     }
 
-    private BotInlineButton(string text, string url, bool isWebApp)
+    private BotInlineButton(string text, string url, bool isUrl)
     {
+        _ = isUrl;
         ArgumentException.ThrowIfNullOrWhiteSpace(text);
         ArgumentException.ThrowIfNullOrWhiteSpace(url);
 
-        string trimmedUrl = url.Trim();
-        if (isWebApp
-            && (!Uri.TryCreate(trimmedUrl, UriKind.Absolute, out Uri? parsed)
-                || !string.Equals(parsed.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase)))
-        {
-            throw new ArgumentException("Telegram WebApp inline button URL must be an absolute https:// URI.", nameof(url));
-        }
-
         Text = text.Trim();
         CallbackData = string.Empty;
-        Url = isWebApp ? null : trimmedUrl;
-        WebAppUrl = isWebApp ? trimmedUrl : null;
+        Url = url.Trim();
     }
 
     /// <summary>
@@ -63,16 +54,7 @@ internal sealed record BotInlineButton
     /// <param name="url">Target HTTPS or <c>tg://</c> URL.</param>
     /// <returns>A URL-backed <see cref="BotInlineButton"/>.</returns>
     public static BotInlineButton FromUrl(string text, string url) =>
-        new(text, url, isWebApp: false);
-
-    /// <summary>
-    /// Creates a Telegram Mini App (<c>WebAppInfo</c>) inline keyboard button compatible with Forum Topics and Managed Bots (<c>SPEC-13</c> Section 1.1).
-    /// </summary>
-    /// <param name="text">Localized button label.</param>
-    /// <param name="webAppUrl">Target HTTPS Mini App URL (carrying <c>#m=...&amp;k=...</c> fragment).</param>
-    /// <returns>A Mini App <see cref="BotInlineButton"/>.</returns>
-    public static BotInlineButton FromWebApp(string text, string webAppUrl) =>
-        new(text, webAppUrl, isWebApp: true);
+        new(text, url, isUrl: true);
 
     /// <summary>
     /// Gets the localized button label.
@@ -80,7 +62,7 @@ internal sealed record BotInlineButton
     public string Text { get; }
 
     /// <summary>
-    /// Gets the compact <c>1..64</c>-byte callback token (empty for URL and WebApp buttons).
+    /// Gets the compact <c>1..64</c>-byte callback token (empty for URL buttons).
     /// </summary>
     public string CallbackData { get; }
 
@@ -90,17 +72,7 @@ internal sealed record BotInlineButton
     public string? Url { get; }
 
     /// <summary>
-    /// Gets the optional HTTPS Mini App URL for <c>InlineKeyboardButton.WithWebApp</c> buttons (<c>SPEC-13</c>).
-    /// </summary>
-    public string? WebAppUrl { get; }
-
-    /// <summary>
     /// Gets a value indicating whether this button navigates to <see cref="Url"/> instead of emitting a callback query.
     /// </summary>
     public bool IsUrlButton => !string.IsNullOrWhiteSpace(Url);
-
-    /// <summary>
-    /// Gets a value indicating whether this button launches a Telegram Mini App at <see cref="WebAppUrl"/>.
-    /// </summary>
-    public bool IsWebAppButton => !string.IsNullOrWhiteSpace(WebAppUrl);
 }

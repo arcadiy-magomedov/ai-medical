@@ -26,20 +26,16 @@ internal sealed partial class BotSecretRedactor
     /// <param name="telegramOptions">Optional Telegram options whose <c>BotToken</c> will be scrubbed.</param>
     /// <param name="inferenceOptions">Optional inference options whose <c>ApiKey</c> and <c>VerifierApiKey</c> will be scrubbed.</param>
     /// <param name="additionalSecrets">Optional additional secret literals (such as <c>AIMED__MASTERKEYBASE64</c>) to scrub.</param>
-    /// <param name="miniAppOptions">Optional Mini App options whose <c>HostPublishToken</c> will be scrubbed.</param>
     public BotSecretRedactor(
         TelegramOptions? telegramOptions = null,
         LlmInferenceOptions? inferenceOptions = null,
-        IEnumerable<string?>? additionalSecrets = null,
-        MiniAppOptions? miniAppOptions = null)
+        IEnumerable<string?>? additionalSecrets = null)
     {
         HashSet<string> collected = new(StringComparer.Ordinal);
         AddCandidate(collected, telegramOptions?.BotToken);
         AddCandidate(collected, inferenceOptions?.ApiKey);
         AddCandidate(collected, inferenceOptions?.VerifierApiKey);
-        AddCandidate(collected, miniAppOptions?.HostPublishToken);
         AddCandidate(collected, Environment.GetEnvironmentVariable("AIMED__MASTERKEYBASE64"));
-        AddCandidate(collected, Environment.GetEnvironmentVariable("AIMED__MINIAPP__HOSTPUBLISHTOKEN"));
         AddCandidate(collected, Environment.GetEnvironmentVariable("COPILOT_GITHUB_TOKEN"));
         AddCandidate(collected, Environment.GetEnvironmentVariable("GH_TOKEN"));
         AddCandidate(collected, Environment.GetEnvironmentVariable("GITHUB_TOKEN"));
@@ -91,7 +87,7 @@ internal sealed partial class BotSecretRedactor
         scrubbed = BearerHeaderRegex().Replace(scrubbed, "Bearer [REDACTED]");
         scrubbed = NonBearerAuthorizationHeaderRegex().Replace(scrubbed, "${key}=[REDACTED]");
         scrubbed = ApiKeyHeaderQueryRegex().Replace(scrubbed, "${key}=[REDACTED]");
-        scrubbed = MiniAppFragmentBootKeyRegex().Replace(scrubbed, "${prefix}[REDACTED]");
+        scrubbed = MiniAppFragmentPayloadRegex().Replace(scrubbed, "${prefix}[REDACTED]");
         scrubbed = GitHubPatRegex().Replace(scrubbed, "[REDACTED]");
         scrubbed = StartCommandInviteRegex().Replace(scrubbed, "/start [REDACTED_INVITE]");
 
@@ -162,7 +158,7 @@ internal sealed partial class BotSecretRedactor
         }
     }
 
-    [GeneratedRegex(@"\b(?<key>AIMED__MASTERKEYBASE64|AIMED__MINIAPP__HOSTPUBLISHTOKEN|AIMED__INFERENCE__APIKEY|AIMED__INFERENCE__VERIFIERAPIKEY|TELEGRAM__BOTTOKEN|COPILOT_GITHUB_TOKEN|GH_TOKEN|GITHUB_TOKEN)\b[""']?\s*[:=]\s*[""']?(?!\[REDACTED\])[^\s,&;""'\r\n]+[""']?", RegexOptions.CultureInvariant | RegexOptions.IgnoreCase | RegexOptions.ExplicitCapture, matchTimeoutMilliseconds: 1000)]
+    [GeneratedRegex(@"\b(?<key>AIMED__MASTERKEYBASE64|AIMED__INFERENCE__APIKEY|AIMED__INFERENCE__VERIFIERAPIKEY|TELEGRAM__BOTTOKEN|COPILOT_GITHUB_TOKEN|GH_TOKEN|GITHUB_TOKEN)\b[""']?\s*[:=]\s*[""']?(?!\[REDACTED\])[^\s,&;""'\r\n]+[""']?", RegexOptions.CultureInvariant | RegexOptions.IgnoreCase | RegexOptions.ExplicitCapture, matchTimeoutMilliseconds: 1000)]
     private static partial Regex SecretEnvAssignmentRegex();
 
     [GeneratedRegex(@"\b(?:(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b", RegexOptions.CultureInvariant, matchTimeoutMilliseconds: 1000)]
@@ -192,11 +188,11 @@ internal sealed partial class BotSecretRedactor
     [GeneratedRegex(@"\b(?<key>Authorization)\b[""']?\s*[:=]\s*(?!Bearer\b)(?!\[REDACTED\])[""']?[^\s,&;""'\r\n]+[""']?", RegexOptions.CultureInvariant | RegexOptions.IgnoreCase | RegexOptions.ExplicitCapture, matchTimeoutMilliseconds: 1000)]
     private static partial Regex NonBearerAuthorizationHeaderRegex();
 
-    [GeneratedRegex(@"\b(?<key>ocp-apim-subscription-key|x-api-key|x-client-cap|x-host-publish-token|api[_-]?key)\b[""']?\s*[:=]\s*[""']?(?!\[REDACTED\])[^\s,&;""'\r\n]+[""']?", RegexOptions.CultureInvariant | RegexOptions.IgnoreCase | RegexOptions.ExplicitCapture, matchTimeoutMilliseconds: 1000)]
+    [GeneratedRegex(@"\b(?<key>ocp-apim-subscription-key|x-api-key|api[_-]?key)\b[""']?\s*[:=]\s*[""']?(?!\[REDACTED\])[^\s,&;""'\r\n]+[""']?", RegexOptions.CultureInvariant | RegexOptions.IgnoreCase | RegexOptions.ExplicitCapture, matchTimeoutMilliseconds: 1000)]
     private static partial Regex ApiKeyHeaderQueryRegex();
 
-    [GeneratedRegex(@"(?<prefix>[#&]k=)(?!\[REDACTED\])[A-Za-z0-9_-]{16,}", RegexOptions.CultureInvariant | RegexOptions.ExplicitCapture, matchTimeoutMilliseconds: 1000)]
-    private static partial Regex MiniAppFragmentBootKeyRegex();
+    [GeneratedRegex(@"(?<prefix>[#&]p=)(?!\[REDACTED\])[A-Za-z0-9_-]{8,}", RegexOptions.CultureInvariant | RegexOptions.ExplicitCapture, matchTimeoutMilliseconds: 1000)]
+    private static partial Regex MiniAppFragmentPayloadRegex();
 
     [GeneratedRegex(@"/start(?:@[A-Za-z0-9_]+)?\s+\S+", RegexOptions.CultureInvariant | RegexOptions.IgnoreCase, matchTimeoutMilliseconds: 1000)]
     private static partial Regex StartCommandInviteRegex();

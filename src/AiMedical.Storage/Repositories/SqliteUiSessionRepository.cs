@@ -12,18 +12,17 @@ using Microsoft.Data.Sqlite;
 namespace AiMedical.Storage.Repositories;
 
 /// <summary>
-/// SQLCipher repository managing <c>ui_sessions</c>, <c>ui_session_events</c>, and <c>patient_intake_submissions</c>,
-/// enforcing single-winner <c>BEGIN IMMEDIATE</c> Compare-and-Swap intake resolution (<c>F6</c>) and strict contiguous
-/// <c>seq == last_processed_seq + 1</c> event ordering with SHA-256 retry deduplication (<c>F9</c>).
+/// SQLCipher repository managing <c>ui_sessions</c> and <c>patient_intake_submissions</c> for the <c>$0/month</c> pure static
+/// Telegram Mini App architecture (<c>SPEC-13</c>), enforcing constant-time per-session <c>session_nonce</c> anti-forgery checks,
+/// strict patient/compartment binding, and single-winner <c>BEGIN IMMEDIATE</c> Compare-and-Swap resolution.
 /// </summary>
 public sealed class SqliteUiSessionRepository
 {
     private const string SelectSessionColumnsSql = """
         SELECT ui_session_id, patient_id, parent_job_id, bound_extraction_id, bound_routine_id,
-               telegram_chat_id, message_thread_id, authenticating_bot_user_id, topic_purpose,
-               mode, primary_kind, mailbox_id, boot_key_b64, surface_rev,
-               surface_spec_json, current_state_json, telegram_message_id,
-               last_processed_seq, last_published_relay_epoch, status,
+               telegram_chat_id, message_thread_id, topic_purpose,
+               mode, primary_kind, session_nonce,
+               surface_spec_json, current_state_json, telegram_message_id, status,
                created_at_utc, expires_at_utc, updated_at_utc
         FROM ui_sessions
         """;
@@ -93,34 +92,6 @@ public sealed class SqliteUiSessionRepository
     }
 
     /// <summary>
-    /// Loads a <see cref="UiSessionRecord"/> by opaque <paramref name="mailboxId"/> within <paramref name="userId"/>'s vault.
-    /// </summary>
-    /// <param name="userId">Owning account UUIDv7.</param>
-    /// <param name="mailboxId">Opaque 128-bit base64url mailbox ID.</param>
-    /// <param name="ct">Cancellation token.</param>
-    /// <returns>Matching <see cref="UiSessionRecord"/>, or <see langword="null"/>.</returns>
-    public async Task<UiSessionRecord?> GetByMailboxIdAsync(Guid userId, string mailboxId, CancellationToken ct)
-    {
-        if (string.IsNullOrWhiteSpace(mailboxId))
-        {
-            return null;
-        }
-
-        SqliteConnection conn = await OpenMigratedVaultAsync(userId, ct).ConfigureAwait(false);
-        await using (conn.ConfigureAwait(false))
-        {
-            using SqliteCommand cmd = conn.CreateCommand();
-            cmd.CommandText = SelectSessionColumnsSql + " WHERE mailbox_id = $mailbox_id;";
-            cmd.Parameters.AddWithValue("$mailbox_id", mailboxId.Trim());
-            SqliteDataReader reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
-            await using (reader.ConfigureAwait(false))
-            {
-                return await reader.ReadAsync(ct).ConfigureAwait(false) ? MapSessionRecord(reader) : null;
-            }
-        }
-    }
-
-    /// <summary>
     /// Attaches the delivered Telegram message ID to an existing <c>ui_sessions</c> row.
     /// </summary>
     /// <param name="userId">Owning account UUIDv7.</param>
@@ -147,66 +118,6 @@ public sealed class SqliteUiSessionRepository
             cmd.Parameters.AddWithValue("$now", SqliteValueCodec.FormatUtc(_timeProvider.GetUtcNow()));
             cmd.Parameters.AddWithValue("$sid", VaultKeyManager.ValidateAndFormatUuidV7(uiSessionId, nameof(uiSessionId)));
             _ = await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
-        }
-    }
-
-    /// <summary>
-    /// Records the latest <c>relayEpochId</c> under which this session's mailbox metadata was provisioned (<c>F10</c>).
-    /// </summary>
-    /// <param name="userId">Owning account UUIDv7.</param>
-    /// <param name="uiSessionId">Session UUIDv7.</param>
-    /// <param name="relayEpoch">Relay epoch identifier.</param>
-    /// <param name="nowUtc">Current UTC timestamp.</param>
-    /// <param name="ct">Cancellation token.</param>
-    public async Task UpdateLastPublishedRelayEpochAsync(
-        Guid userId,
-        Guid uiSessionId,
-        string relayEpoch,
-        DateTimeOffset nowUtc,
-        CancellationToken ct)
-    {
-        ArgumentException.ThrowIfNullOrWhiteSpace(relayEpoch);
-        SqliteConnection conn = await OpenMigratedVaultAsync(userId, ct).ConfigureAwait(false);
-        await using (conn.ConfigureAwait(false))
-        {
-            using SqliteCommand cmd = conn.CreateCommand();
-            cmd.CommandText = """
-                UPDATE ui_sessions
-                SET last_published_relay_epoch = $epoch,
-                    updated_at_utc = $now
-                WHERE ui_session_id = $sid;
-                """;
-            cmd.Parameters.AddWithValue("$epoch", relayEpoch);
-            cmd.Parameters.AddWithValue("$now", SqliteValueCodec.FormatUtc(nowUtc));
-            cmd.Parameters.AddWithValue("$sid", VaultKeyManager.ValidateAndFormatUuidV7(uiSessionId, nameof(uiSessionId)));
-            _ = await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
-        }
-    }
-
-    /// <summary>
-    /// Lists all non-expired open <c>ui_sessions</c> (<c>awaiting_submission</c>, <c>active</c>, or <c>safety_held</c>) for relay epoch reconciliation (<c>F10</c>).
-    /// </summary>
-    /// <param name="userId">Owning account UUIDv7.</param>
-    /// <param name="nowUtc">Current UTC timestamp.</param>
-    /// <param name="ct">Cancellation token.</param>
-    /// <returns>Active <see cref="UiSessionRecord"/> rows.</returns>
-    public async Task<IReadOnlyList<UiSessionRecord>> ListActiveSessionsAsync(
-        Guid userId,
-        DateTimeOffset nowUtc,
-        CancellationToken ct)
-    {
-        SqliteConnection conn = await OpenMigratedVaultAsync(userId, ct).ConfigureAwait(false);
-        await using (conn.ConfigureAwait(false))
-        {
-            using SqliteCommand cmd = conn.CreateCommand();
-            cmd.CommandText = SelectSessionColumnsSql + """
-
-                WHERE status IN ('awaiting_submission', 'active', 'safety_held')
-                  AND expires_at_utc > $now
-                ORDER BY created_at_utc ASC;
-                """;
-            cmd.Parameters.AddWithValue("$now", SqliteValueCodec.FormatUtc(nowUtc));
-            return await ReadSessionListAsync(cmd, ct).ConfigureAwait(false);
         }
     }
 
@@ -251,14 +162,13 @@ public sealed class SqliteUiSessionRepository
     }
 
     /// <summary>
-    /// Atomically transitions all open <c>ui_sessions</c> in <paramref name="userId"/>'s vault to <c>revoked</c> and returns
-    /// all mailbox IDs so <c>Bot.Host</c> can immediately issue <c>DELETE /v1/mailboxes/{mailboxId}</c> (<c>F2</c>).
+    /// Atomically transitions all open <c>ui_sessions</c> in <paramref name="userId"/>'s vault to <c>revoked</c>.
     /// </summary>
     /// <param name="userId">Account UUIDv7.</param>
     /// <param name="nowUtc">Revocation UTC timestamp.</param>
     /// <param name="ct">Cancellation token.</param>
-    /// <returns>All mailbox IDs recorded for the account.</returns>
-    public async Task<IReadOnlyList<string>> RevokeAllUserSessionsAsync(
+    /// <returns>Number of revoked session rows.</returns>
+    public async Task<int> RevokeAllUserSessionsAsync(
         Guid userId,
         DateTimeOffset nowUtc,
         CancellationToken ct)
@@ -266,13 +176,13 @@ public sealed class SqliteUiSessionRepository
         string vaultDb = _connectionFactory.KeyManager.GetUserMedicalDatabasePath(userId);
         if (!File.Exists(vaultDb))
         {
-            return [];
+            return 0;
         }
 
         AccountRecord? account = await _controlPlane.GetAccountByIdAsync(userId, ct).ConfigureAwait(false);
         if (account is null)
         {
-            return [];
+            return 0;
         }
 
         SqliteConnection conn = await _connectionFactory
@@ -280,114 +190,62 @@ public sealed class SqliteUiSessionRepository
             .ConfigureAwait(false);
         await using (conn.ConfigureAwait(false))
         {
-            using (SqliteCommand revokeCmd = conn.CreateCommand())
-            {
-                revokeCmd.CommandText = """
-                    UPDATE ui_sessions
-                    SET status = 'revoked',
-                        updated_at_utc = $now
-                    WHERE status IN ('awaiting_submission', 'active', 'safety_held');
-                    """;
-                revokeCmd.Parameters.AddWithValue("$now", SqliteValueCodec.FormatUtc(nowUtc));
-                _ = await revokeCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
-            }
-
-            return await ReadAllMailboxIdsAsync(conn, ct).ConfigureAwait(false);
-        }
-    }
-
-    /// <summary>
-    /// Invalidates all open <c>ui_sessions</c> pinned to a specific <paramref name="managedBotUserId"/> (for example, when its token rotates; <c>F18</c>)
-    /// and returns the affected mailbox IDs for immediate relay deletion.
-    /// </summary>
-    /// <param name="userId">Account UUIDv7.</param>
-    /// <param name="managedBotUserId">Pinned managed specialist bot user ID (<c>&gt; 0</c>).</param>
-    /// <param name="nowUtc">Invalidation UTC timestamp.</param>
-    /// <param name="ct">Cancellation token.</param>
-    /// <returns>Mailbox IDs invalidated for the managed bot.</returns>
-    public async Task<IReadOnlyList<string>> InvalidateSessionsForManagedBotAsync(
-        Guid userId,
-        long managedBotUserId,
-        DateTimeOffset nowUtc,
-        CancellationToken ct)
-    {
-        if (managedBotUserId <= 0)
-        {
-            return [];
-        }
-
-        string vaultDb = _connectionFactory.KeyManager.GetUserMedicalDatabasePath(userId);
-        if (!File.Exists(vaultDb))
-        {
-            return [];
-        }
-
-        SqliteConnection conn = await OpenMigratedVaultAsync(userId, ct).ConfigureAwait(false);
-        await using (conn.ConfigureAwait(false))
-        {
-            List<string> mailboxes = await ReadOpenMailboxesForBotAsync(conn, managedBotUserId, ct).ConfigureAwait(false);
-            if (mailboxes.Count == 0)
-            {
-                return [];
-            }
-
-            using SqliteCommand cmd = conn.CreateCommand();
-            cmd.CommandText = """
+            using SqliteCommand revokeCmd = conn.CreateCommand();
+            revokeCmd.CommandText = """
                 UPDATE ui_sessions
                 SET status = 'revoked',
                     updated_at_utc = $now
-                WHERE authenticating_bot_user_id = $bot_id
-                  AND status IN ('awaiting_submission', 'active', 'safety_held');
+                WHERE status IN ('awaiting_submission', 'active', 'safety_held');
                 """;
-            cmd.Parameters.AddWithValue("$now", SqliteValueCodec.FormatUtc(nowUtc));
-            cmd.Parameters.AddWithValue("$bot_id", managedBotUserId);
-            _ = await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
-            return mailboxes;
+            revokeCmd.Parameters.AddWithValue("$now", SqliteValueCodec.FormatUtc(nowUtc));
+            return await revokeCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
         }
-    }
-
-    private static async Task<List<string>> ReadOpenMailboxesForBotAsync(
-        SqliteConnection conn,
-        long managedBotUserId,
-        CancellationToken ct)
-    {
-        List<string> ids = [];
-        using SqliteCommand cmd = conn.CreateCommand();
-        cmd.CommandText = """
-            SELECT mailbox_id
-            FROM ui_sessions
-            WHERE authenticating_bot_user_id = $bot_id
-              AND status IN ('awaiting_submission', 'active', 'safety_held');
-            """;
-        cmd.Parameters.AddWithValue("$bot_id", managedBotUserId);
-        SqliteDataReader reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
-        await using (reader.ConfigureAwait(false))
-        {
-            while (await reader.ReadAsync(ct).ConfigureAwait(false))
-            {
-                ids.Add(reader.GetString(0));
-            }
-        }
-
-        return ids;
     }
 
     /// <summary>
-    /// Executes the single-winner <c>BEGIN IMMEDIATE</c> Compare-and-Swap across Mini App submit, chat fallback, <c>Stop</c>, and expiry (<c>SPEC-13</c> Section 5.2, <c>F6</c>).
+    /// Evaluates <c>(ui_session_id, session_nonce, patient_id, telegram_chat_id, topic_purpose, status, expires_at_utc)</c>
+    /// against an inbound <c>Message.WebAppData</c> submission without mutating the row.
     /// </summary>
-    public async Task<IntakeResolutionResult> TryResolveIntakeSessionAtomicallyAsync(
+    [System.Diagnostics.CodeAnalysis.SuppressMessage("Major Code Smell", "S107:Methods should not have too many parameters", Justification = "Verifies all 6 SPEC-13 WebAppData anti-forgery and compartment bindings.")]
+    public async Task<(WebAppSessionClaimOutcome Outcome, UiSessionRecord? Session)> VerifyWebAppSessionAsync(
         Guid userId,
-        Guid patientId,
+        Guid expectedPatientId,
         Guid uiSessionId,
-        UiSessionStatus terminalStatus,
-        IntakeSubmissionSourceChannel? sourceChannel,
-        ValidatedIntakePayloadDto? validatedPayload,
-        int? eventSeq,
-        string? eventPayloadSha256Hex,
+        string candidateNonce,
+        long expectedChatId,
+        TopicPurpose expectedPurpose,
         DateTimeOffset nowUtc,
         CancellationToken ct)
     {
-        string patId = VaultKeyManager.ValidateAndFormatUuidV7(patientId, nameof(patientId));
+        SqliteConnection conn = await OpenMigratedVaultAsync(userId, ct).ConfigureAwait(false);
+        await using (conn.ConfigureAwait(false))
+        {
+            UiSessionRecord? existing = await ReadSessionByIdInternalAsync(conn, uiSessionId, ct).ConfigureAwait(false);
+            WebAppSessionClaimOutcome check = EvaluateSessionGuards(
+                existing, expectedPatientId, candidateNonce, expectedChatId, expectedPurpose, nowUtc);
+            return (check, existing);
+        }
+    }
+
+    /// <summary>
+    /// Atomically verifies <c>session_nonce</c>, patient, chat, <see cref="TopicPurpose"/>, and expiry under <c>BEGIN IMMEDIATE</c>,
+    /// transitioning an <c>active</c> <c>display_and_track</c> session to <paramref name="nextStatus"/> and preventing replays.
+    /// </summary>
+    [System.Diagnostics.CodeAnalysis.SuppressMessage("Major Code Smell", "S107:Methods should not have too many parameters", Justification = "Atomic BEGIN IMMEDIATE CAS enforcing all SPEC-13 WebAppData anti-forgery bindings.")]
+    public async Task<(WebAppSessionClaimOutcome Outcome, UiSessionRecord? UpdatedSession)> TryVerifyAndTransitionWebAppSessionAsync(
+        Guid userId,
+        Guid expectedPatientId,
+        Guid uiSessionId,
+        string candidateNonce,
+        long expectedChatId,
+        TopicPurpose expectedPurpose,
+        UiSessionStatus nextStatus,
+        string nextStateJson,
+        DateTimeOffset nowUtc,
+        CancellationToken ct)
+    {
+        SqliteValueCodec.EnsureJsonObject(nextStateJson, nameof(nextStateJson));
+        string patId = VaultKeyManager.ValidateAndFormatUuidV7(expectedPatientId, nameof(expectedPatientId));
         string sid = VaultKeyManager.ValidateAndFormatUuidV7(uiSessionId, nameof(uiSessionId));
 
         SqliteConnection conn = await OpenMigratedVaultAsync(userId, ct).ConfigureAwait(false);
@@ -397,12 +255,12 @@ public sealed class SqliteUiSessionRepository
             bool committed = false;
             try
             {
-                IntakeResolutionResult outcome = await ExecuteIntakeCasCoreAsync(
-                    conn, patientId, uiSessionId, patId, sid, terminalStatus, sourceChannel, validatedPayload, eventSeq, eventPayloadSha256Hex, nowUtc, ct)
+                (WebAppSessionClaimOutcome outcome, UiSessionRecord? updated) = await ExecuteWebAppTransitionCoreAsync(
+                    conn, uiSessionId, expectedPatientId, patId, sid, candidateNonce, expectedChatId, expectedPurpose, nextStatus, nextStateJson, nowUtc, ct)
                     .ConfigureAwait(false);
                 await CommitRawTransactionAsync(conn, ct).ConfigureAwait(false);
                 committed = true;
-                return outcome;
+                return (outcome, updated);
             }
             finally
             {
@@ -415,28 +273,24 @@ public sealed class SqliteUiSessionRepository
     }
 
     /// <summary>
-    /// Processes a client interaction event under <c>BEGIN IMMEDIATE</c>, enforcing strict contiguous <c>seq == last_processed_seq + 1</c>,
-    /// idempotent SHA-256 retry deduplication, and <c>409</c> gap/conflict rejection (<c>SPEC-13</c> Section 7.2, <c>F9</c>).
+    /// Executes the single-winner <c>BEGIN IMMEDIATE</c> Compare-and-Swap across Mini App <c>WebApp.sendData</c>, chat fallback, <c>Stop</c>, and expiry (<c>SPEC-13</c>).
     /// </summary>
-    public async Task<UiEventApplyResult> TryApplyContiguousEventAsync(
+    [System.Diagnostics.CodeAnalysis.SuppressMessage("Major Code Smell", "S107:Methods should not have too many parameters", Justification = "Single-winner intake CAS supporting optional WebAppData session_nonce and route checks.")]
+    public async Task<IntakeResolutionResult> TryResolveIntakeSessionAtomicallyAsync(
         Guid userId,
         Guid patientId,
         Guid uiSessionId,
-        int seq,
-        string eventKind,
-        string canonicalPayloadJson,
-        Func<UiSessionRecord, (string NextStateJson, UiSessionStatus NextStatus, int NextSurfaceRev)> stateProjector,
+        UiSessionStatus terminalStatus,
+        IntakeSubmissionSourceChannel? sourceChannel,
+        ValidatedIntakePayloadDto? validatedPayload,
         DateTimeOffset nowUtc,
-        CancellationToken ct)
+        CancellationToken ct,
+        string? requiredSessionNonce = null,
+        long? requiredChatId = null,
+        TopicPurpose? requiredPurpose = null)
     {
-        ArgumentOutOfRangeException.ThrowIfLessThan(seq, 1);
-        ArgumentException.ThrowIfNullOrWhiteSpace(eventKind);
-        ArgumentNullException.ThrowIfNull(canonicalPayloadJson);
-        ArgumentNullException.ThrowIfNull(stateProjector);
-
         string patId = VaultKeyManager.ValidateAndFormatUuidV7(patientId, nameof(patientId));
         string sid = VaultKeyManager.ValidateAndFormatUuidV7(uiSessionId, nameof(uiSessionId));
-        string payloadSha = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(canonicalPayloadJson)));
 
         SqliteConnection conn = await OpenMigratedVaultAsync(userId, ct).ConfigureAwait(false);
         await using (conn.ConfigureAwait(false))
@@ -445,12 +299,13 @@ public sealed class SqliteUiSessionRepository
             bool committed = false;
             try
             {
-                UiEventApplyResult result = await EvaluateAndPersistContiguousEventAsync(
-                    conn, uiSessionId, patId, sid, seq, eventKind, payloadSha, stateProjector, nowUtc, ct)
+                IntakeResolutionResult outcome = await ExecuteIntakeCasCoreAsync(
+                    conn, patientId, uiSessionId, patId, sid, terminalStatus, sourceChannel, validatedPayload,
+                    requiredSessionNonce, requiredChatId, requiredPurpose, nowUtc, ct)
                     .ConfigureAwait(false);
                 await CommitRawTransactionAsync(conn, ct).ConfigureAwait(false);
                 committed = true;
-                return result;
+                return outcome;
             }
             finally
             {
@@ -498,6 +353,7 @@ public sealed class SqliteUiSessionRepository
         }
     }
 
+    [System.Diagnostics.CodeAnalysis.SuppressMessage("Major Code Smell", "S107:Methods should not have too many parameters", Justification = "Internal intake CAS core helper.")]
     private static async Task<IntakeResolutionResult> ExecuteIntakeCasCoreAsync(
         SqliteConnection conn,
         Guid patientId,
@@ -507,8 +363,9 @@ public sealed class SqliteUiSessionRepository
         UiSessionStatus terminalStatus,
         IntakeSubmissionSourceChannel? sourceChannel,
         ValidatedIntakePayloadDto? validatedPayload,
-        int? eventSeq,
-        string? eventPayloadSha256Hex,
+        string? requiredSessionNonce,
+        long? requiredChatId,
+        TopicPurpose? requiredPurpose,
         DateTimeOffset nowUtc,
         CancellationToken ct)
     {
@@ -518,22 +375,27 @@ public sealed class SqliteUiSessionRepository
             return new IntakeResolutionResult(IntakeCasOutcome.NotFound, null, null);
         }
 
+        if ((requiredChatId is long rc && existing.TelegramChatId != rc)
+            || (requiredPurpose is TopicPurpose rp && existing.TopicPurpose != rp)
+            || (requiredSessionNonce is not null && !ConstantTimeNonceEquals(existing.SessionNonce, requiredSessionNonce)))
+        {
+            return new IntakeResolutionResult(IntakeCasOutcome.NotFound, null, null);
+        }
+
+        if (terminalStatus is UiSessionStatus.Completed or UiSessionStatus.SupersededByChat && nowUtc > existing.ExpiresAtUtc)
+        {
+            return new IntakeResolutionResult(IntakeCasOutcome.AlreadyResolved, existing, null);
+        }
+
         string nowIso = SqliteValueCodec.FormatUtc(nowUtc);
         string answersJson = validatedPayload is null ? "{}" : JsonSerializer.Serialize(validatedPayload);
-        int nextSeq = eventSeq is int s && s == existing.LastProcessedSeq + 1 ? s : existing.LastProcessedSeq;
 
-        int updatedRows = await ExecuteCasSessionUpdateSqlAsync(conn, sid, patId, terminalStatus, answersJson, nextSeq, nowIso, ct)
+        int updatedRows = await ExecuteCasSessionUpdateSqlAsync(conn, sid, patId, terminalStatus, answersJson, nowIso, ct)
             .ConfigureAwait(false);
         if (updatedRows != 1)
         {
             UiSessionRecord? reloadedLoser = await ReadSessionByIdInternalAsync(conn, uiSessionId, ct).ConfigureAwait(false);
             return new IntakeResolutionResult(IntakeCasOutcome.AlreadyResolved, reloadedLoser, null);
-        }
-
-        if (nextSeq > existing.LastProcessedSeq && !string.IsNullOrWhiteSpace(eventPayloadSha256Hex))
-        {
-            await InsertSessionEventRowAsync(conn, sid, patId, nextSeq, eventPayloadSha256Hex, "form_submitted", nowIso, ct)
-                .ConfigureAwait(false);
         }
 
         PatientIntakeSubmissionRecord? submission = null;
@@ -559,7 +421,6 @@ public sealed class SqliteUiSessionRepository
         string patId,
         UiSessionStatus terminalStatus,
         string winningStateJson,
-        int nextSeq,
         string nowIso,
         CancellationToken ct)
     {
@@ -568,8 +429,6 @@ public sealed class SqliteUiSessionRepository
             UPDATE ui_sessions
             SET status = $terminal_status,
                 current_state_json = $winning_payload_json,
-                last_processed_seq = $next_seq,
-                surface_rev = surface_rev + 1,
                 updated_at_utc = $now_utc
             WHERE ui_session_id = $ui_session_id
               AND patient_id = $patient_id
@@ -577,7 +436,6 @@ public sealed class SqliteUiSessionRepository
             """;
         cmd.Parameters.AddWithValue("$terminal_status", SqliteValueCodec.ToWireEnum(terminalStatus));
         cmd.Parameters.AddWithValue("$winning_payload_json", winningStateJson);
-        cmd.Parameters.AddWithValue("$next_seq", nextSeq);
         cmd.Parameters.AddWithValue("$now_utc", nowIso);
         cmd.Parameters.AddWithValue("$ui_session_id", sid);
         cmd.Parameters.AddWithValue("$patient_id", patId);
@@ -677,128 +535,96 @@ public sealed class SqliteUiSessionRepository
         _ = await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
     }
 
-    private static async Task<UiEventApplyResult> EvaluateAndPersistContiguousEventAsync(
+    [System.Diagnostics.CodeAnalysis.SuppressMessage("Major Code Smell", "S107:Methods should not have too many parameters", Justification = "Internal WebAppData transition CAS helper.")]
+    private static async Task<(WebAppSessionClaimOutcome Outcome, UiSessionRecord? Updated)> ExecuteWebAppTransitionCoreAsync(
         SqliteConnection conn,
         Guid uiSessionId,
+        Guid expectedPatientId,
         string patId,
         string sid,
-        int seq,
-        string eventKind,
-        string payloadSha,
-        Func<UiSessionRecord, (string NextStateJson, UiSessionStatus NextStatus, int NextSurfaceRev)> stateProjector,
+        string candidateNonce,
+        long expectedChatId,
+        TopicPurpose expectedPurpose,
+        UiSessionStatus nextStatus,
+        string nextStateJson,
         DateTimeOffset nowUtc,
         CancellationToken ct)
     {
-        UiSessionRecord? session = await ReadSessionByIdInternalAsync(conn, uiSessionId, ct).ConfigureAwait(false);
-        if (session is null
-            || !string.Equals(UuidV7.FormatCanonical(session.PatientId), patId, StringComparison.Ordinal)
-            || session.Status is UiSessionStatus.Revoked or UiSessionStatus.Cancelled or UiSessionStatus.Expired
-            || nowUtc > session.ExpiresAtUtc)
+        UiSessionRecord? existing = await ReadSessionByIdInternalAsync(conn, uiSessionId, ct).ConfigureAwait(false);
+        WebAppSessionClaimOutcome guard = EvaluateSessionGuards(
+            existing, expectedPatientId, candidateNonce, expectedChatId, expectedPurpose, nowUtc);
+        if (guard != WebAppSessionClaimOutcome.Accepted)
         {
-            UiSessionStatus inactiveStatus = session?.Status ?? UiSessionStatus.Revoked;
-            return new UiEventApplyResult(UiEventSeqOutcome.SessionInactive, 1, session?.LastProcessedSeq ?? 0, session?.CurrentStateJson ?? "{}", inactiveStatus);
+            return (guard, existing);
         }
 
-        if (seq <= session.LastProcessedSeq)
-        {
-            string? recordedSha = await ReadRecordedEventShaAsync(conn, sid, seq, ct).ConfigureAwait(false);
-            UiEventSeqOutcome dupOutcome = string.Equals(recordedSha, payloadSha, StringComparison.Ordinal)
-                ? UiEventSeqOutcome.DuplicateRetry
-                : UiEventSeqOutcome.ConflictNeedsResync;
-            return new UiEventApplyResult(dupOutcome, session.LastProcessedSeq + 1, session.LastProcessedSeq, session.CurrentStateJson, session.Status);
-        }
-
-        if (seq > session.LastProcessedSeq + 1)
-        {
-            return new UiEventApplyResult(
-                UiEventSeqOutcome.GapDetected,
-                session.LastProcessedSeq + 1,
-                session.LastProcessedSeq,
-                session.CurrentStateJson,
-                session.Status);
-        }
-
-        (string nextStateJson, UiSessionStatus nextStatus, int nextSurfaceRev) = stateProjector(session);
-        SqliteValueCodec.EnsureJsonObject(nextStateJson, nameof(stateProjector));
-        string nowIso = SqliteValueCodec.FormatUtc(nowUtc);
-
-        await InsertSessionEventRowAsync(conn, sid, patId, seq, payloadSha, eventKind, nowIso, ct).ConfigureAwait(false);
-        await UpdateSessionStateAndSeqAsync(conn, sid, patId, seq, nextStateJson, nextStatus, Math.Max(session.SurfaceRev, nextSurfaceRev), nowIso, ct)
-            .ConfigureAwait(false);
-
-        return new UiEventApplyResult(UiEventSeqOutcome.Applied, seq + 1, seq, nextStateJson, nextStatus);
-    }
-
-    private static async Task<string?> ReadRecordedEventShaAsync(
-        SqliteConnection conn,
-        string sid,
-        int seq,
-        CancellationToken ct)
-    {
-        using SqliteCommand cmd = conn.CreateCommand();
-        cmd.CommandText = "SELECT payload_sha256_hex FROM ui_session_events WHERE ui_session_id = $sid AND seq = $seq;";
-        cmd.Parameters.AddWithValue("$sid", sid);
-        cmd.Parameters.AddWithValue("$seq", seq);
-        object? val = await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false);
-        return val as string;
-    }
-
-    private static async Task InsertSessionEventRowAsync(
-        SqliteConnection conn,
-        string sid,
-        string patId,
-        int seq,
-        string payloadShaHex,
-        string eventKind,
-        string nowIso,
-        CancellationToken ct)
-    {
-        using SqliteCommand cmd = conn.CreateCommand();
-        cmd.CommandText = """
-            INSERT INTO ui_session_events (
-                ui_session_id, patient_id, seq, payload_sha256_hex, event_kind, processed_at_utc
-            ) VALUES (
-                $sid, $pat_id, $seq, $sha, $kind, $now
-            );
-            """;
-        cmd.Parameters.AddWithValue("$sid", sid);
-        cmd.Parameters.AddWithValue("$pat_id", patId);
-        cmd.Parameters.AddWithValue("$seq", seq);
-        cmd.Parameters.AddWithValue("$sha", payloadShaHex);
-        cmd.Parameters.AddWithValue("$kind", eventKind);
-        cmd.Parameters.AddWithValue("$now", nowIso);
-        _ = await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
-    }
-
-    private static async Task UpdateSessionStateAndSeqAsync(
-        SqliteConnection conn,
-        string sid,
-        string patId,
-        int seq,
-        string stateJson,
-        UiSessionStatus status,
-        int surfaceRev,
-        string nowIso,
-        CancellationToken ct)
-    {
         using SqliteCommand cmd = conn.CreateCommand();
         cmd.CommandText = """
             UPDATE ui_sessions
-            SET last_processed_seq = $seq,
-                current_state_json = $state,
-                status = $status,
-                surface_rev = $rev,
-                updated_at_utc = $now
-            WHERE ui_session_id = $sid AND patient_id = $pat_id;
+            SET status = $next_status,
+                current_state_json = $state_json,
+                updated_at_utc = $now_utc
+            WHERE ui_session_id = $sid
+              AND patient_id = $pat_id
+              AND status IN ('awaiting_submission', 'active');
             """;
-        cmd.Parameters.AddWithValue("$seq", seq);
-        cmd.Parameters.AddWithValue("$state", stateJson);
-        cmd.Parameters.AddWithValue("$status", SqliteValueCodec.ToWireEnum(status));
-        cmd.Parameters.AddWithValue("$rev", surfaceRev);
-        cmd.Parameters.AddWithValue("$now", nowIso);
+        cmd.Parameters.AddWithValue("$next_status", SqliteValueCodec.ToWireEnum(nextStatus));
+        cmd.Parameters.AddWithValue("$state_json", nextStateJson);
+        cmd.Parameters.AddWithValue("$now_utc", SqliteValueCodec.FormatUtc(nowUtc));
         cmd.Parameters.AddWithValue("$sid", sid);
         cmd.Parameters.AddWithValue("$pat_id", patId);
-        _ = await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+
+        int changed = await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        UiSessionRecord? reloaded = await ReadSessionByIdInternalAsync(conn, uiSessionId, ct).ConfigureAwait(false);
+        return changed == 1
+            ? (WebAppSessionClaimOutcome.Accepted, reloaded)
+            : (WebAppSessionClaimOutcome.ExpiredOrAlreadyResolved, reloaded);
+    }
+
+    private static WebAppSessionClaimOutcome EvaluateSessionGuards(
+        UiSessionRecord? existing,
+        Guid expectedPatientId,
+        string candidateNonce,
+        long expectedChatId,
+        TopicPurpose expectedPurpose,
+        DateTimeOffset nowUtc)
+    {
+        if (existing is null)
+        {
+            return WebAppSessionClaimOutcome.NotFound;
+        }
+
+        if (!ConstantTimeNonceEquals(existing.SessionNonce, candidateNonce))
+        {
+            return WebAppSessionClaimOutcome.InvalidNonce;
+        }
+
+        if (existing.PatientId != expectedPatientId
+            || existing.TelegramChatId != expectedChatId
+            || existing.TopicPurpose != expectedPurpose)
+        {
+            return WebAppSessionClaimOutcome.WrongPatientOrCompartment;
+        }
+
+        if (existing.Status is not (UiSessionStatus.AwaitingSubmission or UiSessionStatus.Active)
+            || nowUtc > existing.ExpiresAtUtc)
+        {
+            return WebAppSessionClaimOutcome.ExpiredOrAlreadyResolved;
+        }
+
+        return WebAppSessionClaimOutcome.Accepted;
+    }
+
+    private static bool ConstantTimeNonceEquals(string expected, string? candidate)
+    {
+        if (string.IsNullOrWhiteSpace(candidate))
+        {
+            return false;
+        }
+
+        byte[] a = SHA256.HashData(Encoding.UTF8.GetBytes(expected));
+        byte[] b = SHA256.HashData(Encoding.UTF8.GetBytes(candidate.Trim()));
+        return CryptographicOperations.FixedTimeEquals(a, b);
     }
 
     private static async Task InsertSessionRowAsync(
@@ -810,17 +636,15 @@ public sealed class SqliteUiSessionRepository
         cmd.CommandText = """
             INSERT INTO ui_sessions (
                 ui_session_id, patient_id, parent_job_id, bound_extraction_id, bound_routine_id,
-                telegram_chat_id, message_thread_id, authenticating_bot_user_id, topic_purpose,
-                mode, primary_kind, mailbox_id, boot_key_b64, surface_rev,
-                surface_spec_json, current_state_json, telegram_message_id,
-                last_processed_seq, last_published_relay_epoch, status,
+                telegram_chat_id, message_thread_id, topic_purpose,
+                mode, primary_kind, session_nonce,
+                surface_spec_json, current_state_json, telegram_message_id, status,
                 created_at_utc, expires_at_utc, updated_at_utc
             ) VALUES (
                 $sid, $pat_id, $job_id, $ext_id, $routine_id,
-                $chat_id, $thread_id, $bot_id, $purpose,
-                $mode, $kind, $mailbox_id, $boot_key, 1,
-                $spec_json, $state_json, NULL,
-                0, NULL, $status,
+                $chat_id, $thread_id, $purpose,
+                $mode, $kind, $nonce,
+                $spec_json, $state_json, NULL, $status,
                 $created_at, $expires_at, $created_at
             );
             """;
@@ -831,12 +655,10 @@ public sealed class SqliteUiSessionRepository
         cmd.Parameters.AddWithValue("$routine_id", SqliteValueCodec.FormatNullableGuid(req.BoundRoutineId));
         cmd.Parameters.AddWithValue("$chat_id", req.TelegramChatId);
         cmd.Parameters.AddWithValue("$thread_id", req.MessageThreadId);
-        cmd.Parameters.AddWithValue("$bot_id", req.AuthenticatingBotUserId);
         cmd.Parameters.AddWithValue("$purpose", SqliteValueCodec.ToWireEnum(req.TopicPurpose));
         cmd.Parameters.AddWithValue("$mode", SqliteValueCodec.ToWireEnum(req.Mode));
         cmd.Parameters.AddWithValue("$kind", SqliteValueCodec.ToWireEnum(req.PrimaryKind));
-        cmd.Parameters.AddWithValue("$mailbox_id", req.MailboxId);
-        cmd.Parameters.AddWithValue("$boot_key", req.BootKeyB64);
+        cmd.Parameters.AddWithValue("$nonce", req.SessionNonce);
         cmd.Parameters.AddWithValue("$spec_json", req.SurfaceSpecJson);
         cmd.Parameters.AddWithValue("$state_json", req.CurrentStateJson);
         cmd.Parameters.AddWithValue("$status", SqliteValueCodec.ToWireEnum(req.InitialStatus));
@@ -860,38 +682,6 @@ public sealed class SqliteUiSessionRepository
         }
     }
 
-    private static async Task<List<UiSessionRecord>> ReadSessionListAsync(SqliteCommand cmd, CancellationToken ct)
-    {
-        List<UiSessionRecord> rows = [];
-        SqliteDataReader reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
-        await using (reader.ConfigureAwait(false))
-        {
-            while (await reader.ReadAsync(ct).ConfigureAwait(false))
-            {
-                rows.Add(MapSessionRecord(reader));
-            }
-        }
-
-        return rows;
-    }
-
-    private static async Task<List<string>> ReadAllMailboxIdsAsync(SqliteConnection conn, CancellationToken ct)
-    {
-        List<string> ids = [];
-        using SqliteCommand cmd = conn.CreateCommand();
-        cmd.CommandText = "SELECT mailbox_id FROM ui_sessions;";
-        SqliteDataReader reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
-        await using (reader.ConfigureAwait(false))
-        {
-            while (await reader.ReadAsync(ct).ConfigureAwait(false))
-            {
-                ids.Add(reader.GetString(0));
-            }
-        }
-
-        return ids;
-    }
-
     private static UiSessionRecord MapSessionRecord(SqliteDataReader reader) =>
         new(
             UiSessionId: Guid.ParseExact(reader.GetString(0), "D"),
@@ -901,22 +691,17 @@ public sealed class SqliteUiSessionRepository
             BoundRoutineId: SqliteValueCodec.ReadNullableGuid(reader, 4),
             TelegramChatId: reader.GetInt64(5),
             MessageThreadId: reader.GetInt32(6),
-            AuthenticatingBotUserId: reader.GetInt64(7),
-            TopicPurpose: SqliteValueCodec.ParseWireEnum<TopicPurpose>(reader.GetString(8)),
-            Mode: SqliteValueCodec.ParseWireEnum<UiSurfaceMode>(reader.GetString(9)),
-            PrimaryKind: SqliteValueCodec.ParseWireEnum<UiPrimaryKind>(reader.GetString(10)),
-            MailboxId: reader.GetString(11),
-            BootKeyB64: reader.GetString(12),
-            SurfaceRev: reader.GetInt32(13),
-            SurfaceSpecJson: reader.GetString(14),
-            CurrentStateJson: reader.GetString(15),
-            TelegramMessageId: SqliteValueCodec.ReadNullableInt32(reader, 16),
-            LastProcessedSeq: reader.GetInt32(17),
-            LastPublishedRelayEpoch: SqliteValueCodec.ReadNullableString(reader, 18),
-            Status: SqliteValueCodec.ParseWireEnum<UiSessionStatus>(reader.GetString(19)),
-            CreatedAtUtc: SqliteValueCodec.ParseUtc(reader.GetString(20)),
-            ExpiresAtUtc: SqliteValueCodec.ParseUtc(reader.GetString(21)),
-            UpdatedAtUtc: SqliteValueCodec.ParseUtc(reader.GetString(22)));
+            TopicPurpose: SqliteValueCodec.ParseWireEnum<TopicPurpose>(reader.GetString(7)),
+            Mode: SqliteValueCodec.ParseWireEnum<UiSurfaceMode>(reader.GetString(8)),
+            PrimaryKind: SqliteValueCodec.ParseWireEnum<UiPrimaryKind>(reader.GetString(9)),
+            SessionNonce: reader.GetString(10),
+            SurfaceSpecJson: reader.GetString(11),
+            CurrentStateJson: reader.GetString(12),
+            TelegramMessageId: SqliteValueCodec.ReadNullableInt32(reader, 13),
+            Status: SqliteValueCodec.ParseWireEnum<UiSessionStatus>(reader.GetString(14)),
+            CreatedAtUtc: SqliteValueCodec.ParseUtc(reader.GetString(15)),
+            ExpiresAtUtc: SqliteValueCodec.ParseUtc(reader.GetString(16)),
+            UpdatedAtUtc: SqliteValueCodec.ParseUtc(reader.GetString(17)));
 
     private static PatientIntakeSubmissionRecord MapIntakeSubmission(SqliteDataReader reader)
     {

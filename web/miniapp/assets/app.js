@@ -1,17 +1,16 @@
-import { createE2eeSessionKeys, randomBase64Url } from "./crypto.js";
-
 const COPY = {
   en: {
-    reopenPrompt: "Tap the button in Telegram to reconnect — your progress is saved.",
-    unauthorized: "This session is unavailable or expired. Return to Telegram to request a fresh card.",
+    reopenPrompt: "Tap the button on the Telegram keyboard below to open your session — local drafts are saved.",
+    payloadTooLarge: "Submission exceeds Telegram's 4 KB limit. Shorten optional notes and try again.",
     unanswered: "Unanswered",
-    submitted: "Saved and encrypted. You may return to the chat.",
+    submitted: "Sent to Telegram! Returning to chat...",
+    saveProgressBtn: "Save Progress",
     flagPainBtn: "Flag Pain / Symptom",
     submitPainBtn: "Record Symptom Check",
     painSliderLabel: "Pain or discomfort (0–10)",
     safetyHoldTitle: "STOP EXERCISE — SAFETY HOLD ACTIVE",
     safetyHoldBody: "Pain >= 4/10 or an exertional warning symptom was flagged. Remaining sets are locked and timers paused. Stop physical exertion immediately and seek medical evaluation (112 / 911 / 155) if acute symptoms persist.",
-    safetyHoldAck: "Understood — Keep Session Locked",
+    safetyHoldAck: "Understood — Send Hold to Coach",
     restTimerPrefix: "Rest Timer: ",
     skipRest: "Skip",
     discardBtn: "Discard Draft",
@@ -23,16 +22,17 @@ const COPY = {
     }
   },
   ru: {
-    reopenPrompt: "Нажмите кнопку в Telegram для повторного подключения — ваш прогресс сохранён.",
-    unauthorized: "Сессия недоступна или истекла. Вернитесь в Telegram для обновления карточки.",
+    reopenPrompt: "Нажмите кнопку клавиатуры Telegram ниже, чтобы открыть карточку — черновик сохранён.",
+    payloadTooLarge: "Размер ответа превышает лимит 4 КБ. Сократите заметку и повторите.",
     unanswered: "Без ответа",
-    submitted: "Ответы зашифрованы и сохранены. Можно вернуться в чат.",
+    submitted: "Отправлено в Telegram! Возвращаемся в чат...",
+    saveProgressBtn: "Сохранить прогресс",
     flagPainBtn: "Сообщить о боли / симптоме",
     submitPainBtn: "Зафиксировать симптом",
     painSliderLabel: "Уровень боли / дискомфорта (0–10)",
     safetyHoldTitle: "ОСТАНОВИТЕ ТРЕНИРОВКУ — БЛОКИРОВКА БЕЗОПАСНОСТИ",
     safetyHoldBody: "Отмечена боль >= 4/10 или опасный симптом при нагрузке. Оставшиеся подходы заблокированы, таймер остановлен. Немедленно прекратите нагрузку и при острых симптомах вызовите помощь (112 / 103).",
-    safetyHoldAck: "Понятно — оставить блокировку",
+    safetyHoldAck: "Понятно — отправить стоп тренеру",
     restTimerPrefix: "Отдых: ",
     skipRest: "Пропустить",
     discardBtn: "Отклонить черновик",
@@ -44,16 +44,17 @@ const COPY = {
     }
   },
   cs: {
-    reopenPrompt: "Klepněte na tlačítko v Telegramu pro obnovení spojení — váš postup je uložen.",
-    unauthorized: "Tato relace není dostupná nebo vypršela. Vraťte se do Telegramu.",
+    reopenPrompt: "Klepněte na tlačítko klávesnice v Telegramu pro otevření relace — návrh je uložen.",
+    payloadTooLarge: "Odpověď překračuje limit 4 KB. Zkraťte prosím poznámku.",
     unanswered: "Nezodpovězeno",
-    submitted: "Uloženo a zašifrováno. Můžete se vrátit do chatu.",
+    submitted: "Odesláno do Telegramu! Návrat do chatu...",
+    saveProgressBtn: "Uložit postup",
     flagPainBtn: "Nahlásit bolest / příznak",
     submitPainBtn: "Uložit hlášení příznaku",
     painSliderLabel: "Intenzita bolesti (0–10)",
     safetyHoldTitle: "UKONČETE CVIČENÍ — BEZPEČNOSTNÍ STOP",
     safetyHoldBody: "Byla zaznamenána bolest >= 4/10 nebo varovný příznak při zátěži. Zbývající série jsou uzamčeny. Okamžitě ukončete zátěž a při akutních obtížích volejte 155 / 112.",
-    safetyHoldAck: "Rozumím — ponechat uzamčeno",
+    safetyHoldAck: "Rozumím — odeslat stop trenérovi",
     restTimerPrefix: "Odpočinek: ",
     skipRest: "Přeskočit",
     discardBtn: "Zahodit návrh",
@@ -75,15 +76,15 @@ export function evaluateOfflineWorkoutSafetyHold(painSeverity0To10, warningSympt
 
 const runtime = {
   locale: "en",
-  cryptoSession: null,
-  launchNonceB64: null,
+  sid: null,
+  nonce: null,
   envelope: null,
-  nextSeq: 1,
+  draft: {},
   safetyHeld: false,
+  pendingPainPayload: null,
   restTimerId: null,
   restRemainingSec: 0,
-  workoutSetControls: [],
-  flushingQueue: false
+  workoutSetControls: []
 };
 
 function t(key) {
@@ -113,124 +114,88 @@ function setStatusMessage(text) {
   root.appendChild(card);
 }
 
-async function loadEncryptedQueue(cryptoSession) {
-  const tg = window.Telegram && window.Telegram.WebApp;
-  if (!tg || !tg.DeviceStorage) {
-    return [];
+function base64UrlToBytes(b64url) {
+  const normalized = String(b64url).replace(/-/g, "+").replace(/_/g, "/");
+  const padLen = (4 - (normalized.length % 4)) % 4;
+  const binary = atob(normalized + "=".repeat(padLen));
+  const out = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    out[i] = binary.charCodeAt(i);
   }
-  const raw = await tg.DeviceStorage.getItem(`q:${cryptoSession.mailboxId}`);
+  return out;
+}
+
+async function decodeStaticFragmentPayload(encodedP) {
+  const rawBytes = base64UrlToBytes(encodedP);
+  if (typeof DecompressionStream === "function") {
+    try {
+      const ds = new DecompressionStream("deflate-raw");
+      const writer = ds.writable.getWriter();
+      writer.write(rawBytes);
+      writer.close();
+      const jsonText = await new Response(ds.readable).text();
+      return JSON.parse(jsonText);
+    } catch {
+      // Fall back to direct UTF-8 JSON if uncompressed in test harnesses.
+    }
+  }
+  const fallbackText = new TextDecoder().decode(rawBytes);
+  return JSON.parse(fallbackText);
+}
+
+async function loadSessionDraft(sid) {
+  const tg = window.Telegram && window.Telegram.WebApp;
+  if (!tg || !tg.DeviceStorage || !sid) {
+    return {};
+  }
+  const raw = await tg.DeviceStorage.getItem(`draft:${sid}`);
   if (!raw) {
-    return [];
+    return {};
   }
   try {
-    const entries = JSON.parse(raw);
-    if (!Array.isArray(entries)) {
-      return [];
-    }
-    const out = [];
-    for (const item of entries) {
-      const dec = await cryptoSession.decryptLocalQueueEntry(item.seq, item.sealed);
-      out.push({ seq: item.seq, eventKind: dec.eventKind, delta: dec.delta });
-    }
-    return out.sort((a, b) => a.seq - b.seq);
+    return JSON.parse(raw) || {};
   } catch {
-    return [];
+    return {};
   }
 }
 
-async function saveEncryptedQueue(cryptoSession, queueItems) {
+async function persistSessionDraft() {
   const tg = window.Telegram && window.Telegram.WebApp;
-  if (!tg || !tg.DeviceStorage) {
+  if (!tg || !tg.DeviceStorage || !runtime.sid) {
     return;
   }
-  if (queueItems.length === 0) {
-    await tg.DeviceStorage.removeItem(`q:${cryptoSession.mailboxId}`);
-    return;
-  }
-  const serialized = [];
-  for (const item of queueItems) {
-    const sealed = await cryptoSession.encryptLocalQueueEntry(item.seq, {
-      eventKind: item.eventKind,
-      delta: item.delta
-    });
-    serialized.push({ seq: item.seq, sealed });
-  }
-  await tg.DeviceStorage.setItem(`q:${cryptoSession.mailboxId}`, JSON.stringify(serialized));
+  await tg.DeviceStorage.setItem(`draft:${runtime.sid}`, JSON.stringify(runtime.draft));
 }
 
-async function enqueueAndFlushEvent(eventKind, delta) {
-  if (!runtime.cryptoSession) {
+async function sendWebAppSubmission(kind, payload, clearDraftOnComplete) {
+  const tg = window.Telegram && window.Telegram.WebApp;
+  if (!tg || typeof tg.sendData !== "function" || !runtime.sid || !runtime.nonce) {
     return;
   }
-  const queued = await loadEncryptedQueue(runtime.cryptoSession);
-  const seq = queued.length > 0 ? Math.max(runtime.nextSeq, queued[queued.length - 1].seq + 1) : runtime.nextSeq;
-  runtime.nextSeq = seq + 1;
-  queued.push({ seq, eventKind, delta });
-  await saveEncryptedQueue(runtime.cryptoSession, queued);
-  await flushPendingQueue();
-}
-
-async function flushPendingQueue() {
-  if (runtime.flushingQueue || !runtime.cryptoSession) {
+  const wireJson = JSON.stringify({
+    v: 1,
+    sid: runtime.sid,
+    nonce: runtime.nonce,
+    kind,
+    payload
+  });
+  const utf8Bytes = new TextEncoder().encode(wireJson);
+  if (utf8Bytes.byteLength > 4096) {
+    setStatusMessage(t("payloadTooLarge"));
     return;
   }
-  runtime.flushingQueue = true;
-  try {
-    const tg = window.Telegram && window.Telegram.WebApp;
-    const rawInitData = (tg && tg.initData) || "";
-    let queued = await loadEncryptedQueue(runtime.cryptoSession);
-
-    while (queued.length > 0) {
-      const head = queued[0];
-      const frame = await runtime.cryptoSession.encryptEventFrame(head.seq, head.eventKind, head.delta, rawInitData);
-      const resp = await fetch(`/v1/mailboxes/${encodeURIComponent(runtime.cryptoSession.mailboxId)}/events`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "X-Client-Cap": runtime.cryptoSession.clientCapB64
-        },
-        body: JSON.stringify(frame)
-      });
-
-      if (resp.status === 429 || resp.status >= 500) {
-        break;
-      }
-
-      const receiptResp = await fetch(`/v1/mailboxes/${encodeURIComponent(runtime.cryptoSession.mailboxId)}/receipt`, {
-        method: "GET",
-        headers: { "X-Client-Cap": runtime.cryptoSession.clientCapB64 }
-      });
-
-      if (receiptResp.status === 409) {
-        const conflict = await receiptResp.json();
-        if (conflict.resyncSurfaceFrame && runtime.launchNonceB64) {
-          const freshEnv = await runtime.cryptoSession.decryptSurfaceFrame(runtime.launchNonceB64, conflict.resyncSurfaceFrame);
-          runtime.envelope = freshEnv;
-          runtime.nextSeq = freshEnv.lastProcessedSeq + 1;
-          queued = queued.filter((x) => x.seq > freshEnv.lastProcessedSeq);
-          await saveEncryptedQueue(runtime.cryptoSession, queued);
-          renderEnvelope(freshEnv);
-        }
-        break;
-      }
-
-      if (receiptResp.ok) {
-        const receipt = await receiptResp.json();
-        queued = queued.filter((x) => x.seq > receipt.durableAckSeq);
-        await saveEncryptedQueue(runtime.cryptoSession, queued);
-      } else {
-        break;
-      }
-    }
-  } catch {
-    // Offline or unreachable relay: encrypted deltas remain safely in DeviceStorage.
-  } finally {
-    runtime.flushingQueue = false;
+  if (clearDraftOnComplete && tg.DeviceStorage) {
+    await tg.DeviceStorage.removeItem(`draft:${runtime.sid}`);
   }
+  setStatusMessage(t("submitted"));
+  tg.sendData(wireJson);
 }
 
-function triggerImmediateOfflineSafetyHold() {
+function triggerImmediateOfflineSafetyHold(painPayload) {
   runtime.safetyHeld = true;
+  if (painPayload) {
+    runtime.pendingPainPayload = painPayload;
+  }
   if (runtime.restTimerId !== null) {
     clearInterval(runtime.restTimerId);
     runtime.restTimerId = null;
@@ -250,8 +215,11 @@ function triggerImmediateOfflineSafetyHold() {
     titleNode.textContent = t("safetyHoldTitle");
     bodyNode.textContent = t("safetyHoldBody");
     ackBtn.textContent = t("safetyHoldAck");
-    ackBtn.onclick = () => {
+    ackBtn.onclick = async () => {
       modal.hidden = true;
+      if (runtime.pendingPainPayload) {
+        await sendWebAppSubmission("workout_pain_flagged", runtime.pendingPainPayload, true);
+      }
     };
     modal.hidden = false;
   }
@@ -278,17 +246,24 @@ function renderHeaderBadge(badge) {
 function renderCollectIntakeSurface(root, spec) {
   const card = el("section", "card");
   card.appendChild(el("h1", "surface-title", spec.titleLocalized));
-  const answerState = new Map();
-  const selectedZones = new Set();
+  const savedAnswers = runtime.draft.answers || {};
+  const answerState = new Map(Object.entries(savedAnswers));
+  const selectedZones = new Set(Array.isArray(runtime.draft.zones) ? runtime.draft.zones : []);
+
+  const syncFormDraft = () => {
+    runtime.draft.answers = Object.fromEntries(answerState.entries());
+    runtime.draft.zones = Array.from(selectedZones);
+    persistSessionDraft();
+  };
 
   if (spec.formGroup && Array.isArray(spec.formGroup.fields)) {
     for (const field of spec.formGroup.fields) {
-      card.appendChild(buildIntakeFieldElement(field, answerState));
+      card.appendChild(buildIntakeFieldElement(field, answerState, syncFormDraft));
     }
   }
 
   if (spec.bodyMapSelector) {
-    card.appendChild(buildBodyMapElement(spec.bodyMapSelector, selectedZones));
+    card.appendChild(buildBodyMapElement(spec.bodyMapSelector, selectedZones, syncFormDraft));
   }
 
   const submitBtn = el("button", "btn btn-primary", spec.submitButtonLabelLocalized);
@@ -301,32 +276,44 @@ function renderCollectIntakeSurface(root, spec) {
         answers.push(serializeFieldAnswer(f, answerState.get(f.fieldId)));
       }
     }
-    await enqueueAndFlushEvent("form_submitted", {
+    await sendWebAppSubmission("form_submitted", {
       answers,
       selectedBodyZones: Array.from(selectedZones)
-    });
-    setStatusMessage(t("submitted"));
+    }, true);
   });
 
   card.appendChild(submitBtn);
   root.appendChild(card);
 }
 
-function buildIntakeFieldElement(field, answerState) {
+function buildIntakeFieldElement(field, answerState, onDraftChange) {
   const wrap = el("div", "field-block");
   wrap.appendChild(el("label", "field-label", field.labelLocalized));
+  const priorVal = answerState.get(field.fieldId);
 
   if (field.kind === "short_text" || field.kind === "long_text") {
     const inp = el(field.kind === "long_text" ? "textarea" : "input", "text-input");
     inp.maxLength = field.maxLength || (field.kind === "long_text" ? 800 : 200);
-    inp.addEventListener("input", () => answerState.set(field.fieldId, inp.value));
+    if (typeof priorVal === "string") {
+      inp.value = priorVal;
+    }
+    inp.addEventListener("input", () => {
+      answerState.set(field.fieldId, inp.value);
+      onDraftChange();
+    });
     wrap.appendChild(inp);
   } else if (field.kind === "decimal_quantity") {
     const inp = el("input", "number-input");
     inp.type = "text";
     inp.inputMode = "decimal";
     inp.placeholder = field.canonicalUcumUnit || "";
-    inp.addEventListener("input", () => answerState.set(field.fieldId, inp.value.trim()));
+    if (typeof priorVal === "string") {
+      inp.value = priorVal;
+    }
+    inp.addEventListener("input", () => {
+      answerState.set(field.fieldId, inp.value.trim());
+      onDraftChange();
+    });
     wrap.appendChild(inp);
   } else if (field.kind === "local_date") {
     const inp = el("input", "date-input");
@@ -337,26 +324,40 @@ function buildIntakeFieldElement(field, answerState) {
     if (field.maxDateIso) {
       inp.max = field.maxDateIso;
     }
-    inp.addEventListener("change", () => answerState.set(field.fieldId, inp.value));
+    if (typeof priorVal === "string") {
+      inp.value = priorVal;
+    }
+    inp.addEventListener("change", () => {
+      answerState.set(field.fieldId, inp.value);
+      onDraftChange();
+    });
     wrap.appendChild(inp);
   } else if (field.kind === "scale_0_10") {
-    answerState.set(field.fieldId, null);
+    if (!answerState.has(field.fieldId)) {
+      answerState.set(field.fieldId, null);
+    }
     const row = el("div", "scale-row");
     const slider = el("input", "");
     slider.type = "range";
     slider.min = "0";
     slider.max = "10";
     slider.step = "1";
-    const badge = el("span", "scale-badge", t("unanswered"));
+    const hasNum = typeof priorVal === "number";
+    if (hasNum) {
+      slider.value = String(priorVal);
+    }
+    const badge = el("span", "scale-badge", hasNum ? `${priorVal} / 10` : t("unanswered"));
     slider.addEventListener("input", () => {
       const v = Number.parseInt(slider.value, 10);
       answerState.set(field.fieldId, v);
       badge.textContent = `${v} / 10`;
+      onDraftChange();
     });
     row.append(slider, badge);
     wrap.appendChild(row);
   } else if (field.kind === "tri_state_boolean") {
-    answerState.set(field.fieldId, "unanswered");
+    const initialTri = typeof priorVal === "string" ? priorVal : "unanswered";
+    answerState.set(field.fieldId, initialTri);
     const chips = el("div", "chip-row");
     const choices = [
       ["yes", field.yesLabelLocalized || "Yes"],
@@ -367,6 +368,7 @@ function buildIntakeFieldElement(field, answerState) {
     for (const [token, label] of choices) {
       const btn = el("button", "chip-btn", label);
       btn.type = "button";
+      btn.classList.toggle("selected", token === initialTri);
       btn.addEventListener("click", () => {
         const current = answerState.get(field.fieldId);
         const next = current === token ? "unanswered" : token;
@@ -374,6 +376,7 @@ function buildIntakeFieldElement(field, answerState) {
         for (const b of buttons) {
           b.node.classList.toggle("selected", b.token === next);
         }
+        onDraftChange();
       });
       buttons.push({ token, node: btn });
       chips.appendChild(btn);
@@ -381,11 +384,14 @@ function buildIntakeFieldElement(field, answerState) {
     wrap.appendChild(chips);
   } else if (field.kind === "single_select" || field.kind === "multi_select") {
     const isMulti = field.kind === "multi_select";
-    const selectedSet = new Set();
+    const selectedSet = new Set(isMulti && Array.isArray(priorVal) ? priorVal : []);
     const chips = el("div", "chip-row");
     for (const opt of field.options || []) {
       const btn = el("button", "chip-btn", opt.labelLocalized);
       btn.type = "button";
+      if (isMulti ? selectedSet.has(opt.optionId) : priorVal === opt.optionId) {
+        btn.classList.add("selected");
+      }
       btn.addEventListener("click", () => {
         if (isMulti) {
           if (selectedSet.has(opt.optionId)) {
@@ -402,6 +408,7 @@ function buildIntakeFieldElement(field, answerState) {
           }
           btn.classList.add("selected");
         }
+        onDraftChange();
       });
       chips.appendChild(btn);
     }
@@ -431,7 +438,7 @@ function serializeFieldAnswer(field, val) {
   return base;
 }
 
-function buildBodyMapElement(bodyMapSpec, selectedZones) {
+function buildBodyMapElement(bodyMapSpec, selectedZones, onDraftChange) {
   const wrap = el("div", "field-block body-map-layout");
   wrap.appendChild(el("label", "field-label", bodyMapSpec.titleLocalized));
   const img = el("img", "silhouette-img");
@@ -443,6 +450,7 @@ function buildBodyMapElement(bodyMapSpec, selectedZones) {
   for (const zone of bodyMapSpec.allowedZones || []) {
     const btn = el("button", "chip-btn", zone.replace(/_/g, " "));
     btn.type = "button";
+    btn.classList.toggle("selected", selectedZones.has(zone));
     btn.addEventListener("click", () => {
       if (selectedZones.has(zone)) {
         selectedZones.delete(zone);
@@ -450,6 +458,7 @@ function buildBodyMapElement(bodyMapSpec, selectedZones) {
         selectedZones.add(zone);
       }
       btn.classList.toggle("selected", selectedZones.has(zone));
+      onDraftChange();
     });
     chips.appendChild(btn);
   }
@@ -465,6 +474,8 @@ function startRestTimer(seconds, timerBar, timerText) {
     clearInterval(runtime.restTimerId);
   }
   runtime.restRemainingSec = seconds;
+  runtime.draft.restEndEpochMs = Date.now() + seconds * 1000;
+  persistSessionDraft();
   timerBar.hidden = false;
   const renderTick = () => {
     const mins = String(Math.floor(runtime.restRemainingSec / 60)).padStart(2, "0");
@@ -477,6 +488,8 @@ function startRestTimer(seconds, timerBar, timerText) {
     if (runtime.restRemainingSec <= 0) {
       clearInterval(runtime.restTimerId);
       runtime.restTimerId = null;
+      runtime.draft.restEndEpochMs = null;
+      persistSessionDraft();
       timerBar.hidden = true;
       return;
     }
@@ -497,12 +510,45 @@ function renderWorkoutTracker(root, spec, currentStateObj) {
       clearInterval(runtime.restTimerId);
       runtime.restTimerId = null;
     }
+    runtime.draft.restEndEpochMs = null;
+    persistSessionDraft();
     timerBar.hidden = true;
   });
   timerBar.append(timerText, skipBtn);
   root.appendChild(timerBar);
 
-  const savedSets = (currentStateObj && currentStateObj.sets) || {};
+  if (typeof runtime.draft.restEndEpochMs === "number") {
+    const rem = Math.ceil((runtime.draft.restEndEpochMs - Date.now()) / 1000);
+    if (rem > 0) {
+      startRestTimer(rem, timerBar, timerText);
+    }
+  }
+
+  const savedSets = Object.assign({}, (currentStateObj && currentStateObj.sets) || {}, runtime.draft.sets || {});
+  const collectWorkoutSetsSnapshot = () => {
+    const list = [];
+    for (const ctrl of runtime.workoutSetControls) {
+      list.push({
+        exerciseCode: ctrl.exerciseCode,
+        setOrder: ctrl.setOrder,
+        completed: ctrl.checkbox.checked,
+        actualReps: Number.parseInt(ctrl.repsInput.value || "0", 10) || 0,
+        actualLoadKgText: ctrl.loadInput.value.trim() || null,
+        actualRpeText: ctrl.targetRpeText || null
+      });
+    }
+    return list;
+  };
+
+  const syncWorkoutDraft = () => {
+    const map = {};
+    for (const item of collectWorkoutSetsSnapshot()) {
+      map[`${item.exerciseCode}:${item.setOrder}`] = item;
+    }
+    runtime.draft.sets = map;
+    persistSessionDraft();
+  };
+
   for (const ex of tracker.exercises || []) {
     const card = el("section", "card");
     const head = el("div", "exercise-header");
@@ -538,25 +584,27 @@ function renderWorkoutTracker(root, spec, currentStateObj) {
       loadInp.inputMode = "decimal";
       loadInp.value = prior && prior.actualLoadKgText ? prior.actualLoadKgText : (s.targetLoadKgText || "");
 
-      cb.addEventListener("change", async () => {
+      repsInp.addEventListener("input", syncWorkoutDraft);
+      loadInp.addEventListener("input", syncWorkoutDraft);
+      cb.addEventListener("change", () => {
         if (runtime.safetyHeld) {
           cb.checked = false;
           return;
         }
-        await enqueueAndFlushEvent("workout_set_updated", {
-          exerciseCode: ex.exerciseCode,
-          setOrder: s.setOrder,
-          completed: cb.checked,
-          actualReps: Number.parseInt(repsInp.value || "0", 10) || 0,
-          actualLoadKgText: loadInp.value.trim() || null,
-          actualRpeText: s.targetRpeText || null
-        });
+        syncWorkoutDraft();
         if (cb.checked) {
           startRestTimer(ex.restSeconds || 90, timerBar, timerText);
         }
       });
 
-      runtime.workoutSetControls.push({ checkbox: cb, repsInput: repsInp, loadInput: loadInp });
+      runtime.workoutSetControls.push({
+        exerciseCode: ex.exerciseCode,
+        setOrder: s.setOrder,
+        targetRpeText: s.targetRpeText,
+        checkbox: cb,
+        repsInput: repsInp,
+        loadInput: loadInp
+      });
       row.append(cb, lbl, repsInp, loadInp);
       card.appendChild(row);
     }
@@ -565,8 +613,25 @@ function renderWorkoutTracker(root, spec, currentStateObj) {
     root.appendChild(card);
   }
 
+  const actionsCard = el("section", "card");
+  const saveBtn = el("button", "btn btn-outline", t("saveProgressBtn"));
+  saveBtn.type = "button";
+  saveBtn.addEventListener("click", async () => {
+    await sendWebAppSubmission("workout_progress_saved", { sets: collectWorkoutSetsSnapshot() }, false);
+  });
+
+  const finishBtn = el("button", "btn btn-primary", spec.submitButtonLabelLocalized);
+  finishBtn.type = "button";
+  finishBtn.addEventListener("click", async () => {
+    finishBtn.disabled = true;
+    await sendWebAppSubmission("workout_session_completed", { sets: collectWorkoutSetsSnapshot() }, true);
+  });
+
+  actionsCard.append(saveBtn, finishBtn);
+  root.appendChild(actionsCard);
+
   if (runtime.envelope.status === "safety_held" || (currentStateObj && currentStateObj.safetyHoldTriggered)) {
-    triggerImmediateOfflineSafetyHold();
+    triggerImmediateOfflineSafetyHold(null);
   }
 }
 
@@ -618,17 +683,19 @@ function buildInlinePainSafetySheet(exerciseCode) {
   submitPain.addEventListener("click", async () => {
     const severity = Number.parseInt(slider.value, 10) || 0;
     const warnings = Array.from(selectedWarnings);
-    if (evaluateOfflineWorkoutSafetyHold(severity, warnings)) {
-      triggerImmediateOfflineSafetyHold();
-    }
-    await enqueueAndFlushEvent("workout_pain_flagged", {
+    const painPayload = {
       exerciseCode,
       setOrder: 1,
       painSeverity0To10: severity,
       warningSymptoms: warnings,
       locationNote: null
-    });
+    };
     sheet.hidden = true;
+    if (evaluateOfflineWorkoutSafetyHold(severity, warnings)) {
+      triggerImmediateOfflineSafetyHold(painPayload);
+      return;
+    }
+    await sendWebAppSubmission("workout_pain_flagged", painPayload, false);
   });
   sheet.appendChild(submitPain);
 
@@ -640,7 +707,14 @@ function renderEditableTable(root, spec) {
   const block = spec.editableTable;
   const card = el("section", "card");
   card.appendChild(el("h1", "surface-title", block.titleLocalized));
-  const rowStates = block.rows.map((r) => ({ ...r }));
+  const rowStates = Array.isArray(runtime.draft.tableRows)
+    ? runtime.draft.tableRows.map((r) => ({ ...r }))
+    : block.rows.map((r) => ({ ...r }));
+
+  const syncTableDraft = () => {
+    runtime.draft.tableRows = rowStates;
+    persistSessionDraft();
+  };
 
   for (const r of rowStates) {
     const grid = el("div", "table-grid-row");
@@ -649,30 +723,35 @@ function renderEditableTable(root, spec) {
     inc.checked = Boolean(r.included);
     inc.addEventListener("change", () => {
       r.included = inc.checked;
+      syncTableDraft();
     });
 
     const nameInp = el("input", "text-input");
     nameInp.value = r.nameText || "";
     nameInp.addEventListener("input", () => {
       r.nameText = nameInp.value;
+      syncTableDraft();
     });
 
     const valInp = el("input", "text-input");
     valInp.value = r.valueText || "";
     valInp.addEventListener("input", () => {
       r.valueText = valInp.value;
+      syncTableDraft();
     });
 
     const unitInp = el("input", "text-input");
     unitInp.value = r.unitText || "";
     unitInp.addEventListener("input", () => {
       r.unitText = unitInp.value;
+      syncTableDraft();
     });
 
     const rangeInp = el("input", "text-input");
     rangeInp.value = r.refRangeText || "";
     rangeInp.addEventListener("input", () => {
       r.refRangeText = rangeInp.value;
+      syncTableDraft();
     });
 
     grid.append(inc, nameInp, valInp, unitInp, rangeInp);
@@ -683,19 +762,17 @@ function renderEditableTable(root, spec) {
   confirmBtn.type = "button";
   confirmBtn.addEventListener("click", async () => {
     confirmBtn.disabled = true;
-    await enqueueAndFlushEvent("table_confirmed", {
+    await sendWebAppSubmission("editable_table_confirmed", {
       expectedRevision: block.expectedRevision,
       rows: rowStates
-    });
-    setStatusMessage(t("submitted"));
+    }, true);
   });
 
   const discardBtn = el("button", "btn btn-outline", t("discardBtn"));
   discardBtn.type = "button";
   discardBtn.addEventListener("click", async () => {
     discardBtn.disabled = true;
-    await enqueueAndFlushEvent("table_discarded", {});
-    setStatusMessage(t("submitted"));
+    await sendWebAppSubmission("editable_table_discarded", {}, true);
   });
 
   card.append(confirmBtn, discardBtn);
@@ -765,23 +842,42 @@ function renderChecklist(root, spec, currentStateObj) {
   const block = spec.checklistTracker;
   const card = el("section", "card");
   card.appendChild(el("h1", "surface-title", block.titleLocalized));
-  const itemsState = (currentStateObj && currentStateObj.items) || {};
+  const completedSet = new Set(
+    Array.isArray(runtime.draft.completedItemIds)
+      ? runtime.draft.completedItemIds
+      : ((currentStateObj && currentStateObj.completedItemIds) || [])
+  );
 
   for (const item of block.items || []) {
     const row = el("label", "field-block");
     const cb = el("input", "");
     cb.type = "checkbox";
-    cb.checked = item.itemId in itemsState ? Boolean(itemsState[item.itemId]) : Boolean(item.completed);
-    cb.addEventListener("change", async () => {
-      await enqueueAndFlushEvent("checklist_toggled", {
-        itemId: item.itemId,
-        completed: cb.checked
-      });
+    cb.checked = completedSet.has(item.itemId) || Boolean(item.completed);
+    if (cb.checked) {
+      completedSet.add(item.itemId);
+    }
+    cb.addEventListener("change", () => {
+      if (cb.checked) {
+        completedSet.add(item.itemId);
+      } else {
+        completedSet.delete(item.itemId);
+      }
+      runtime.draft.completedItemIds = Array.from(completedSet);
+      persistSessionDraft();
     });
     row.append(cb, el("span", "", ` ${item.labelLocalized}`));
     card.appendChild(row);
   }
 
+  const saveBtn = el("button", "btn btn-primary", spec.submitButtonLabelLocalized);
+  saveBtn.type = "button";
+  saveBtn.addEventListener("click", async () => {
+    saveBtn.disabled = true;
+    await sendWebAppSubmission("checklist_completed", {
+      completedItemIds: Array.from(completedSet)
+    }, true);
+  });
+  card.appendChild(saveBtn);
   root.appendChild(card);
 }
 
@@ -814,88 +910,35 @@ function renderEnvelope(envelope) {
   }
 }
 
-async function performTwoPhaseBootstrap() {
+async function bootstrapStaticFragmentSession() {
   const tg = window.Telegram && window.Telegram.WebApp;
   if (tg) {
     tg.ready();
     tg.expand();
   }
 
-  const consumeFn = window.__aimedConsumeBootCredentials;
-  const creds = typeof consumeFn === "function" ? consumeFn() : { m: null, k: null };
-  if (!creds.m || !creds.k) {
+  const consumeFn = window.__aimedConsumeFragmentPayload;
+  const encodedP = typeof consumeFn === "function" ? consumeFn() : null;
+  if (!encodedP) {
     setStatusMessage(t("reopenPrompt"));
     return;
   }
 
-  const cryptoSession = await createE2eeSessionKeys(creds.m, creds.k);
-  runtime.cryptoSession = cryptoSession;
-  runtime.launchNonceB64 = randomBase64Url(16);
-
-  const openFrame = await cryptoSession.encryptOpenFrame(runtime.launchNonceB64, (tg && tg.initData) || "");
-  const backoffDelaysMs = [0, 1000, 2000, 4000];
-  let opened = false;
-
-  for (const delay of backoffDelaysMs) {
-    if (delay > 0) {
-      await new Promise((r) => setTimeout(r, delay));
-    }
-    const resp = await fetch(`/v1/mailboxes/${encodeURIComponent(creds.m)}/open`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "X-Client-Cap": cryptoSession.clientCapB64
-      },
-      body: JSON.stringify(openFrame)
-    });
-    if (resp.status === 403) {
-      setStatusMessage(t("unauthorized"));
-      return;
-    }
-    if (resp.ok || resp.status === 202) {
-      opened = true;
-      break;
-    }
-  }
-
-  if (!opened) {
-    setStatusMessage(t("unauthorized"));
+  const unpacked = await decodeStaticFragmentPayload(encodedP);
+  if (!unpacked || unpacked.v !== 1 || !unpacked.sid || !unpacked.nonce || !unpacked.env) {
+    setStatusMessage(t("reopenPrompt"));
     return;
   }
 
-  for (let attempt = 0; attempt < 4; attempt += 1) {
-    const surfResp = await fetch(
-      `/v1/mailboxes/${encodeURIComponent(creds.m)}/surface/${encodeURIComponent(runtime.launchNonceB64)}?waitSeconds=10`,
-      {
-        method: "GET",
-        headers: { "X-Client-Cap": cryptoSession.clientCapB64 }
-      }
-    );
-    if (surfResp.status === 403) {
-      setStatusMessage(t("unauthorized"));
-      return;
-    }
-    if (surfResp.status === 200) {
-      const surfaceFrame = await surfResp.json();
-      const envelope = await cryptoSession.decryptSurfaceFrame(runtime.launchNonceB64, surfaceFrame);
-      runtime.envelope = envelope;
-      runtime.nextSeq = envelope.lastProcessedSeq + 1;
-      renderEnvelope(envelope);
-
-      const queued = (await loadEncryptedQueue(cryptoSession)).filter((x) => x.seq > envelope.lastProcessedSeq);
-      await saveEncryptedQueue(cryptoSession, queued);
-      if (queued.length > 0) {
-        await flushPendingQueue();
-      }
-      return;
-    }
-  }
-
-  setStatusMessage(t("unauthorized"));
+  runtime.sid = unpacked.sid;
+  runtime.nonce = unpacked.nonce;
+  runtime.envelope = unpacked.env;
+  runtime.draft = await loadSessionDraft(unpacked.sid);
+  renderEnvelope(unpacked.env);
 }
 
 if (typeof document !== "undefined" && document.getElementById("app-root")) {
-  performTwoPhaseBootstrap().catch(() => {
+  bootstrapStaticFragmentSession().catch(() => {
     setStatusMessage(t("reopenPrompt"));
   });
 }

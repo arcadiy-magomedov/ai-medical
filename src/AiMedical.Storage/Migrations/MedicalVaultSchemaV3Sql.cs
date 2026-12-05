@@ -331,34 +331,29 @@ internal static class MedicalVaultSchemaV3Sql
             WHERE job_status IN ('queued', 'running', 'awaiting_user_input', 'ready_to_deliver');
 
         CREATE TABLE IF NOT EXISTS ui_sessions (
-            ui_session_id              TEXT    NOT NULL PRIMARY KEY
-                                       CHECK (length(ui_session_id) = 36 AND ui_session_id = lower(ui_session_id)),
-            patient_id                 TEXT    NOT NULL,
-            parent_job_id              TEXT,
-            bound_extraction_id        TEXT,
-            bound_routine_id           TEXT,
-            telegram_chat_id           INTEGER NOT NULL,
-            message_thread_id          INTEGER NOT NULL,
-            authenticating_bot_user_id INTEGER NOT NULL DEFAULT 0,
-            topic_purpose              TEXT    NOT NULL
-                                       CHECK (topic_purpose IN ('clinical', 'personal_trainer', 'nutritionist', 'diabetologist')),
-            mode                       TEXT    NOT NULL
-                                       CHECK (mode IN ('collect', 'display_and_track')),
-            primary_kind               TEXT    NOT NULL,
-            mailbox_id                 TEXT    NOT NULL UNIQUE
-                                       CHECK (length(mailbox_id) BETWEEN 20 AND 32),
-            boot_key_b64               TEXT    NOT NULL,
-            surface_rev                INTEGER NOT NULL DEFAULT 1 CHECK (surface_rev >= 1),
-            surface_spec_json          TEXT    NOT NULL CHECK (json_valid(surface_spec_json)),
-            current_state_json         TEXT    NOT NULL DEFAULT '{}' CHECK (json_valid(current_state_json)),
-            telegram_message_id        INTEGER,
-            last_processed_seq         INTEGER NOT NULL DEFAULT 0 CHECK (last_processed_seq >= 0),
-            last_published_relay_epoch TEXT,
-            status                     TEXT    NOT NULL DEFAULT 'active'
-                                       CHECK (status IN ('awaiting_submission', 'active', 'safety_held', 'completed', 'superseded_by_chat', 'cancelled', 'expired', 'revoked')),
-            created_at_utc             TEXT    NOT NULL,
-            expires_at_utc             TEXT    NOT NULL,
-            updated_at_utc             TEXT    NOT NULL,
+            ui_session_id         TEXT    NOT NULL PRIMARY KEY
+                                  CHECK (length(ui_session_id) = 36 AND ui_session_id = lower(ui_session_id)),
+            patient_id            TEXT    NOT NULL,
+            parent_job_id         TEXT,
+            bound_extraction_id   TEXT,
+            bound_routine_id      TEXT,
+            telegram_chat_id      INTEGER NOT NULL,
+            message_thread_id     INTEGER NOT NULL,
+            topic_purpose         TEXT    NOT NULL
+                                  CHECK (topic_purpose IN ('clinical', 'personal_trainer', 'nutritionist', 'diabetologist')),
+            mode                  TEXT    NOT NULL
+                                  CHECK (mode IN ('collect', 'display_and_track')),
+            primary_kind          TEXT    NOT NULL,
+            session_nonce         TEXT    NOT NULL
+                                  CHECK (length(session_nonce) BETWEEN 20 AND 48),
+            surface_spec_json     TEXT    NOT NULL CHECK (json_valid(surface_spec_json)),
+            current_state_json    TEXT    NOT NULL DEFAULT '{}' CHECK (json_valid(current_state_json)),
+            telegram_message_id   INTEGER,
+            status                TEXT    NOT NULL DEFAULT 'active'
+                                  CHECK (status IN ('awaiting_submission', 'active', 'safety_held', 'completed', 'superseded_by_chat', 'cancelled', 'expired', 'revoked')),
+            created_at_utc        TEXT    NOT NULL,
+            expires_at_utc        TEXT    NOT NULL,
+            updated_at_utc        TEXT    NOT NULL,
             UNIQUE (patient_id, ui_session_id),
             FOREIGN KEY (patient_id) REFERENCES patients(patient_id) ON DELETE CASCADE,
             FOREIGN KEY (patient_id, bound_extraction_id) REFERENCES extractions(patient_id, extraction_id) ON DELETE CASCADE,
@@ -372,17 +367,6 @@ internal static class MedicalVaultSchemaV3Sql
         CREATE INDEX IF NOT EXISTS ix_ui_sessions_thread_pending
             ON ui_sessions(telegram_chat_id, message_thread_id, status)
             WHERE status = 'awaiting_submission';
-
-        CREATE TABLE IF NOT EXISTS ui_session_events (
-            ui_session_id       TEXT    NOT NULL,
-            patient_id          TEXT    NOT NULL,
-            seq                 INTEGER NOT NULL CHECK (seq >= 1),
-            payload_sha256_hex  TEXT    NOT NULL CHECK (length(payload_sha256_hex) = 64),
-            event_kind          TEXT    NOT NULL,
-            processed_at_utc    TEXT    NOT NULL,
-            PRIMARY KEY (ui_session_id, seq),
-            FOREIGN KEY (patient_id, ui_session_id) REFERENCES ui_sessions(patient_id, ui_session_id) ON DELETE CASCADE
-        ) STRICT;
 
         CREATE TABLE IF NOT EXISTS patient_intake_submissions (
             submission_id          TEXT    NOT NULL PRIMARY KEY

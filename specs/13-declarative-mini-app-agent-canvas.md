@@ -1,14 +1,14 @@
-# 13 — Declarative Telegram Mini App Agent UI Canvas & Two-Phase E2EE Relay (`ADR-013`)
+# 13 — Declarative `$0/month` Static Telegram Mini App Agent UI Canvas (`ADR-013`)
 
 - **Document ID:** `SPEC-13`
-- **Status:** Approved Target Specification (Hardened After Adversarial Review `AR-13`, `F1`–`F18`)
+- **Status:** Approved Target Specification (`$0/month` Pure Static DigitalOcean Architecture)
 - **Target Assemblies & Components:**
-  - `AiMedical.Domain` (`Ui/` contracts, closed intake form schemas, deterministic projection DTOs, `PatientIntakeSubmissionRecord`)
-  - `AiMedical.Storage` (`ui_sessions`, `ui_session_events`, and `patient_intake_submissions` SQLCipher `STRICT` tables)
+  - `AiMedical.Domain` (`Ui/` contracts, closed `IntakeQuestionCatalog` templates, deterministic projection DTOs, `MiniAppFragmentPayloadDto`, `MiniAppWebAppDataEnvelopeDto`, `PatientIntakeSubmissionRecord`)
+  - `AiMedical.Storage` (`ui_sessions` with per-session CSPRNG `session_nonce` and `patient_intake_submissions` SQLCipher `STRICT` tables)
   - `AiMedical.Harness` (`present_intake_form` `collect` stage + deterministic outbox UI projections for `display_and_track` surfaces; zero `Storage`/`Host` dependencies)
-  - `AiMedical.Bot.Host` (`WebAppInfo` inline button transport, Two-Phase E2EE key release, outbound relay long-poller, atomic CAS reducer, conversational fallback)
-  - `web/miniapp/` (Self-contained static TypeScript SPA + pinned self-hosted Telegram WebApp shim + vector exercise/anatomy SVG bundle on DigitalOcean)
-  - `web/relay/` (Same-origin stateless ephemeral ciphertext mailbox on DigitalOcean App Platform — zero database, zero keys, zero bot tokens)
+  - `AiMedical.Bot.Host` (`MiniAppFragmentCodec`, `BotWebAppKeyboardButton` / `KeyboardButton.WithWebApp` reply keyboard + `ReplyKeyboardRemove`, `Message.WebAppData` mapping, `MiniAppSessionReducer`, conversational fallback)
+  - `web/miniapp/` (`$0/month` 100% static ES2022 SPA + pinned self-hosted Telegram WebApp shim + vector exercise/anatomy SVG bundle on DigitalOcean Static Sites — **zero** compute, **zero** relay server, **zero** Docker container, **zero** `fetch()` calls)
+  - `deploy/digitalocean/app.yaml` (`static_sites` only — `$0/month` DigitalOcean Starter Static Site tier)
 - **Companion Specifications:** [`SPEC-01`](./01-onboarding-auth-and-isolation.md), [`SPEC-04`](./04-telegram-bot-and-cli-contracts.md), [`SPEC-08`](./08-sota-v2-architecture-and-mirobody-port.md), [`SPEC-10`](./10-multimodal-ingestion-and-longitudinal-dynamics.md), [`SPEC-11`](./11-steward-v2-tools-sandbox-and-async-runtime.md)
 
 ---
@@ -18,101 +18,80 @@
 Plain chat messages and 64-byte Telegram `callback_data` buttons excel at natural conversation, but degrade on structured multi-field intake and live multi-step tracking across **all** specialist personas:
 
 1. **General Physician, Dermatology & Pediatrics (`collect`):** Collecting 5–8 structured symptom questions (onset date, `0–10` pain/itch scale, affected zones on an anatomical body map, fever/red-flag toggles, active topical/oral medications) in a single clean mobile form instead of tedious multi-turn ping-pong.
-2. **Multimodal HITL Lab Verification (`display_and_track`):** Reviewing and editing 15–40 Vision-LLM-extracted laboratory table cells side-by-side before committing to `observations`.
+2. **Multimodal HITL Lab Verification (`display_and_track`):** Reviewing and editing Vision-LLM-extracted laboratory table cells side-by-side before committing to `observations`.
 3. **Diabetologist & Nutritionist (`collect` / `display_and_track`):** Exploring longitudinal biomarker curves (`Setpoint`, `prRI`, medication timeline markers) with touch tooltips or checking off daily meal/hydration/regimen items.
-4. **Personal Trainer (`display_and_track`):** Executing a safety-approved strength session (e.g., *3 sets × 10 reps @ 82.5 kg*, bundled vector exercise & muscle SVG illustrations, per-set completion checkboxes, editable actual reps/load, automatic rest countdown timer, and offline-capable pain safety hold) where **each checked set streams back to the bot** without closing the view.
+4. **Personal Trainer (`display_and_track`):** Executing a safety-approved strength session (e.g., *3 sets × 10 reps @ 82.5 kg*, bundled vector exercise & muscle SVG illustrations, per-set completion checkboxes, editable actual reps/load, automatic rest countdown timer persisted in `DeviceStorage`, and offline-capable pain safety hold) and submitting the completed batch back to the bot.
 
-### 1.1 Why Naive Telegram `WebApp` Approaches Fail `ai-medical` Invariants
+### 1.1 `$0/month` Pure Static Transport & Architectural Constraints
 
-1. **`KeyboardButton.web_app` (`Telegram.WebApp.sendData`) Breaks Forum Topics & Live Sessions:**
-   - Telegram only enables `WebApp.sendData()` when launched from a reply `KeyboardButton`. Reply keyboards cannot attach to individual specialist cards in Private-Chat Forum Topics (`message_thread_id > 0`) and **immediately close the Mini App upon calling `sendData()`**, making live set-by-set tracking impossible.
-   - Launching via `InlineKeyboardButton.WithWebApp` works inside every Forum Topic and Managed Specialist Bot and keeps the Mini App open across interactions, **but** requires an HTTPS transport path.
-2. **Home-Server Zero-Inbound-Port Invariant (`ADR-001`):**
-   - `AiMedical.Bot.Host` runs behind NAT with **zero** inbound ports, reverse proxies, or public webhooks.
-3. **Safety-Gate Bypass Risk (`F1`):**
-   - Allowing an LLM to author freehand actionable prescriptions (exercises, loads, medication instructions, or chart numbers) inside a UI tool schema would bypass `PersonalTrainerSafetyGate` and `ClinicalEntailmentGate`.
+1. **Zero Cloud Compute / Zero Relay Server:**
+   - Hosting any cloud relay container incurs monthly compute charges and operational state reconciliation. Instead, `web/miniapp/` deploys exclusively to **DigitalOcean Static Sites (`$0/month`)** with **zero** backend services, **zero** workers, **zero** databases, and **zero** browser `fetch()`/`XMLHttpRequest` calls (`connect-src` omitted under `default-src 'none'`).
+2. **Outbound via `#p=` URL Fragment + `KeyboardButton.WithWebApp`:**
+   - `AiMedical.Bot.Host` packs `{ v: 1, sid: ui_session_id, nonce: session_nonce, env: UiSurfaceEnvelopeDto }` using `DeflateStream` (raw deflate) + `Base64Url` strictly inside `{PublicBaseUrl}/#p=<base64url>` (`url.Length <= 4,096` chars; clean conversational fallback when oversized). Browsers never transmit `#fragment` bytes to DigitalOcean CDN logs.
+   - Delivered via Telegram's `ReplyKeyboardMarkup` (`KeyboardButton.WithWebApp(text, new WebAppInfo(url))`, `ResizeKeyboard = true`, `OneTimeKeyboard = true`), which natively enables `Telegram.WebApp.sendData(json)` inside Private Chats, Private-Chat Forum Topics (`message_thread_id`), and Managed Specialist Bots!
+3. **Mid-Session State Persistence & Inbound `Message.WebAppData`:**
+   - While inside the Mini App, checked workout sets, edited reps/loads, active rest countdowns, and intake form drafts persist locally in `Telegram.WebApp.DeviceStorage` keyed by `sid` so locking the phone or switching apps never loses progress.
+   - Tapping **Finish Workout / Save Progress / Submit Form / Confirm Table** serializes compact JSON (`<= 4,096` UTF-8 bytes) and invokes `Telegram.WebApp.sendData(json)`, which delivers an authenticated private-chat `Message.WebAppData` update directly to `AiMedical.Bot.Host`'s existing outbound Telegram Bot API long-poller (`ADR-001` — **zero** inbound ports!). Upon completion, `Bot.Host` replies with `ReplyKeyboardRemove`.
+4. **Safety-Gate Non-Bypassability (`F1`):**
+   - Allowing an LLM to author freehand actionable prescriptions (exercises, loads, medication instructions, or chart numbers) inside a UI tool schema is forbidden; `collect` uses closed `IntakeQuestionCatalog` template IDs and `display_and_track` uses 100% deterministic C# projectors over safety-approved domain artifacts.
 
-### 1.2 `ADR-013` — Scoped Mini App Amendment & Explicit Threat Model (`F3`)
+### 1.2 `ADR-013` — Scoped Static Mini App Amendment & Explicit Threat Model (`F3`)
 
-- **Policy Amendment (`ADR-013`):** Amends the v1 "no hosted Mini Apps" constraint strictly to authorize a **stateless static SPA (`web/miniapp/`) + memory-bounded ephemeral ciphertext relay (`web/relay/`)** under a single HTTPS origin (e.g., DigitalOcean App Platform).
+- **Policy Amendment (`ADR-013`):** Amends the v1 "no hosted Mini Apps" constraint strictly to authorize a **`$0/month` 100% static CDN bundle (`web/miniapp/`)** with **zero** cloud compute, **zero** relay servers, and **zero** cloud storage of PHI.
 - **Unchanged Core Laws:**
   1. `{DataRoot}` SQLCipher vaults on the home server remain the **sole** authoritative store of health records.
-  2. `Telegram.WebApp.CloudStorage` remains **strictly forbidden** for storing plaintext or persistent PHI (`SPEC-08` Section 4).
-  3. `AiMedical.Bot.Host` opens **zero** inbound ports (`TCP 443` outbound long-polling only).
-- **Explicit Trust & Threat Model (`F3`):**
-  - **`web/relay/` Compromise (Passive / Snapshot / Subpoena):** Yields **zero** plaintext PHI, **zero** `patient_id`/`user_id`, **zero** `TELEGRAM__BOTTOKEN`, and **zero** decryption keys. Even unredeemed mailboxes hold **zero** PHI ciphertext prior to Phase 2 host identity verification (`F2`).
-  - **Trusted Code-Delivery Components:** Because `InlineKeyboardButton.WithWebApp` URLs pass through Telegram's Bot API and the WebView executes JavaScript served by `web/miniapp/`, **Telegram** and the **operator-deployed `web/miniapp/` static origin** are explicitly inside the active code-execution trust boundary. To minimize supply-chain exposure:
-    - `web/miniapp/` is built deterministically in CI with published SHA-256 artifact digests and **self-hosts an audited, version-pinned Telegram WebApp bridge** (`script-src 'self'` — **zero** runtime `<script src="https://telegram.org/...">` third-party code execution).
+  2. `Telegram.WebApp.CloudStorage` remains **strictly forbidden** (`SPEC-08` Section 4); transient UI drafts use local `DeviceStorage` only and clear on final completion.
+  3. `AiMedical.Bot.Host` opens **zero** inbound ports (`TCP 443` outbound Telegram Bot API long-polling only).
+- **Explicit Trust & Anti-Forgery Model:**
+  - **DigitalOcean Static CDN:** Receives **only** `GET /`, `/assets/*`, and `/svg/*` requests — **zero** `#p=` fragment bytes (`Referrer-Policy: no-referrer`, zero external asset URLs), **zero** secrets, and **zero** API calls.
+  - **`Message.WebAppData` Forgery Defense:** Because a modified Telegram client could synthesize an arbitrary `Message.WebAppData` payload from the user's own account, `Bot.Host` verifies **both** Telegram's authenticated private-chat `senderUserId`/`chatId`/`activeRoute` **and** constant-time equality of the 128-bit CSPRNG `ui_sessions.session_nonce` + `patient_id` + `topic_purpose` + `status` + `expires_at_utc` inside an atomic SQLCipher `BEGIN IMMEDIATE` CAS transaction — preventing forged, cross-patient, cross-compartment, or replayed submissions!
 
 ---
 
-## 2. Two-Phase Authenticated E2EE Rendezvous Protocol (`E2EE-UI-v2`)
-
-To guarantee that **possessing or forwarding a Mini App URL never authorizes reading PHI** and that **`aimed user revoke` takes effect immediately before any unopened surface is disclosed (`F2`)**, `E2EE-UI-v2` separates **URL rendezvous bootstrap** from **host-verified PHI disclosure**:
+## 2. Pure Static `#fragment` + `DeviceStorage` + `WebApp.sendData` Protocol
 
 ```mermaid
 sequenceDiagram
     autonumber
     participant Agent as Specialist / Outbox
     participant Host as AiMedical.Bot.Host<br/>(Home Server, SQLCipher)
-    participant DO as DigitalOcean Same-Origin<br/>(/ Static SPA + /v1/* Relay)
-    participant Client as Patient Telegram WebView<br/>(Forum Topic Inline Button)
+    participant DO as DigitalOcean Static Site<br/>($0/mo CDN — Zero Compute)
+    participant Client as Patient Telegram WebView<br/>(KeyboardButton.WithWebApp)
+    participant TG as Telegram Bot API
 
     Agent->>Host: Verified Intake Request OR Entailment-Approved Outbox Artifact
-    Host->>Host: Mint UUIDv7 ui_session_id, 128-bit mailbox_id & 256-bit K_boot;<br/>persist ui_sessions in SQLCipher (NO PHI sent to Relay yet!)
-    Host->>DO: PUT /v1/mailboxes/{mailbox_id} (Auth: HostPublishToken)<br/>Body: { relayEpoch, clientCapSha256, ttlSeconds } (0 bytes of PHI!)
-    Host->>Client: Send Rich Card + InlineKeyboardButton.WithWebApp<br/>URL: https://app.example/#m={mailbox_id}&k={base64url(K_boot)}
+    Host->>Host: Mint UUIDv7 ui_session_id & 128-bit CSPRNG session_nonce;<br/>Deflate+Base64Url pack { v: 1, sid, nonce, env } (<= 4096 chars);<br/>persist ui_sessions in SQLCipher
+    Host->>TG: Send Message + ReplyKeyboardMarkup(KeyboardButton.WithWebApp)<br/>URL: https://miniapp.example/#p={base64url(deflate(json))}
 
-    Client->>DO: GET / (browser strips #fragment; 0 keys/PHI in HTTP logs)
-    DO-->>Client: Self-contained SPA (/assets/boot.js first external script + WebApp shim + SVGs)
-    Client->>Client: Synchronous external /assets/boot.js extracts & removes ONLY m, k from location.hash<br/>while preserving tgWebApp* params -> initializes WebApp shim
+    Client->>DO: GET / (browser strips #p=...; 0 PHI bytes sent to DigitalOcean)
+    DO-->>Client: Static HTML/CSS/JS + vector SVGs (CSP: default-src 'none'; script-src 'self')
+    Client->>Client: Synchronous /assets/boot.js extracts & scrubs ONLY p from location.hash<br/>preserving tgWebApp* params before /assets/telegram-web-app.js runs
+    Client->>Client: DecompressionStream('deflate-raw') unpacks env -> restores DeviceStorage[sid] draft -> renders DOM via textContent
 
-    Note over Client,Host: Phase 1 — Authenticated Control Handshake (Proves Telegram Identity)
-    Client->>Client: Generate 128-bit launchNonceB64; frame { launchNonceB64, nonceB64, ciphertextB64 }<br/>encrypting { rawTelegramInitData } under K_c2s (AAD: "aimed-ui-v2|open|" + m + "|" + launchNonceB64)
-    Client->>DO: POST /v1/mailboxes/{mailbox_id}/open (X-Client-Cap: T_client)
-    Host->>DO: Outbound Long-Poll GET /v1/host/events?ackRelaySeq={contiguousAck}&epoch={epochId}
-    DO-->>Host: Control open frame
-
-    Note over Host,DO: Phase 2 — Host Identity, Revocation & Allowlist Gate -> PHI Release
-    Host->>Host: Decrypt open frame -> Verify Telegram initData HMAC-SHA256<br/>with pinned bot_id token -> Verify user.id, Active status, allowlist_rev & TTL
-    Host->>Host: Derive per-launch K_s2c(K_boot, launchNonceB64); frame { surfaceRev, nonceB64, ciphertextB64 }<br/>encrypting { PatientHeaderBadge, SurfaceSpec, currentState, lastSeq }
-    Host->>DO: PUT /v1/mailboxes/{mailbox_id}/surface/{launchNonceB64} (max 4 slots, TTL 120s)
-    Client->>DO: Poll/Wait GET /v1/mailboxes/{mailbox_id}/surface/{launchNonceB64}
-    DO-->>Client: Authenticated SurfaceFrame
-    Client->>Client: WebCrypto AES-GCM decrypt -> Render UI
-
-    loop Contiguous Ordered Client Events (seq = lastSeq + 1)
-        Client->>Client: Frame { seq, nonceB64, ciphertextB64 } encrypting { eventKind, delta, rawInitData } under K_c2s
-        Client->>DO: POST /v1/mailboxes/{mailbox_id}/events (X-Client-Cap: T_client)
-        Host->>DO: Outbound Long-Poll -> Decrypt -> Verify initData + contiguous seq
-        Host->>Host: Atomic SQLCipher transaction: apply domain reducer / intake CAS<br/>+ advance last_processed_seq -> publish per-mailbox durableAckSeq
-        Host->>DO: POST /v1/mailboxes/{mailbox_id}/ack { durableAckSeq, status }
-        DO-->>Client: Signed host receipt (client clears queued seq <= durableAckSeq)
+    loop Offline-Capable Local Interaction
+        Client->>Client: Persist set checkboxes / reps / rest timer / form answers in DeviceStorage[sid];<br/>enforce immediate offline Safety Hold modal if pain >= 4/10
     end
+
+    Client->>TG: Submit / Finish -> Telegram.WebApp.sendData(json <= 4096 B)
+    TG-->>Host: Outbound getUpdates -> Message.WebAppData (authenticated senderUserId + chatId + threadId)
+    Host->>Host: Verify <= 4096 B + constant-time session_nonce + patient_id + topic_purpose + TTL;<br/>execute BEGIN IMMEDIATE SQLCipher CAS reducer / intake provenance
+    Host->>TG: Send localized confirmation + ReplyKeyboardRemove
 ```
 
-### 2.1 Key Derivation (`HKDF-SHA256`), Explicit Wire Headers, Hash Scrubbing & Reload Semantics (`F4`, `F11`, `F15`, `F18`)
+### 2.1 Fragment Compression, Selective `#p=` Scrubbing & `session_nonce` Verification (`F4`, `F11`)
 
-1. **Domain-Separated `HKDF-SHA256` Keys (`IKM = K_boot` [32 B], `Salt = mailbox_id` [16 B]) & Explicit Non-Circular Wire Headers:**
-   - `T_client` (`info = "aimed-ui-v2:relay-cap"`, `32 B`): Capability token sent in `X-Client-Cap`; relay stores only `SHA256(T_client)` and compares in constant time.
-   - `K_c2s` (`info = "aimed-ui-v2:c2s-aead"`, `32 B`): Encrypts **both** Phase 1 `open` control frames and Phase 3 interaction frames (`AES-256-GCM`, 96-bit CSPRNG `nonceB64`):
-     - **Control `OpenFrame` Wire JSON:** `{ "launchNonceB64": "<22-char base64url 128-bit>", "nonceB64": "<16-char base64url 96-bit>", "ciphertextB64": "..." }` with `AAD = UTF8("aimed-ui-v2|open|" + mailbox_id + "|" + launchNonceB64)` and plaintext `{ "rawTelegramInitData": "..." }`.
-     - **Interaction `EventFrame` Wire JSON:** `{ "seq": <int >= 1>, "nonceB64": "<16-char base64url>", "ciphertextB64": "..." }` with `AAD = UTF8("aimed-ui-v2|c2s|" + mailbox_id + "|" + seq)` and plaintext `{ "eventKind": "...", "delta": {...}, "rawTelegramInitData": "..." }`.
-   - `K_s2c` (`info = "aimed-ui-v2:s2c-aead|" + launchNonceB64`, `32 B`): Per-launch server-to-client key:
-     - **`SurfaceFrame` Wire JSON:** `{ "surfaceRev": <int >= 1>, "nonceB64": "<16-char base64url>", "ciphertextB64": "..." }` with `AAD = UTF8("aimed-ui-v2|s2c|" + mailbox_id + "|" + launchNonceB64 + "|" + surfaceRev)`. All metadata needed to construct `AAD` (`launchNonceB64`, `surfaceRev`, `seq`) rides in the cleartext JSON frame header and is cryptographically authenticated by `AES-256-GCM` `AAD` — eliminating circular metadata dependencies and preventing stale `surfaceRev` rollback (`F15`).
+1. **`MiniAppFragmentCodec` (`Deflate` + `Base64Url`, `<= 4,096` chars):**
+   - Packs `MiniAppFragmentPayloadDto { v: 1, sid: Guid, nonce: string, env: UiSurfaceEnvelopeDto }` with raw RFC 1951 deflate (`DeflateStream`) + URL-safe Base64 (`#p=<token>`).
+   - Enforces `candidateUrl.Length <= 4,096`; if an unusually large table or routine exceeds `4,096` characters, `TryBuildLaunchUrl` deterministically returns `false` and `Bot.Host` falls back cleanly to standard Telegram inline buttons / conversational chat.
+   - `BotSecretRedactor` automatically scrubs `#p=[A-Za-z0-9_-]+` from any diagnostic string before logging.
 2. **External Same-Origin `/assets/boot.js` Selective `#fragment` Scrubbing (`F4`):**
-   - Telegram clients pass launch parameters (`tgWebAppData`, `tgWebAppVersion`, `tgWebAppPlatform`, `tgWebAppThemeParams`) in the URL fragment, and Telegram's `telegram-web-app.js` copies parsed hash parameters into `sessionStorage.__telegram__initParams`.
-   - To comply strictly with `script-src 'self'` (**zero** inline `<script>` blocks!), `<script src="/assets/boot.js"></script>` is the **first synchronous blocking script** in `<head>`, loaded **before** `/assets/telegram-web-app.js`. `/assets/boot.js` parses `location.hash.slice(1)`, extracts and deletes **only** `m` and `k` into module-scoped private memory, writes the remaining `tgWebApp*` fragment back via `history.replaceState(null, "", location.pathname + location.search + (remainingHash ? "#" + remainingHash : ""))`, and then `/assets/telegram-web-app.js` initializes cleanly. `K_boot` is **never** copied into `__telegram__initParams`, `localStorage`, or `DeviceStorage`.
-   - **Cross-Client Verification Gate (`F4`):** Release QA must verify custom `#m=...&k=...` coexistence with `tgWebAppData` across all five official Telegram clients (`iOS`, `Android`, `Desktop`, `Web A`, `Web K`); if any client strips custom hash keys, `m` (non-secret opaque ID) rides in path `/s/{mailbox_id}` while `k` rides in `#k=...`.
-3. **Zero-Stored-Key Reload & Reopen Contract (`F11`):**
-   - **Zero Key Persistence in Browser Storage:** Raw `K_boot`, `K_c2s`, and `T_client` are held **strictly in JavaScript heap memory** for the lifetime of the page load (never written to `sessionStorage`, `localStorage`, `IndexedDB`, or `DeviceStorage`). Pending unsent deltas may be encrypted in `DeviceStorage` under `K_local = HKDF(K_boot, mailbox_id, "aimed-ui-v2:local-queue")` (`AAD = mailbox_id + "|" + seq`).
-   - **Reopen from Telegram Button (Primary Recovery Path):** If the user closes, refreshes, or kills the WebView, tapping the `[Open ...]` button on the Telegram card launches a fresh URL carrying `#m=&k=`. The SPA executes a fresh Phase 1/2 handshake (receiving `Bot.Host`'s latest `currentState` + `lastProcessedSeq`), re-derives `K_local` from `K_boot` in memory, decrypts any locally queued `DeviceStorage` deltas with `seq > lastProcessedSeq`, and flushes them in contiguous order! If a user triggers an in-place browser `reload()` after `#k=` was scrubbed, the SPA displays a localized `"Tap the button in Telegram to reconnect — your progress is saved"` prompt.
-4. **Pinned Bot Credential & Explicit `initData` Lifetime Predicate (`F18`):**
-   - `ui_sessions` records `authenticating_bot_user_id` (`0` for coordinator bot, or the exact `ManagedSpecialistBotRecord.ManagedBotUserId` when created inside a dedicated specialist bot). `Bot.Host` resolves the HMAC key strictly from that pinned bot's stored credential — **never** from client-supplied fields or cross-bot fallback. If a managed bot token is rotated, active `ui_sessions` for that bot are invalidated and re-issued on next turn.
-   - **Timestamp Predicate:** Let `t_auth` be `initData.auth_date` (UTC), `t_created` be `ui_session.created_at_utc`, `t_exp` be `ui_session.expires_at_utc`, and `skew = 60s`. `Bot.Host` requires:
-     $$t_{\text{auth}} \le t_{\text{now}} + \text{skew} \quad \land \quad t_{\text{now}} \le t_{\text{exp}} \quad \land \quad t_{\text{now}} - t_{\text{auth}} \le 4\text{ hours}$$
-     If a user keeps a `24h` workout card and taps `[Open Workout]` `6` hours later, Telegram generates a **fresh** `initData` with a new `t_auth ≈ t_now`, which satisfies all three predicates cleanly!
-   - **Silent Unauthorized Drop (`F2`):** Failed `initData`, mismatched `user.id`, or revoked-account handshakes return a generic opaque `403` to the WebView and log to `security_audit_log` — **never** sending unsolicited Telegram messages (`ADR-002` zero-oracle posture).
+   - To comply strictly with `script-src 'self'` (**zero** inline `<script>` blocks!), `<script src="/assets/boot.js"></script>` is the **first synchronous blocking script** in `<head>`, loaded **before** `/assets/telegram-web-app.js`.
+   - `/assets/boot.js` parses `location.hash.slice(1)`, extracts and deletes **only** `p` into a one-time closure (`window.__aimedConsumeFragmentPayload()`), and writes the remaining `tgWebApp*` parameters back via `history.replaceState(...)` so `#p=` is **never** copied into `sessionStorage.__telegram__initParams` or leaked via browser history.
+3. **Draft Persistence in `DeviceStorage` (`F11`):**
+   - Mid-session progress (`sets`, `restEndEpochMs`, `answers`, `zones`, `tableRows`, `completedItemIds`) is stored locally in `Telegram.WebApp.DeviceStorage` under `aimed_draft_v1:<sid>` and cleared automatically on final submission (`workout_session_completed`, `form_submitted`, `editable_table_confirmed`, `checklist_completed`). Reopening the `KeyboardButton.WithWebApp` button seamlessly restores any unsent draft!
+4. **Inbound `Message.WebAppData` Anti-Forgery Gate:**
+   - Inbound `MiniAppWebAppDataEnvelopeDto { v: 1, sid, nonce, kind, payload }` must be `<= 4,096` UTF-8 bytes.
+   - Inside SQLCipher, `SqliteUiSessionRepository` verifies `(ui_session_id == sid, CryptographicOperations.FixedTimeEquals(session_nonce, nonce), patient_id == activeRoute.PatientId, telegram_chat_id == update.ChatId, topic_purpose == activeRoute.TopicPurpose, status IN ('awaiting_submission', 'active'), nowUtc <= expires_at_utc)` under `BEGIN IMMEDIATE` CAS. Any mismatch appends a structured `miniapp_webapp_data_rejected` event to `security_audit_events` and drops the payload with zero state mutation.
 
 ---
 
@@ -216,49 +195,33 @@ WHERE ui_session_id = $ui_session_id
 
 ```sql
 CREATE TABLE IF NOT EXISTS ui_sessions (
-    ui_session_id              TEXT    NOT NULL PRIMARY KEY
-                               CHECK (length(ui_session_id) = 36 AND ui_session_id = lower(ui_session_id)),
-    patient_id                 TEXT    NOT NULL,
-    parent_job_id              TEXT,
-    bound_extraction_id        TEXT,
-    bound_routine_id           TEXT,
-    telegram_chat_id           INTEGER NOT NULL,
-    message_thread_id          INTEGER NOT NULL,
-    authenticating_bot_user_id INTEGER NOT NULL DEFAULT 0, -- 0 = coordinator bot; >0 = pinned ManagedSpecialistBot
-    topic_purpose              TEXT    NOT NULL
-                               CHECK (topic_purpose IN ('clinical', 'personal_trainer', 'nutritionist', 'diabetologist')),
-    mode                       TEXT    NOT NULL
-                               CHECK (mode IN ('collect', 'display_and_track')),
-    primary_kind               TEXT    NOT NULL,
-    mailbox_id                 TEXT    NOT NULL UNIQUE
-                               CHECK (length(mailbox_id) BETWEEN 20 AND 32),
-    boot_key_b64               TEXT    NOT NULL,
-    surface_rev                INTEGER NOT NULL DEFAULT 1 CHECK (surface_rev >= 1),
-    surface_spec_json          TEXT    NOT NULL CHECK (json_valid(surface_spec_json)),
-    current_state_json         TEXT    NOT NULL DEFAULT '{}' CHECK (json_valid(current_state_json)),
-    telegram_message_id        INTEGER,
-    last_processed_seq         INTEGER NOT NULL DEFAULT 0 CHECK (last_processed_seq >= 0),
-    last_published_relay_epoch TEXT,
-    status                     TEXT    NOT NULL DEFAULT 'active'
-                               CHECK (status IN ('awaiting_submission', 'active', 'safety_held', 'completed', 'superseded_by_chat', 'cancelled', 'expired', 'revoked')),
-    created_at_utc             TEXT    NOT NULL,
-    expires_at_utc             TEXT    NOT NULL,
-    updated_at_utc             TEXT    NOT NULL,
+    ui_session_id       TEXT    NOT NULL PRIMARY KEY
+                        CHECK (length(ui_session_id) = 36 AND ui_session_id = lower(ui_session_id)),
+    patient_id          TEXT    NOT NULL,
+    parent_job_id       TEXT,
+    bound_extraction_id TEXT,
+    bound_routine_id    TEXT,
+    telegram_chat_id    INTEGER NOT NULL,
+    message_thread_id   INTEGER NOT NULL,
+    topic_purpose       TEXT    NOT NULL
+                        CHECK (topic_purpose IN ('clinical', 'personal_trainer', 'nutritionist', 'diabetologist', 'general')),
+    mode                TEXT    NOT NULL
+                        CHECK (mode IN ('collect', 'display_and_track')),
+    primary_kind        TEXT    NOT NULL,
+    session_nonce       TEXT    NOT NULL
+                        CHECK (length(session_nonce) BETWEEN 20 AND 64),
+    surface_spec_json   TEXT    NOT NULL CHECK (json_valid(surface_spec_json)),
+    current_state_json  TEXT    NOT NULL DEFAULT '{}' CHECK (json_valid(current_state_json)),
+    telegram_message_id INTEGER,
+    status              TEXT    NOT NULL DEFAULT 'active'
+                        CHECK (status IN ('awaiting_submission', 'active', 'safety_held', 'completed', 'superseded_by_chat', 'cancelled', 'expired', 'revoked')),
+    created_at_utc      TEXT    NOT NULL,
+    expires_at_utc      TEXT    NOT NULL,
+    updated_at_utc      TEXT    NOT NULL,
     UNIQUE (patient_id, ui_session_id),
     FOREIGN KEY (patient_id) REFERENCES patients(patient_id) ON DELETE CASCADE,
     FOREIGN KEY (patient_id, bound_extraction_id) REFERENCES extractions(patient_id, extraction_id) ON DELETE CASCADE,
     FOREIGN KEY (patient_id, bound_routine_id) REFERENCES training_routines(patient_id, routine_id) ON DELETE CASCADE
-) STRICT;
-
-CREATE TABLE IF NOT EXISTS ui_session_events (
-    ui_session_id       TEXT    NOT NULL,
-    patient_id          TEXT    NOT NULL,
-    seq                 INTEGER NOT NULL CHECK (seq >= 1),
-    payload_sha256_hex  TEXT    NOT NULL CHECK (length(payload_sha256_hex) = 64),
-    event_kind          TEXT    NOT NULL,
-    processed_at_utc    TEXT    NOT NULL,
-    PRIMARY KEY (ui_session_id, seq),
-    FOREIGN KEY (patient_id, ui_session_id) REFERENCES ui_sessions(patient_id, ui_session_id) ON DELETE CASCADE
 ) STRICT;
 
 CREATE TABLE IF NOT EXISTS patient_intake_submissions (
@@ -277,40 +240,24 @@ CREATE TABLE IF NOT EXISTS patient_intake_submissions (
 
 ---
 
-## 7. Reliable At-Least-Once Relay Protocol, Contiguous `seq` & Memory Quotas (`F8`, `F9`, `F10`, `F16`, `F17`)
+## 7. `$0/month` DigitalOcean Static Site Deployment, CSP & Configuration
 
-### 7.1 Same-Origin DigitalOcean Routing & CORS (`F16`)
+### 7.1 Zero-Compute DigitalOcean App Spec (`deploy/digitalocean/app.yaml`)
 
-On DigitalOcean App Platform, both components mount under **one** HTTPS domain:
-- `/*` -> `web/miniapp` Static Site (`Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; font-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors https://web.telegram.org https://*.telegram.org;`, `Referrer-Policy: no-referrer`).
-- `/v1/*` -> `web/relay` container (**same origin** — zero browser CORS preflights needed!). If an operator configures separate origins, `web/relay` enforces an exact-match `AllowedOrigin` (`Access-Control-Allow-Origin: <exact>`, `Vary: Origin`, unauthenticated `OPTIONS` allowing `GET, POST`, `X-Client-Cap, Content-Type`).
+`deploy/digitalocean/app.yaml` defines **only** a `static_sites` entry (`source_dir: web/miniapp`, `deploy_on_push: true` on `main`, `$0/month` Starter Static tier — **zero** `services`, **zero** `workers`, **zero** `databases`):
+- **`Content-Security-Policy`:** `default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors https://web.telegram.org https://*.telegram.org;` (**zero `connect-src`** because the SPA makes zero network calls!).
+- **`Referrer-Policy`:** `no-referrer` + `X-Content-Type-Options: nosniff`.
+- **`MiniAppOptions` (`AIMED__MINIAPP__*`):**
+  - `AIMED__MINIAPP__ENABLED` (`bool`, default `false`)
+  - `AIMED__MINIAPP__PUBLICBASEURL` (`https://...` static CDN origin, required when `Enabled = true`)
+  - `AIMED__MINIAPP__SESSIONTTLMINUTES` (`int`, `5..10080`, default `1440`)
 
-### 7.2 Relay Epoch Reconciliation, Contiguous `seq` & Durable Host Receipts (`F8`, `F9`, `F10`)
+### 7.2 Clean Architecture Layer Placement
 
-1. **Relay Epoch & Automatic Re-Registration (`F10`):**
-   - On startup, `web/relay` generates a random 128-bit `relayEpochId` returned on every `/v1/host/*` call.
-   - Whenever `AiMedical.Bot.Host` connects (or observes a changed `relayEpochId` after a DigitalOcean redeploy/restart), `Bot.Host` queries all non-expired `ui_sessions` (`status IN ('awaiting_submission', 'active')`) from SQLCipher and idempotently re-provisions their mailbox metadata (`PUT /v1/mailboxes/{mailboxId}`)! If a client opens a link mid-redeploy and hits `404`, it retries with backoff (`1s, 2s, 4s`) while `Bot.Host` reconciles.
-2. **Separated Control (`open`) vs State (`events`) Handlers & Contiguous Global Prefix Ack (`F8`):**
-   - Relay assigns a monotonic per-epoch integer `relaySeq` (`1, 2, ...`) to every inbound envelope across two distinct kinds:
-     - **`kind = "open"` (Control Handshake):** Keyed idempotently on `Bot.Host` by `(mailbox_id, launchNonceB64)` without touching `ui_session_events` (`seq >= 1`). `Bot.Host` validates `initData` and writes `PUT /v1/mailboxes/{mailboxId}/surface/{launchNonceB64}`. Each mailbox retains at most `4` active `launchNonceB64` surface slots (`TTL = 120s`, oldest slot evicted) so repeated/concurrent opens are idempotent and bounded.
-     - **`kind = "event"` (`seq >= 1` Interaction):** Processed inside an atomic SQLCipher transaction recording `(ui_session_id, seq, payload_sha256_hex)` in `ui_session_events` and advancing `ui_sessions.last_processed_seq`.
-   - **Contiguous Prefix `ackRelaySeq`:** `GET /v1/host/events?ackRelaySeq={contiguousAck}&epoch={epochId}&waitSeconds=25` deletes **only** relay items with `relaySeq <= contiguousAck` (matching `epochId`), where `Bot.Host` advances `contiguousAck` strictly to the **largest contiguous `relaySeq` prefix** whose items have all either committed durably in SQLCipher (`event`), completed Phase 2 response (`open`), or been terminally rejected (`400/403/409`) — **never** skipping an earlier uncommitted/retried delivery! Independently, `Bot.Host` posts per-mailbox `{ durableAckSeq: ui_sessions.last_processed_seq }` so the client only purges `DeviceStorage` entries `<= durableAckSeq`.
-3. **Strict Contiguous Per-Session Sequence & Conflict Detection (`F9`):**
-   - Client sends strictly single-flight `seq = 1, 2, 3...`.
-   - On `Bot.Host`:
-     - If `seq <= last_processed_seq`: looks up `ui_session_events(ui_session_id, seq)`. If `payload_sha256_hex` matches, it is a harmless network retry -> re-emits `durableAckSeq` with zero duplicate mutation. If `payload_sha256_hex` differs (split-tab conflict), rejects with `409 ConflictSeqNeedsResync` carrying authoritative `{ lastProcessedSeq, currentStateCiphertext }`!
-     - If `seq > last_processed_seq + 1`: rejects with `409 GapDetected { expectedSeq: last_processed_seq + 1 }` — **never** advancing `last_processed_seq` past a gap!
-4. **Hard Global Byte Accounting & Backpressure (`F17`):**
-   - `web/relay` enforces `MaxRequestBodySize = 65,536` bytes at the Kestrel/HTTP socket layer **before** buffering/Base64 decoding, `MaxTotalMemoryBytes = 128 MiB` globally (`Interlocked` byte counter across all mailboxes), max `2,048` active mailboxes, max `48 KiB` surface ciphertext, and max `32` unacknowledged events (`<= 8 KiB` each) per mailbox.
-   - Unacknowledged client events are **never** silently LRU-evicted; if a mailbox or global byte quota is full, `POST` returns `429 Too Many Requests` (`Retry-After: 5`) so the client retains the event in its local encrypted queue until `Bot.Host` drains and acknowledges!
-   - On `aimed user revoke`, `Bot.Host` immediately calls `DELETE /v1/mailboxes/{mailboxId}` (`F2`).
-
-### 7.3 Clean Architecture Layer Placement
-
-- **`AiMedical.Domain`:** Pure records/enums (`IntakeFormSpecDto`, `UiSurfaceProjectionDto`, `PatientIntakeSubmissionRecord`, `IntakeSurfaceValidator`) — zero SDK/HTTP/SQLite references.
-- **`AiMedical.Harness`:** Exposes `IMiniAppIntakeBridge` port and `present_intake_form` tool; `ClinicalEntailmentGate` validates `intake-<uuid>` provenance — zero `Storage` or `Bot.Host` references.
-- **`AiMedical.Storage`:** SQLCipher `STRICT` repositories (`SqliteUiSessionRepository`).
-- **`AiMedical.Bot.Host`:** `E2eeMiniAppCryptoCodec`, `RelayLongPollingBackgroundService`, `WorkoutUiSurfaceProjector`, `TelegramBotClientAdapter` (`InlineKeyboardButton.WithWebApp`).
+- **`AiMedical.Domain`:** Pure records/enums (`IntakeQuestionCatalog`, `IntakeSubmissionValidator`, `UiSurfaceSpecDto`, `MiniAppFragmentPayloadDto`, `MiniAppWebAppDataEnvelopeDto`, `PatientIntakeSubmissionRecord`, `WebAppSessionClaimOutcome`) — zero SDK/HTTP/SQLite references.
+- **`AiMedical.Harness`:** Exposes `present_intake_form` tool (`<= 1` call/turn); `ClinicalEntailmentGate` validates `intake-<uuid>` provenance strictly for `PatientObservation` claims; `ClinicalRedFlagDetector` re-evaluates structured intake answers — zero `Storage` or `Bot.Host` references.
+- **`AiMedical.Storage`:** SQLCipher `STRICT` repositories (`SqliteUiSessionRepository` enforcing `session_nonce` constant-time equality, compartment binding, and `BEGIN IMMEDIATE` CAS).
+- **`AiMedical.Bot.Host`:** `MiniAppFragmentCodec`, `BotWebAppKeyboardButton` (`KeyboardButton.WithWebApp` + `ReplyKeyboardRemove`), `TelegramBotClientAdapter.MapUpdate` (`Message.WebAppData`), deterministic projectors (`WorkoutUiSurfaceProjector`, `HitlTableUiSurfaceProjector`, `ChartUiSurfaceProjector`, `ChecklistUiSurfaceProjector`), and `MiniAppSessionReducer`.
 
 ---
 
@@ -318,35 +265,21 @@ On DigitalOcean App Platform, both components mount under **one** HTTPS domain:
 
 | Gate | Requirement |
 | :--- | :--- |
-| **Zero Unauthenticated PHI Disclosure (`F2`)** | Unopened relay mailboxes contain `0` bytes of PHI ciphertext; opening a forwarded `#m=&k=` URL from a second Telegram account or after `aimed user revoke` yields `403` and `0` decrypted surface bytes |
+| **`$0/month` Zero-Compute Static Origin** | `deploy/digitalocean/app.yaml` declares `static_sites` only (`0` containers/services/databases); `web/miniapp` contains `0` `fetch()`/`XMLHttpRequest` calls and `0` `connect-src` directives; `#p=` fragment is never transmitted to CDN |
+| **Anti-Forgery & Compartment Isolation** | Forged `session_nonce`, wrong `patient_id`, wrong `TopicPurpose` compartment, expired TTL, or replayed `Message.WebAppData` (`> 4,096` bytes rejected upfront) are blocked atomically under `BEGIN IMMEDIATE` CAS and recorded in `security_audit_events` |
 | **Zero Safety-Gate Bypass (`F1`, `F14`)** | `100%` of `workout_session_tracker`, `editable_table`, and `timeseries_chart` surfaces are projected deterministically in C# from safety-approved/quarantine-checked domain records; blocked `ProposedRoutine`s and hard-DOB-conflicted documents cannot publish or commit via Mini App |
-| **Self-Hosted CSP & Hash Isolation (`F3`, `F4`)** | `0` third-party script/asset origins in CSP (`script-src 'self'`); `sessionStorage.__telegram__initParams` contains `0` bytes of `k` across iOS, Android, Desktop, Web A, and Web K |
-| **Crash, Redeploy & Gap Resilience (`F5`, `F6`, `F8`, `F9`, `F10`)** | Zero lost events across simulated `web/relay` container restart and mid-batch `Bot.Host` crash; out-of-order `seq=2` before `seq=1` never drops `seq=1`; concurrent chat + Mini App submit resolves exactly once via SQLite CAS |
-| **Clinical Grounding & Offline Safety Hold (`F7`, `F12`, `F13`)** | Submitted `collect` answers mint `intake-<uuid>` accepted by `ClinicalEntailmentGate`, re-run `ClinicalRedFlagDetector` before synthesis, preserve `"unanswered"` tri-state booleans, and trigger an immediate offline client-side Safety Hold when workout pain `>= 4/10` is flagged |
+| **Self-Hosted CSP & Hash Isolation (`F3`, `F4`)** | `0` third-party script/asset origins in CSP (`script-src 'self'`); synchronous `/assets/boot.js` strips `#p=` before `/assets/telegram-web-app.js` runs |
+| **Clinical Grounding & Offline Safety Hold (`F7`, `F12`, `F13`)** | Submitted `collect` answers mint `intake-<uuid>` accepted by `ClinicalEntailmentGate` strictly for `PatientObservation`, re-run `ClinicalRedFlagDetector` before synthesis, preserve `"unanswered"` tri-state booleans, clear reply keyboards via `ReplyKeyboardRemove`, and trigger an immediate offline Safety Hold modal when workout pain `>= 4/10` is flagged |
 
 ---
 
-## Appendix A — Adversarial Review Audit Trail (`AR-13`)
+## Appendix A — Design Audit Trail (`AR-13` + Pure Static Pivot)
 
-| ID | Severity | Adversarial Finding Summary | Resolution in `SPEC-13` |
-| :--- | :--- | :--- | :--- |
-| `F1` | **CRITICAL** | Freehand LLM `workout_session_tracker` / `callout` / chart blocks could contradict `PersonalTrainerSafetyGate` or `ClinicalEntailmentGate` | Split into neutral `present_intake_form` (`collect` only) + 100% deterministic C# projections from gate-approved outbox/staging records (Section 3) |
-| `F2` | **HIGH** | Single-phase URL `#m=&k=` allowed anyone with a forwarded link (or recently revoked account) to read decrypted PHI | Replaced with Two-Phase Rendezvous: Relay holds `0` PHI until client proves `initData` HMAC & active allowlist to `Bot.Host`, plus immediate `DELETE` on revoke (Section 2) |
-| `F3` | **HIGH** | "Zero-knowledge" overstated against active JS origin compromise; external `telegram.org` script violated zero-third-party claim | Documented explicit active-JS trust boundary, self-hosted pinned WebApp shim, and locked CSP to `script-src 'self'` (Sections 1.2, 7.1) |
-| `F4` | **HIGH** | Scrubbing whole `location.hash` broke `tgWebAppData`, while running SDK first leaked `k` into `sessionStorage.__telegram__initParams` | External synchronous `/assets/boot.js` selectively strips only `m` and `k` before WebApp shim init + 5-client QA gate (Section 2.1) |
-| `F5` | **HIGH** | In-memory `TaskCompletionSource` tool call cannot survive `Bot.Host` restart during `awaiting_user_input` | Modeled `collect` as a checkpointed `background_jobs` stage resuming deterministically from SQLCipher (Section 5.1) |
-| `F6` | **HIGH** | Race between concurrent chat reply, Mini App submit, `Stop`, and expiry lacked a single atomic winner | Enforced single-winner `BEGIN IMMEDIATE` SQLite CAS on `ui_sessions.status = 'awaiting_submission'` (Section 5.2) |
-| `F7` | **HIGH** | `collect` form answers lacked ledger provenance IDs, causing `ClinicalEntailmentGate` `UNGROUNDED_CLAIM` rejections | Added `patient_intake_submissions` (`intake-<uuid>`) hydrated into `ClinicalTurnLedger` for `PatientObservation` claims (Section 5.3) |
-| `F8` | **HIGH** | Implicit cursor read deletion lost events on mid-batch `Bot.Host` crash or premature client queue purge | Explicit post-commit `ackRelaySeq` + host-signed `durableAckSeq` receipt before client queue deletion (Section 7.2) |
-| `F9` | **HIGH** | `seq > last_processed_seq` permanently dropped delayed earlier events (`seq=1` after `seq=2`) | Strict contiguous `seq == last_processed_seq + 1` with `ui_session_events` SHA-256 retry dedup & `409` gap/conflict resync (Section 7.2) |
-| `F10` | **HIGH** | RAM-only relay restart/eviction orphaned unopened surfaces and dropped unacked events | Added `relayEpochId` auto-republish from SQLCipher + banned eviction of unacked events in favor of `429` backpressure (Section 7.2) |
-| `F11` | **HIGH** | Scrubbing `K_ui` left reloaded WebViews unable to decrypt `DeviceStorage` drafts | Zero browser-stored keys; reopening the Telegram button re-derives `K_local` from `K_boot`, restores `currentState`, and flushes queued `DeviceStorage` deltas (Section 2.1) |
-| `F12` | **HIGH** | Post-form red flags bypassed initial triage detector; offline workout pain flags waited on unreachable host | Mandatory `ClinicalRedFlagDetector` re-run on intake resume + immediate offline client-side Safety Hold modal on pain `>= 4/10` (Sections 4.2, 5.3) |
-| `F13` | **HIGH** | Model-authored form bounds lacked domain/unit/pediatric validation; default `false` forged symptom denials | Exact `decimal` UCUM validation in C#, `tri_state_boolean` defaulting to `"unanswered"`, server-derived pediatric silhouette (Section 4.1) |
-| `F14` | **HIGH** | `editable_table` confirmation bypassed hard-DOB mismatch quarantine and composite FK ownership | Composite FK `(patient_id, bound_extraction_id)` + revision check + non-overridable hard-DOB block + Steward invalidation (Section 5.4) |
-| `F15` | **MEDIUM** | `surface_rev` in AAD alone did not prevent replay of an older revision ciphertext | Bound `K_s2c` and `AAD` to client's per-open CSPRNG `launch_nonce` (Section 2.1) |
-| `F16` | **MEDIUM** | Separate relay origin lacked CORS `OPTIONS` specification for custom `X-Client-Cap` header | Mounted SPA (`/*`) and Relay (`/v1/*`) same-origin on DigitalOcean App Platform + specified exact-origin CORS fallback (Section 7.1) |
-| `F17` | **MEDIUM** | `10,000 × 64 KiB + events` allowed >10 GiB RAM exhaustion on cheap DigitalOcean instances | Enforced socket-level `64 KiB` body cap, `128 MiB` global `Interlocked` byte ceiling, `2,048` mailboxes, and `429` backpressure (Section 7.2) |
-| `F18` | **MEDIUM** | Managed-bot HMAC token lookup and `initData` timestamp inequality were underspecified | Pinned `authenticating_bot_user_id` on `ui_sessions` and defined exact `t_auth` / `t_exp` predicates (Section 2.1) |
-| `F19` | **HIGH** | Second-pass: AEAD `AAD` required `launch_nonce` / `surface_rev` that were only inside ciphertext; inline `boot.js` conflicted with `script-src 'self'` | Added explicit cleartext header frames (`OpenFrame`, `SurfaceFrame`, `EventFrame`) bound into `AAD` and made `/assets/boot.js` the first external synchronous script (Section 2.1) |
-| `F20` | **HIGH** | Second-pass: `open` handshakes collided with `ui_session_events` (`seq >= 1`), `ackRelaySeq` could skip stalled items, and SQLite composite `ON DELETE SET NULL` failed `patient_id NOT NULL` | Separated `kind="open"` control handler (`max 4` slots, `120s` TTL), defined `ackRelaySeq` as strict contiguous global prefix, changed composite FK to `ON DELETE RESTRICT`, and locked `present_intake_form` to server-owned `IntakeQuestionCatalog` templates (Sections 3, 6, 7.2) |
+| ID | Area | Resolution in `SPEC-13` |
+| :--- | :--- | :--- |
+| `F1` | **Safety-Gate Non-Bypassability** | Split into closed `present_intake_form` (`IntakeQuestionCatalog` template IDs only) + 100% deterministic C# projections from safety-approved outbox/staging records (Section 3) |
+| `F3`/`F4` | **CSP & Fragment Isolation** | Self-hosted WebApp shim + vector SVGs under `script-src 'self'` (zero `connect-src`); synchronous `/assets/boot.js` strips `#p=` before `telegram-web-app.js` runs (Sections 2.1, 7.1) |
+| `F5`/`F6` | **Restart-Safe Checkpoints & CAS** | Checkpointed `background_jobs` stage (`json_patch`) + single-winner `BEGIN IMMEDIATE` SQLCipher CAS across `Message.WebAppData`, chat fallback, `Stop`, and expiry (Sections 5.1, 5.2) |
+| `F7`/`F12` | **Clinical Grounding & Safety Hold** | `patient_intake_submissions` (`intake-<uuid>`) for `PatientObservation` claims + post-intake `ClinicalRedFlagDetector` re-run + immediate offline workout Safety Hold modal at pain `>= 4/10` (Sections 4.2, 5.3) |
+| `F13`/`F14` | **Domain Bounds & HITL Quarantine** | Exact `decimal` UCUM validation, `"unanswered"` tri-state booleans, server-derived pediatric silhouette, and non-overridable hard-DOB quarantine check on `editable_table` commit (Sections 4.1, 5.4) |
+| `STATIC` | **`$0/month` Zero-Compute Transport** | Eliminated cloud relay server & Docker container completely in favor of DigitalOcean Static Sites + `#p=` Deflate/Base64Url fragment (`<= 4,096` chars) + `KeyboardButton.WithWebApp` + `DeviceStorage` + `WebApp.sendData()` -> `Message.WebAppData` verified against CSPRNG `session_nonce` (Sections 1.1, 2, 7.1) |

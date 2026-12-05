@@ -63,6 +63,19 @@ internal interface ITelegramBotTransport
         CancellationToken ct = default);
 
     /// <summary>
+    /// Sends a localized text message with an optional <c>KeyboardButton.WithWebApp</c> reply keyboard or <c>ReplyKeyboardRemove</c> (<c>SPEC-13</c>).
+    /// </summary>
+    Task<int> SendTextMessageAsync(
+        long chatId,
+        int messageThreadId,
+        string text,
+        BotWebAppKeyboardButton? webAppReplyButton,
+        bool removeReplyKeyboard = false,
+        bool protectContent = true,
+        CancellationToken ct = default) =>
+        SendTextMessageAsync(chatId, messageThreadId, text, inlineKeyboard: null, forceReply: false, protectContent, ct);
+
+    /// <summary>
     /// Edits an existing bot message in place (for example, after an inline button selection or workout set update).
     /// </summary>
     /// <param name="chatId">Target private Telegram chat ID.</param>
@@ -209,6 +222,19 @@ internal interface ITelegramBotTransport
         bool protectContent = true,
         CancellationToken ct = default) =>
         SendTextMessageAsync(chatId, messageThreadId, richMarkdown, inlineKeyboard, forceReply: false, protectContent, ct);
+
+    /// <summary>
+    /// Sends a structured Telegram Rich Message with an optional <c>KeyboardButton.WithWebApp</c> reply keyboard or <c>ReplyKeyboardRemove</c> (<c>SPEC-13</c>).
+    /// </summary>
+    Task<int> SendRichMessageAsync(
+        long chatId,
+        int messageThreadId,
+        string richMarkdown,
+        BotWebAppKeyboardButton? webAppReplyButton,
+        bool removeReplyKeyboard = false,
+        bool protectContent = true,
+        CancellationToken ct = default) =>
+        SendTextMessageAsync(chatId, messageThreadId, richMarkdown, webAppReplyButton, removeReplyKeyboard, protectContent, ct);
 
     /// <summary>
     /// Streams an ephemeral plain-text draft preview (<c>sendMessageDraft</c>). Passing an empty <paramref name="text"/>

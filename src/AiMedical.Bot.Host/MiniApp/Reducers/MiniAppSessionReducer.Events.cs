@@ -1,9 +1,7 @@
+using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
-using System.Security.Cryptography;
-using System.Text;
 using System.Text.Json;
-using System.Text.Json.Nodes;
-using AiMedical.Bot.Host.MiniApp.Projectors;
+using AiMedical.Bot.Host.Transport;
 using AiMedical.ClinicalEngine.Standardization;
 using AiMedical.ClinicalEngine.Terminology;
 using AiMedical.Domain.Clinical;
@@ -21,397 +19,393 @@ namespace AiMedical.Bot.Host.MiniApp.Reducers;
 
 internal sealed partial class MiniAppSessionReducer
 {
-    private async Task HandleInteractionEventAsync(RelayInboundItemDto item, CancellationToken ct)
-    {
-        if (item.EventFrame is not { Seq: >= 1 } eventFrame)
-        {
-            return;
-        }
-
-        DateTimeOffset nowUtc = _timeProvider.GetUtcNow();
-        (AccountRecord? account, UiSessionRecord? session) = await ResolveSessionByMailboxAsync(item.MailboxId, ct)
-            .ConfigureAwait(false);
-        if (account is null || session is null)
-        {
-            return;
-        }
-
-        EventFramePlaintextDto? decrypted = TryDecryptEventFrame(session, eventFrame);
-        if (decrypted is null)
-        {
-            await AuditInvalidEventAndAckAsync(account.UserId, null, session, "aead_event_decrypt_failed", nowUtc, ct)
-                .ConfigureAwait(false);
-            return;
-        }
-
-        (bool authorized, long tgUserId, string? rejectReason) = await VerifySessionIdentityAndAllowlistAsync(
-            account, session, decrypted.RawTelegramInitData, nowUtc, ct).ConfigureAwait(false);
-        if (!authorized)
-        {
-            await AuditInvalidEventAndAckAsync(account.UserId, tgUserId > 0 ? tgUserId : null, session, rejectReason!, nowUtc, ct)
-                .ConfigureAwait(false);
-            return;
-        }
-
-        await DispatchAuthorizedEventByKindAsync(account, session, eventFrame.Seq, decrypted, nowUtc, ct)
-            .ConfigureAwait(false);
-    }
-
-    private Task DispatchAuthorizedEventByKindAsync(
+    [SuppressMessage("Major Code Smell", "S107:Methods should not have too many parameters", Justification = "Validates and resolves collect intake form via single-winner SQLCipher CAS.")]
+    private async Task<(bool Accepted, bool ResumedIntakeJob)> ApplyFormSubmittedAsync(
+        ITelegramBotTransport transport,
         AccountRecord account,
+        PatientProfile patient,
         UiSessionRecord session,
-        int seq,
-        EventFramePlaintextDto decrypted,
-        DateTimeOffset nowUtc,
-        CancellationToken ct) =>
-        decrypted.EventKind switch
-        {
-            "form_submitted" => ApplyFormSubmittedAsync(account, session, seq, decrypted.Delta, nowUtc, ct),
-            "workout_set_updated" => ApplyWorkoutSetUpdatedAsync(account, session, seq, decrypted.Delta, nowUtc, ct),
-            "workout_pain_flagged" => ApplyWorkoutPainFlaggedAsync(account, session, seq, decrypted.Delta, nowUtc, ct),
-            "table_confirmed" => ApplyTableConfirmedAsync(account, session, seq, decrypted.Delta, nowUtc, ct),
-            "table_discarded" => ApplyTableDiscardedAsync(account, session, seq, decrypted.Delta, nowUtc, ct),
-            "checklist_toggled" => ApplyChecklistToggledAsync(account, session, seq, decrypted.Delta, nowUtc, ct),
-            _ => PublishRejectedAckAsync(session, "unknown_event_kind", ct),
-        };
-
-    private async Task ApplyFormSubmittedAsync(
-        AccountRecord account,
-        UiSessionRecord session,
-        int seq,
-        JsonElement delta,
+        MiniAppWebAppDataEnvelopeDto envelope,
+        long chatId,
+        int threadId,
+        TopicPurpose purpose,
+        string locale,
         DateTimeOffset nowUtc,
         CancellationToken ct)
     {
         UiSurfaceSpecDto? spec = JsonSerializer.Deserialize<UiSurfaceSpecDto>(session.SurfaceSpecJson);
-        RawIntakeSubmissionDto? rawSub = delta.Deserialize<RawIntakeSubmissionDto>();
+        RawIntakeSubmissionDto? rawSub = envelope.Payload.Deserialize<RawIntakeSubmissionDto>();
         if (spec is null || rawSub is null)
         {
-            await PublishRejectedAckAsync(session, "invalid_intake_payload", ct).ConfigureAwait(false);
-            return;
+            return (false, false);
         }
 
         DateOnly todayUtc = DateOnly.FromDateTime(nowUtc.UtcDateTime);
         IntakeSubmissionValidationResult validation = IntakeSubmissionValidator.Validate(spec, rawSub, todayUtc);
         if (!validation.IsValid || validation.ValidatedPayload is null)
         {
-            await PublishRejectedAckAsync(session, "intake_validation_failed", ct).ConfigureAwait(false);
-            return;
+            return (false, false);
         }
 
-        string canonicalJson = BuildCanonicalEventPayload("form_submitted", delta);
-        string shaHex = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(canonicalJson)));
         IntakeResolutionResult cas = await _uiSessionRepository.TryResolveIntakeSessionAtomicallyAsync(
             account.UserId,
-            session.PatientId,
+            patient.PatientId,
             session.UiSessionId,
             UiSessionStatus.Completed,
             IntakeSubmissionSourceChannel.MiniAppForm,
             validation.ValidatedPayload,
-            seq,
-            shaHex,
             nowUtc,
-            ct).ConfigureAwait(false);
+            ct,
+            requiredSessionNonce: envelope.SessionNonce,
+            requiredChatId: chatId,
+            requiredPurpose: purpose).ConfigureAwait(false);
 
-        int ackSeq = cas.UpdatedSession?.LastProcessedSeq ?? session.LastProcessedSeq;
-        string statusWire = ToStatusWire(cas.UpdatedSession?.Status ?? session.Status);
-        await _relayClient.PublishAckAsync(
-            session.MailboxId,
-            new RelayMailboxAckRequestDto(ackSeq, statusWire, "ok", ackSeq + 1),
-            ct).ConfigureAwait(false);
+        if (cas.Outcome != IntakeCasOutcome.Won)
+        {
+            return (false, false);
+        }
+
+        _ = await transport.SendTextMessageAsync(
+            chatId,
+            threadId,
+            LocalizeIntakeSavedAck(locale),
+            webAppReplyButton: null,
+            removeReplyKeyboard: true,
+            protectContent: true,
+            ct: ct).ConfigureAwait(false);
+
+        return (true, session.ParentJobId.HasValue);
     }
 
-    private async Task ApplyWorkoutSetUpdatedAsync(
+    [SuppressMessage("Major Code Smell", "S107:Methods should not have too many parameters", Justification = "Validates and logs completed Personal Trainer workout sets via ITrainerPatientScope.")]
+    private async Task<(bool Accepted, bool ResumedIntakeJob)> ApplyWorkoutBatchAsync(
+        ITelegramBotTransport transport,
         AccountRecord account,
+        PatientProfile patient,
         UiSessionRecord session,
-        int seq,
-        JsonElement delta,
+        MiniAppWebAppDataEnvelopeDto envelope,
+        long chatId,
+        int threadId,
+        TopicPurpose purpose,
+        bool finishSession,
+        string locale,
         DateTimeOffset nowUtc,
         CancellationToken ct)
     {
-        if (session.TopicPurpose != TopicPurpose.PersonalTrainer || session.PrimaryKind != UiPrimaryKind.WorkoutSessionTracker)
+        if (purpose != TopicPurpose.PersonalTrainer || session.PrimaryKind != UiPrimaryKind.WorkoutSessionTracker)
         {
-            await PublishRejectedAckAsync(session, "compartment_violation", ct).ConfigureAwait(false);
-            return;
+            return (false, false);
         }
 
-        WorkoutSetEventDeltaDto? setDelta = delta.Deserialize<WorkoutSetEventDeltaDto>();
-        if (setDelta is null || string.IsNullOrWhiteSpace(setDelta.ExerciseCode) || setDelta.SetOrder < 1 || setDelta.ActualReps is < 0 or > 1000)
+        WorkoutBatchSubmissionDeltaDto? batch = envelope.Payload.Deserialize<WorkoutBatchSubmissionDeltaDto>();
+        if (batch is null || !TryBuildLoggedWorkoutInputs(batch.Sets, out List<LoggedWorkoutSetInputDto> loggedSets))
         {
-            await PublishRejectedAckAsync(session, "invalid_workout_set_delta", ct).ConfigureAwait(false);
-            return;
+            return (false, false);
         }
 
-        decimal? loadKg = ParseOptionalDecimal(setDelta.ActualLoadKgText, 0m, 1000m, out bool loadOk);
-        decimal? rpe = ParseOptionalDecimal(setDelta.ActualRpeText, 1m, 10m, out bool rpeOk);
-        if (!loadOk || !rpeOk)
+        UiSessionStatus nextStatus = finishSession ? UiSessionStatus.Completed : UiSessionStatus.Active;
+        string nextStateJson = JsonSerializer.Serialize(new { sets = batch.Sets });
+        (WebAppSessionClaimOutcome claim, _) = await _uiSessionRepository.TryVerifyAndTransitionWebAppSessionAsync(
+            account.UserId, patient.PatientId, session.UiSessionId, envelope.SessionNonce, chatId, purpose, nextStatus, nextStateJson, nowUtc, ct)
+            .ConfigureAwait(false);
+        if (claim != WebAppSessionClaimOutcome.Accepted)
         {
-            await PublishRejectedAckAsync(session, "workout_decimal_out_of_bounds", ct).ConfigureAwait(false);
-            return;
+            return (false, false);
         }
 
-        string canonicalJson = BuildCanonicalEventPayload("workout_set_updated", delta);
-        UiEventApplyResult apply = await _uiSessionRepository.TryApplyContiguousEventAsync(
-            account.UserId,
-            session.PatientId,
-            session.UiSessionId,
-            seq,
-            "workout_set_updated",
-            canonicalJson,
-            cur => ProjectWorkoutSetState(cur, setDelta),
-            nowUtc,
-            ct).ConfigureAwait(false);
-
-        if (apply.Outcome == UiEventSeqOutcome.Applied && setDelta.Completed && apply.SessionStatus != UiSessionStatus.SafetyHeld)
+        decimal totalTonnage = 0m;
+        if (loggedSets.Count > 0)
         {
-            await PersistLoggedWorkoutSetViaTrainerScopeAsync(account, session, setDelta, loadKg, rpe, painFlag: false, null, null, nowUtc, ct)
-                .ConfigureAwait(false);
+            SqliteTrainerPatientScope trainerScope = CreateTrainerScope(account, patient, chatId, threadId);
+            var logReq = new LogWorkoutSessionRequestDto(
+                PerformedAtUtc: nowUtc,
+                RawUserFeedback: $"mini_app_workout:{session.UiSessionId:D}",
+                Sets: loggedSets,
+                RoutineId: session.BoundRoutineId,
+                DurationMinutes: batch.DurationMinutes is int dm ? Math.Clamp(dm, 1, 720) : null,
+                SessionRpe: batch.SessionRpe is int srpe ? Math.Clamp(srpe, 1, 10) : null);
+            _ = await trainerScope.LogWorkoutSessionAsync(logReq, ct).ConfigureAwait(false);
+            totalTonnage = loggedSets.Sum(static s => (s.LoadKg ?? 0m) * s.Reps);
         }
 
-        await PublishApplyResultAckAsync(account, session, apply, ct).ConfigureAwait(false);
+        string ackText = FormatWorkoutBatchAck(locale, loggedSets.Count, totalTonnage, finishSession);
+        _ = await transport.SendTextMessageAsync(
+            chatId, threadId, ackText, webAppReplyButton: null, removeReplyKeyboard: finishSession, protectContent: true, ct: ct)
+            .ConfigureAwait(false);
+        return (true, false);
     }
 
-    private async Task ApplyWorkoutPainFlaggedAsync(
+    [SuppressMessage("Major Code Smell", "S107:Methods should not have too many parameters", Justification = "Processes workout pain/red-flag hold strictly within Personal Trainer compartment.")]
+    private async Task<(bool Accepted, bool ResumedIntakeJob)> ApplyWorkoutPainFlaggedAsync(
+        ITelegramBotTransport transport,
         AccountRecord account,
+        PatientProfile patient,
         UiSessionRecord session,
-        int seq,
-        JsonElement delta,
+        MiniAppWebAppDataEnvelopeDto envelope,
+        long chatId,
+        int threadId,
+        TopicPurpose purpose,
+        string locale,
         DateTimeOffset nowUtc,
         CancellationToken ct)
     {
-        if (session.TopicPurpose != TopicPurpose.PersonalTrainer || session.PrimaryKind != UiPrimaryKind.WorkoutSessionTracker)
+        if (purpose != TopicPurpose.PersonalTrainer || session.PrimaryKind != UiPrimaryKind.WorkoutSessionTracker)
         {
-            await PublishRejectedAckAsync(session, "compartment_violation", ct).ConfigureAwait(false);
-            return;
+            return (false, false);
         }
 
-        WorkoutPainFlagDeltaDto? painDelta = delta.Deserialize<WorkoutPainFlagDeltaDto>();
-        if (painDelta is null || painDelta.PainSeverity0To10 is < 0 or > 10)
+        WorkoutPainFlagDeltaDto? pain = envelope.Payload.Deserialize<WorkoutPainFlagDeltaDto>();
+        if (pain is null || string.IsNullOrWhiteSpace(pain.ExerciseCode) || pain.PainSeverity0To10 is < 0 or > 10)
         {
-            await PublishRejectedAckAsync(session, "invalid_pain_delta", ct).ConfigureAwait(false);
-            return;
+            return (false, false);
         }
 
-        bool hasWarningSymptom = painDelta.WarningSymptoms is { Count: > 0 }
-            || ExertionalRedFlagDetector.Detect(painDelta.LocationNote ?? string.Empty).IsTriggered;
-        bool triggerSafetyHold = painDelta.PainSeverity0To10 >= 4 || hasWarningSymptom;
+        bool hasWarning = pain.WarningSymptoms is { Count: > 0 }
+            || ExertionalRedFlagDetector.Detect(pain.LocationNote ?? string.Empty).IsTriggered;
+        bool triggerHold = pain.PainSeverity0To10 >= 4 || hasWarning;
+        UiSessionStatus nextStatus = triggerHold ? UiSessionStatus.SafetyHeld : UiSessionStatus.Active;
+        string stateJson = JsonSerializer.Serialize(new { safetyHoldTriggered = triggerHold, pain.PainSeverity0To10, pain.ExerciseCode });
 
-        string canonicalJson = BuildCanonicalEventPayload("workout_pain_flagged", delta);
-        UiEventApplyResult apply = await _uiSessionRepository.TryApplyContiguousEventAsync(
-            account.UserId,
-            session.PatientId,
-            session.UiSessionId,
-            seq,
-            "workout_pain_flagged",
-            canonicalJson,
-            cur => ProjectPainFlagState(cur, painDelta, triggerSafetyHold),
-            nowUtc,
-            ct).ConfigureAwait(false);
-
-        if (apply.Outcome == UiEventSeqOutcome.Applied)
+        (WebAppSessionClaimOutcome claim, _) = await _uiSessionRepository.TryVerifyAndTransitionWebAppSessionAsync(
+            account.UserId, patient.PatientId, session.UiSessionId, envelope.SessionNonce, chatId, purpose, nextStatus, stateJson, nowUtc, ct)
+            .ConfigureAwait(false);
+        if (claim != WebAppSessionClaimOutcome.Accepted)
         {
-            var stubSet = new WorkoutSetEventDeltaDto(painDelta.ExerciseCode, Math.Max(1, painDelta.SetOrder), false, 0);
-            await PersistLoggedWorkoutSetViaTrainerScopeAsync(
-                account, session, stubSet, null, null, painFlag: true, painDelta.PainSeverity0To10, painDelta.LocationNote, nowUtc, ct)
-                .ConfigureAwait(false);
-
-            if (triggerSafetyHold)
-            {
-                string stopBanner = SafetyDisclaimers.GetExertionalStopBanner(account.PreferredLanguageTag);
-                _ = await _coordinatorTransport.SendTextMessageAsync(
-                    session.TelegramChatId, session.MessageThreadId, stopBanner, protectContent: true, ct: ct).ConfigureAwait(false);
-            }
+            return (false, false);
         }
 
-        await PublishApplyResultAckAsync(account, session, apply, ct).ConfigureAwait(false);
+        IReadOnlySet<string> names = LlmPromptPiiScrubber.ExtractKnownPatientNames(patient);
+        string? scrubbedLoc = string.IsNullOrWhiteSpace(pain.LocationNote) ? null : _piiScrubber.Scrub(pain.LocationNote, names);
+        var painSet = new LoggedWorkoutSetInputDto(
+            SetOrder: Math.Max(1, pain.SetOrder),
+            ExerciseCode: pain.ExerciseCode.Trim(),
+            ExerciseDisplayName: pain.ExerciseCode.Trim(),
+            MovementPattern: MovementPattern.Core,
+            IsUnilateral: false,
+            Reps: 0,
+            LoadKg: null,
+            DurationSeconds: 1,
+            DistanceMeters: null,
+            Rir: null,
+            Rpe: null,
+            PainFlag: true,
+            PainLocation: scrubbedLoc,
+            PainSeverity: Math.Clamp(Math.Max(1, pain.PainSeverity0To10), 1, 10),
+            PainNotes: null);
+
+        SqliteTrainerPatientScope trainerScope = CreateTrainerScope(account, patient, chatId, threadId);
+        _ = await trainerScope.LogWorkoutSessionAsync(
+            new LogWorkoutSessionRequestDto(nowUtc, $"mini_app_pain:{pain.ExerciseCode}", [painSet], session.BoundRoutineId), ct)
+            .ConfigureAwait(false);
+
+        string notice = triggerHold
+            ? SafetyDisclaimers.GetExertionalStopBanner(locale)
+            : FormatWorkoutBatchAck(locale, 0, 0m, finishSession: false);
+        _ = await transport.SendTextMessageAsync(
+            chatId, threadId, notice, webAppReplyButton: null, removeReplyKeyboard: triggerHold, protectContent: true, ct: ct)
+            .ConfigureAwait(false);
+        return (true, false);
     }
 
-    private async Task ApplyTableConfirmedAsync(
+    [SuppressMessage("Major Code Smell", "S107:Methods should not have too many parameters", Justification = "Validates hard-DOB quarantine and revision before committing HITL table edits.")]
+    private async Task<(bool Accepted, bool ResumedIntakeJob)> ApplyTableConfirmedAsync(
+        ITelegramBotTransport transport,
         AccountRecord account,
+        PatientProfile patient,
         UiSessionRecord session,
-        int seq,
-        JsonElement delta,
+        MiniAppWebAppDataEnvelopeDto envelope,
+        long chatId,
+        int threadId,
+        TopicPurpose purpose,
+        string locale,
         DateTimeOffset nowUtc,
         CancellationToken ct)
     {
-        if (session.TopicPurpose == TopicPurpose.PersonalTrainer
+        if (purpose == TopicPurpose.PersonalTrainer
             || session.PrimaryKind != UiPrimaryKind.EditableTable
             || session.BoundExtractionId is not Guid extractionId)
         {
-            await PublishRejectedAckAsync(session, "compartment_or_binding_violation", ct).ConfigureAwait(false);
-            return;
+            return (false, false);
         }
 
-        TableConfirmEventDeltaDto? confirmDelta = delta.Deserialize<TableConfirmEventDeltaDto>();
-        PatientProfile? patient = await _medicalVault.GetPatientByIdAsync(account.UserId, session.PatientId, ct).ConfigureAwait(false);
-        if (confirmDelta is null || patient is null)
+        TableConfirmEventDeltaDto? confirm = envelope.Payload.Deserialize<TableConfirmEventDeltaDto>();
+        if (confirm is null)
         {
-            await PublishRejectedAckAsync(session, "invalid_table_confirm", ct).ConfigureAwait(false);
-            return;
+            return (false, false);
         }
 
-        SqlitePatientClinicalScope clinicalScope = CreateClinicalScope(account, patient, session);
+        SqlitePatientClinicalScope clinicalScope = CreateClinicalScope(account, patient, chatId, threadId);
         SqliteExtractionStagingRepository stagingRepo = new(_connectionFactory, _timeProvider);
         StandardizationEngine engine = new(TerminologyBundle.Default);
 
-        (bool accepted, string? rejectReason, int committedCount) = await stagingRepo.ConfirmEditedTableRowsAsync(
+        (bool accepted, _, int committedCount) = await stagingRepo.ConfirmEditedTableRowsAsync(
             account.UserId,
             account.VaultKdfSalt,
             clinicalScope,
             patient.PatientId,
             extractionId,
-            confirmDelta.ExpectedRevision,
-            ScrubTableRows(confirmDelta.Rows, patient),
+            confirm.ExpectedRevision,
+            ScrubTableRows(confirm.Rows, patient),
             engine,
             DateOnly.FromDateTime(nowUtc.UtcDateTime),
             ct).ConfigureAwait(false);
 
         if (!accepted)
         {
-            await PublishRejectedAckAsync(session, rejectReason ?? "table_confirm_rejected", ct).ConfigureAwait(false);
-            return;
+            return (false, false);
         }
 
-        string canonicalJson = BuildCanonicalEventPayload("table_confirmed", delta);
-        UiEventApplyResult apply = await _uiSessionRepository.TryApplyContiguousEventAsync(
-            account.UserId,
-            session.PatientId,
-            session.UiSessionId,
-            seq,
-            "table_confirmed",
-            canonicalJson,
-            cur => (JsonSerializer.Serialize(new { committedCount }), UiSessionStatus.Completed, cur.SurfaceRev + 1),
-            nowUtc,
-            ct).ConfigureAwait(false);
+        _ = await _uiSessionRepository.TryVerifyAndTransitionWebAppSessionAsync(
+            account.UserId, patient.PatientId, session.UiSessionId, envelope.SessionNonce, chatId, purpose,
+            UiSessionStatus.Completed, JsonSerializer.Serialize(new { committedCount }), nowUtc, ct)
+            .ConfigureAwait(false);
 
         long allowlistRev = await _controlPlane.GetAllowlistRevisionAsync(ct).ConfigureAwait(false);
         _ = await _jobRepository.EnqueueCoalescedStewardRebuildAsync(
-            account.UserId, patient.PatientId, session.TelegramChatId, allowlistRev, nowUtc, ct).ConfigureAwait(false);
+            account.UserId, patient.PatientId, chatId, allowlistRev, nowUtc, ct).ConfigureAwait(false);
 
-        await PublishApplyResultAckAsync(account, session, apply, ct).ConfigureAwait(false);
+        string ack = FormatTableConfirmedAck(locale, committedCount, patient.DisplayName);
+        _ = await transport.SendTextMessageAsync(
+            chatId, threadId, ack, webAppReplyButton: null, removeReplyKeyboard: true, protectContent: true, ct: ct)
+            .ConfigureAwait(false);
+        return (true, false);
     }
 
-    private async Task ApplyTableDiscardedAsync(
+    [SuppressMessage("Major Code Smell", "S107:Methods should not have too many parameters", Justification = "Discards HITL staged extraction draft and clears reply keyboard.")]
+    private async Task<(bool Accepted, bool ResumedIntakeJob)> ApplyTableDiscardedAsync(
+        ITelegramBotTransport transport,
         AccountRecord account,
+        PatientProfile patient,
         UiSessionRecord session,
-        int seq,
-        JsonElement delta,
+        MiniAppWebAppDataEnvelopeDto envelope,
+        long chatId,
+        int threadId,
+        TopicPurpose purpose,
+        string locale,
         DateTimeOffset nowUtc,
         CancellationToken ct)
     {
-        if (session.TopicPurpose == TopicPurpose.PersonalTrainer || session.BoundExtractionId is not Guid extractionId)
+        if (purpose == TopicPurpose.PersonalTrainer || session.BoundExtractionId is not Guid extractionId)
         {
-            await PublishRejectedAckAsync(session, "compartment_or_binding_violation", ct).ConfigureAwait(false);
-            return;
+            return (false, false);
+        }
+
+        (WebAppSessionClaimOutcome claim, _) = await _uiSessionRepository.TryVerifyAndTransitionWebAppSessionAsync(
+            account.UserId, patient.PatientId, session.UiSessionId, envelope.SessionNonce, chatId, purpose,
+            UiSessionStatus.Cancelled, "{\"discarded\":true}", nowUtc, ct)
+            .ConfigureAwait(false);
+        if (claim != WebAppSessionClaimOutcome.Accepted)
+        {
+            return (false, false);
         }
 
         SqliteExtractionStagingRepository stagingRepo = new(_connectionFactory, _timeProvider);
-        await stagingRepo.DiscardDraftAsync(account.UserId, account.VaultKdfSalt, session.PatientId, extractionId, ct).ConfigureAwait(false);
+        await stagingRepo.DiscardDraftAsync(account.UserId, account.VaultKdfSalt, patient.PatientId, extractionId, ct).ConfigureAwait(false);
 
-        string canonicalJson = BuildCanonicalEventPayload("table_discarded", delta);
-        UiEventApplyResult apply = await _uiSessionRepository.TryApplyContiguousEventAsync(
-            account.UserId,
-            session.PatientId,
-            session.UiSessionId,
-            seq,
-            "table_discarded",
-            canonicalJson,
-            static cur => ("{\"discarded\":true}", UiSessionStatus.Cancelled, cur.SurfaceRev + 1),
-            nowUtc,
-            ct).ConfigureAwait(false);
-
-        await PublishApplyResultAckAsync(account, session, apply, ct).ConfigureAwait(false);
+        string msg = FormatTableDiscardedAck(locale);
+        _ = await transport.SendTextMessageAsync(
+            chatId, threadId, msg, webAppReplyButton: null, removeReplyKeyboard: true, protectContent: true, ct: ct)
+            .ConfigureAwait(false);
+        return (true, false);
     }
 
-    private async Task ApplyChecklistToggledAsync(
-        AccountRecord account,
-        UiSessionRecord session,
-        int seq,
-        JsonElement delta,
-        DateTimeOffset nowUtc,
-        CancellationToken ct)
-    {
-        ChecklistToggleDeltaDto? toggle = delta.Deserialize<ChecklistToggleDeltaDto>();
-        if (toggle is null || string.IsNullOrWhiteSpace(toggle.ItemId))
-        {
-            await PublishRejectedAckAsync(session, "invalid_checklist_delta", ct).ConfigureAwait(false);
-            return;
-        }
-
-        string canonicalJson = BuildCanonicalEventPayload("checklist_toggled", delta);
-        UiEventApplyResult apply = await _uiSessionRepository.TryApplyContiguousEventAsync(
-            account.UserId,
-            session.PatientId,
-            session.UiSessionId,
-            seq,
-            "checklist_toggled",
-            canonicalJson,
-            cur => ProjectChecklistState(cur, toggle),
-            nowUtc,
-            ct).ConfigureAwait(false);
-
-        await PublishApplyResultAckAsync(account, session, apply, ct).ConfigureAwait(false);
-    }
-
-    private async Task PersistLoggedWorkoutSetViaTrainerScopeAsync(
-        AccountRecord account,
-        UiSessionRecord session,
-        WorkoutSetEventDeltaDto setDelta,
-        decimal? loadKg,
-        decimal? rpe,
-        bool painFlag,
-        int? painSeverity,
-        string? painLocation,
-        DateTimeOffset nowUtc,
-        CancellationToken ct)
-    {
-        PatientProfile? patient = await _medicalVault.GetPatientByIdAsync(account.UserId, session.PatientId, ct).ConfigureAwait(false);
-        if (patient is null)
-        {
-            return;
-        }
-
-        var execScope = new TrainerExecutionScope(
-            account.UserId, patient.PatientId, patient.Relationship, session.TelegramChatId,
-            Math.Max(1, session.MessageThreadId), patient.DateOfBirth, patient.SexAtBirth, account.PreferredLanguageTag);
-        SqliteTrainerPatientScope trainerScope = new(execScope, _connectionFactory, _timeProvider);
-
-        IReadOnlySet<string> names = LlmPromptPiiScrubber.ExtractKnownPatientNames(patient);
-        string? scrubbedPainLoc = string.IsNullOrWhiteSpace(painLocation) ? null : _piiScrubber.Scrub(painLocation, names);
-        int safeReps = Math.Max(0, setDelta.ActualReps);
-        var setInput = new LoggedWorkoutSetInputDto(
-            SetOrder: setDelta.SetOrder,
-            ExerciseCode: setDelta.ExerciseCode,
-            ExerciseDisplayName: setDelta.ExerciseCode,
-            MovementPattern: MovementPattern.Core,
-            IsUnilateral: false,
-            Reps: safeReps,
-            LoadKg: loadKg,
-            DurationSeconds: safeReps == 0 ? 1 : null,
-            DistanceMeters: null,
-            Rir: null,
-            Rpe: rpe,
-            PainFlag: painFlag,
-            PainLocation: scrubbedPainLoc,
-            PainSeverity: painFlag ? Math.Clamp(painSeverity ?? 4, 1, 10) : null,
-            PainNotes: null);
-
-        var logReq = new LogWorkoutSessionRequestDto(
-            PerformedAtUtc: nowUtc,
-            RawUserFeedback: $"mini_app:{setDelta.ExerciseCode}#{setDelta.SetOrder}",
-            Sets: [setInput],
-            RoutineId: session.BoundRoutineId);
-        _ = await trainerScope.LogWorkoutSessionAsync(logReq, ct).ConfigureAwait(false);
-    }
-
-    private SqlitePatientClinicalScope CreateClinicalScope(
+    [SuppressMessage("Major Code Smell", "S107:Methods should not have too many parameters", Justification = "Persists completed checklist items and clears reply keyboard.")]
+    private async Task<(bool Accepted, bool ResumedIntakeJob)> ApplyChecklistCompletedAsync(
+        ITelegramBotTransport transport,
         AccountRecord account,
         PatientProfile patient,
-        UiSessionRecord session)
+        UiSessionRecord session,
+        MiniAppWebAppDataEnvelopeDto envelope,
+        long chatId,
+        int threadId,
+        TopicPurpose purpose,
+        string locale,
+        DateTimeOffset nowUtc,
+        CancellationToken ct)
+    {
+        ChecklistToggleDeltaDto? checklist = envelope.Payload.Deserialize<ChecklistToggleDeltaDto>();
+        if (checklist is null)
+        {
+            return (false, false);
+        }
+
+        string stateJson = JsonSerializer.Serialize(new { completedItemIds = checklist.CompletedItemIds ?? [] });
+        (WebAppSessionClaimOutcome claim, _) = await _uiSessionRepository.TryVerifyAndTransitionWebAppSessionAsync(
+            account.UserId, patient.PatientId, session.UiSessionId, envelope.SessionNonce, chatId, purpose,
+            UiSessionStatus.Completed, stateJson, nowUtc, ct)
+            .ConfigureAwait(false);
+        if (claim != WebAppSessionClaimOutcome.Accepted)
+        {
+            return (false, false);
+        }
+
+        string ack = FormatChecklistAck(locale, (checklist.CompletedItemIds ?? []).Count);
+        _ = await transport.SendTextMessageAsync(
+            chatId, threadId, ack, webAppReplyButton: null, removeReplyKeyboard: true, protectContent: true, ct: ct)
+            .ConfigureAwait(false);
+        return (true, false);
+    }
+
+    private static bool TryBuildLoggedWorkoutInputs(
+        IReadOnlyList<WorkoutSetEventDeltaDto>? rawSets,
+        out List<LoggedWorkoutSetInputDto> logged)
+    {
+        logged = [];
+        if (rawSets is null || rawSets.Count > 64)
+        {
+            return false;
+        }
+
+        int order = 1;
+        foreach (WorkoutSetEventDeltaDto item in rawSets)
+        {
+            if (string.IsNullOrWhiteSpace(item.ExerciseCode) || item.SetOrder < 1 || item.ActualReps is < 0 or > 1000)
+            {
+                return false;
+            }
+
+            decimal? loadKg = ParseOptionalDecimal(item.ActualLoadKgText, 0m, 1000m, out bool loadOk);
+            decimal? rpe = ParseOptionalDecimal(item.ActualRpeText, 1m, 10m, out bool rpeOk);
+            if (!loadOk || !rpeOk)
+            {
+                return false;
+            }
+
+            if (!item.Completed || item.ActualReps <= 0)
+            {
+                continue;
+            }
+
+            logged.Add(new LoggedWorkoutSetInputDto(
+                SetOrder: order++,
+                ExerciseCode: item.ExerciseCode.Trim(),
+                ExerciseDisplayName: item.ExerciseCode.Trim(),
+                MovementPattern: MovementPattern.Core,
+                IsUnilateral: false,
+                Reps: item.ActualReps,
+                LoadKg: loadKg,
+                DurationSeconds: null,
+                DistanceMeters: null,
+                Rir: null,
+                Rpe: rpe));
+        }
+
+        return true;
+    }
+
+    private SqliteTrainerPatientScope CreateTrainerScope(AccountRecord account, PatientProfile patient, long chatId, int threadId)
+    {
+        var execScope = new TrainerExecutionScope(
+            account.UserId, patient.PatientId, patient.Relationship, chatId,
+            Math.Max(1, threadId), patient.DateOfBirth, patient.SexAtBirth, account.PreferredLanguageTag);
+        return new SqliteTrainerPatientScope(execScope, _connectionFactory, _timeProvider);
+    }
+
+    private SqlitePatientClinicalScope CreateClinicalScope(AccountRecord account, PatientProfile patient, long chatId, int threadId)
     {
         var exec = new PatientExecutionScope(
-            account.UserId, patient.PatientId, patient.Relationship, session.TelegramChatId,
-            session.MessageThreadId, patient.DateOfBirth, patient.SexAtBirth,
+            account.UserId, patient.PatientId, patient.Relationship, chatId,
+            threadId, patient.DateOfBirth, patient.SexAtBirth,
             account.PreferredLanguageTag, patient.IsDemographicsConfirmed);
         return new SqlitePatientClinicalScope(exec, _connectionFactory, _timeProvider);
     }
@@ -427,107 +421,6 @@ internal sealed partial class MiniAppSessionReducer
             })
             .ToList();
     }
-
-    private async Task PublishApplyResultAckAsync(
-        AccountRecord account,
-        UiSessionRecord session,
-        UiEventApplyResult apply,
-        CancellationToken ct)
-    {
-        string outcome = apply.Outcome switch
-        {
-            UiEventSeqOutcome.Applied or UiEventSeqOutcome.DuplicateRetry => "ok",
-            UiEventSeqOutcome.GapDetected => "gap_detected",
-            UiEventSeqOutcome.ConflictNeedsResync => "conflict_needs_resync",
-            _ => "rejected",
-        };
-
-        SurfaceFrameDto? resyncFrame = null;
-        if (apply.Outcome == UiEventSeqOutcome.ConflictNeedsResync)
-        {
-            resyncFrame = await TryBuildResyncSurfaceFrameAsync(account, session, apply, ct).ConfigureAwait(false);
-        }
-
-        await _relayClient.PublishAckAsync(
-            session.MailboxId,
-            new RelayMailboxAckRequestDto(
-                DurableAckSeq: apply.DurableAckSeq,
-                Status: ToStatusWire(apply.SessionStatus),
-                Outcome: outcome,
-                ExpectedSeq: apply.ExpectedSeq,
-                ResyncSurfaceFrame: resyncFrame),
-            ct).ConfigureAwait(false);
-    }
-
-    private async Task<SurfaceFrameDto?> TryBuildResyncSurfaceFrameAsync(
-        AccountRecord account,
-        UiSessionRecord session,
-        UiEventApplyResult apply,
-        CancellationToken ct)
-    {
-        if (!_latestLaunchNonceByMailbox.TryGetValue(session.MailboxId, out string? launchNonce))
-        {
-            return null;
-        }
-
-        PatientProfile? patient = await _medicalVault.GetPatientByIdAsync(account.UserId, session.PatientId, ct).ConfigureAwait(false);
-        UiSurfaceSpecDto? spec = JsonSerializer.Deserialize<UiSurfaceSpecDto>(session.SurfaceSpecJson);
-        if (patient is null || spec is null)
-        {
-            return null;
-        }
-
-        PatientHeaderBadgeDto badge = PatientHeaderBadgeFactory.Create(
-            patient, patient.GetCurrentAge(_timeProvider), session.TopicPurpose, account.PreferredLanguageTag);
-        var env = new UiSurfaceEnvelopeDto(
-            session.UiSessionId, badge, spec, apply.CurrentStateJson, apply.DurableAckSeq, apply.SessionStatus);
-        return E2eeMiniAppCryptoCodec.EncryptSurfaceFrame(
-            session.MailboxId, session.BootKeyB64, launchNonce, session.SurfaceRev + 1, env);
-    }
-
-    private static (string NextStateJson, UiSessionStatus NextStatus, int NextSurfaceRev) ProjectWorkoutSetState(
-        UiSessionRecord current,
-        WorkoutSetEventDeltaDto delta)
-    {
-        if (current.Status == UiSessionStatus.SafetyHeld)
-        {
-            return (current.CurrentStateJson, UiSessionStatus.SafetyHeld, current.SurfaceRev);
-        }
-
-        JsonObject root = ParseJsonObjectOrEmpty(current.CurrentStateJson);
-        JsonObject setsObj = root["sets"] as JsonObject ?? new JsonObject();
-        string key = string.Create(CultureInfo.InvariantCulture, $"{delta.ExerciseCode}:{delta.SetOrder}");
-        setsObj[key] = JsonSerializer.SerializeToNode(delta);
-        root["sets"] = setsObj;
-        return (root.ToJsonString(), current.Status, current.SurfaceRev + 1);
-    }
-
-    private static (string NextStateJson, UiSessionStatus NextStatus, int NextSurfaceRev) ProjectPainFlagState(
-        UiSessionRecord current,
-        WorkoutPainFlagDeltaDto delta,
-        bool safetyHold)
-    {
-        JsonObject root = ParseJsonObjectOrEmpty(current.CurrentStateJson);
-        root["safetyHoldTriggered"] = safetyHold;
-        root["latestPainSeverity"] = delta.PainSeverity0To10;
-        root["latestPainExercise"] = delta.ExerciseCode;
-        UiSessionStatus nextStatus = safetyHold ? UiSessionStatus.SafetyHeld : current.Status;
-        return (root.ToJsonString(), nextStatus, current.SurfaceRev + 1);
-    }
-
-    private static (string NextStateJson, UiSessionStatus NextStatus, int NextSurfaceRev) ProjectChecklistState(
-        UiSessionRecord current,
-        ChecklistToggleDeltaDto toggle)
-    {
-        JsonObject root = ParseJsonObjectOrEmpty(current.CurrentStateJson);
-        JsonObject items = root["items"] as JsonObject ?? new JsonObject();
-        items[toggle.ItemId] = toggle.Completed;
-        root["items"] = items;
-        return (root.ToJsonString(), current.Status, current.SurfaceRev + 1);
-    }
-
-    private static JsonObject ParseJsonObjectOrEmpty(string json) =>
-        JsonNode.Parse(string.IsNullOrWhiteSpace(json) ? "{}" : json) as JsonObject ?? new JsonObject();
 
     private static decimal? ParseOptionalDecimal(string? raw, decimal min, decimal max, out bool valid)
     {
@@ -548,60 +441,41 @@ internal sealed partial class MiniAppSessionReducer
         return parsed;
     }
 
-    private static EventFramePlaintextDto? TryDecryptEventFrame(UiSessionRecord session, EventFrameDto frame)
+    private static string FormatWorkoutBatchAck(string locale, int setCount, decimal tonnageKg, bool finishSession)
     {
-        try
+        string tonnageStr = tonnageKg.ToString("F1", CultureInfo.InvariantCulture);
+        string statusEn = finishSession ? "Workout completed" : "Workout progress saved";
+        string statusRu = finishSession ? "Тренировка завершена" : "Прогресс сохранён";
+        string statusCs = finishSession ? "Trénink dokončen" : "Postup uložen";
+        return LanguageMirroringService.NormalizeLocale(locale) switch
         {
-            return E2eeMiniAppCryptoCodec.DecryptEventFrame(session.MailboxId, session.BootKeyB64, frame);
-        }
-        catch (Exception ex) when (ex is CryptographicException or ArgumentException or FormatException)
-        {
-            return null;
-        }
+            LanguageMirroringService.RussianLocale => string.Create(CultureInfo.InvariantCulture, $"{statusRu}: записано подходов — {setCount}, тоннаж — {tonnageStr} кг."),
+            LanguageMirroringService.CzechLocale => string.Create(CultureInfo.InvariantCulture, $"{statusCs}: uloženo sérií — {setCount}, tonáž — {tonnageStr} kg."),
+            _ => string.Create(CultureInfo.InvariantCulture, $"{statusEn}: {setCount} set(s) logged, session tonnage {tonnageStr} kg."),
+        };
     }
 
-    private async Task AuditInvalidEventAndAckAsync(
-        Guid userId,
-        long? tgUserId,
-        UiSessionRecord session,
-        string reason,
-        DateTimeOffset nowUtc,
-        CancellationToken ct)
-    {
-        _ = await _controlPlane.AppendSecurityAuditEventAsync(
-            new NewSecurityAuditEvent(
-                OccurredAtUtc: nowUtc,
-                EventType: SecurityAuditEventType.UnauthorizedUpdateDropped,
-                Outcome: SecurityAuditOutcome.Denied,
-                ActorKind: SecurityAuditActorKind.TelegramUser,
-                UserId: userId,
-                TelegramUserId: tgUserId,
-                TelegramChatId: session.TelegramChatId,
-                MessageThreadId: session.MessageThreadId,
-                DetailsJson: JsonSerializer.Serialize(new { surface = "mini_app_event", reason })),
-            ct).ConfigureAwait(false);
-        await PublishRejectedAckAsync(session, reason, ct).ConfigureAwait(false);
-    }
-
-    private Task PublishRejectedAckAsync(UiSessionRecord session, string outcomeReason, CancellationToken ct) =>
-        _relayClient.PublishAckAsync(
-            session.MailboxId,
-            new RelayMailboxAckRequestDto(session.LastProcessedSeq, ToStatusWire(session.Status), $"rejected:{outcomeReason}", session.LastProcessedSeq + 1),
-            ct);
-
-    private static string BuildCanonicalEventPayload(string eventKind, JsonElement delta) =>
-        $"{eventKind}|{delta.GetRawText()}";
-
-    private static string ToStatusWire(UiSessionStatus status) =>
-        status switch
+    private static string FormatTableConfirmedAck(string locale, int count, string name) =>
+        LanguageMirroringService.NormalizeLocale(locale) switch
         {
-            UiSessionStatus.AwaitingSubmission => "awaiting_submission",
-            UiSessionStatus.Active => "active",
-            UiSessionStatus.SafetyHeld => "safety_held",
-            UiSessionStatus.Completed => "completed",
-            UiSessionStatus.SupersededByChat => "superseded_by_chat",
-            UiSessionStatus.Cancelled => "cancelled",
-            UiSessionStatus.Expired => "expired",
-            _ => "revoked",
+            LanguageMirroringService.RussianLocale => string.Create(CultureInfo.InvariantCulture, $"Сохранено {count} стандартизированных показателей в карту профиля {name}."),
+            LanguageMirroringService.CzechLocale => string.Create(CultureInfo.InvariantCulture, $"Uloženo {count} standardizovaných záznamů do karty pacienta {name}."),
+            _ => string.Create(CultureInfo.InvariantCulture, $"Committed {count} standardized observation(s) to {name}'s medical record."),
+        };
+
+    private static string FormatTableDiscardedAck(string locale) =>
+        LanguageMirroringService.NormalizeLocale(locale) switch
+        {
+            LanguageMirroringService.RussianLocale => "Черновик таблицы отклонён без изменений медкарты.",
+            LanguageMirroringService.CzechLocale => "Návrh tabulky byl zahozen bez úpravy záznamu.",
+            _ => "Table draft discarded without modifying the medical record.",
+        };
+
+    private static string FormatChecklistAck(string locale, int count) =>
+        LanguageMirroringService.NormalizeLocale(locale) switch
+        {
+            LanguageMirroringService.RussianLocale => string.Create(CultureInfo.InvariantCulture, $"План обновлён: отмечено пунктов — {count}."),
+            LanguageMirroringService.CzechLocale => string.Create(CultureInfo.InvariantCulture, $"Plán aktualizován: splněno položek — {count}."),
+            _ => string.Create(CultureInfo.InvariantCulture, $"Checklist updated: {count} item(s) marked complete."),
         };
 }

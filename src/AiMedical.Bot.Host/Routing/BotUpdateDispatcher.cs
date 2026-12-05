@@ -3,7 +3,7 @@ using System.Diagnostics.CodeAnalysis;
 using System.Text.RegularExpressions;
 using AiMedical.Bot.Host.Configuration;
 using AiMedical.Bot.Host.Jobs;
-using AiMedical.Bot.Host.MiniApp.Relay;
+using AiMedical.Bot.Host.MiniApp.Reducers;
 using AiMedical.Bot.Host.Observability;
 using AiMedical.Bot.Host.Transport;
 using AiMedical.Domain.Clinical;
@@ -59,7 +59,7 @@ internal sealed partial class BotUpdateDispatcher : IBotUpdateDispatcher, IDispo
     private readonly DeterministicPdfExtractor _pdfExtractor;
     private readonly SqliteBackgroundJobRepository _jobRepository;
     private readonly SqliteUiSessionRepository _uiSessionRepository;
-    private readonly RelayLongPollingBackgroundService? _miniAppRelayService;
+    private readonly MiniAppSessionReducer _miniAppReducer;
     private readonly MiniAppOptions _miniAppOptions;
 
     private ITelegramBotTransport ActiveTransport => _activeTransportOverride.Value ?? _transport;
@@ -81,8 +81,7 @@ internal sealed partial class BotUpdateDispatcher : IBotUpdateDispatcher, IDispo
     /// <param name="languageMirroring">Optional locale detector and mirroring service.</param>
     /// <param name="secretRedactor">Optional secret redactor.</param>
     /// <param name="logger">Optional PHI-safe logger.</param>
-    /// <param name="miniAppRelayService">Optional outbound Mini App relay worker.</param>
-    /// <param name="miniAppOptions">Optional Mini App configuration.</param>
+    /// <param name="miniAppOptions">Optional static Mini App configuration.</param>
     [SuppressMessage("Major Code Smell", "S107:Methods should not have too many parameters", Justification = "Composition-root dispatcher binding transport, repositories, orchestrators, and optional deterministic chart/ontology ports.")]
     public BotUpdateDispatcher(
         ITelegramBotTransport transport,
@@ -99,7 +98,6 @@ internal sealed partial class BotUpdateDispatcher : IBotUpdateDispatcher, IDispo
         LanguageMirroringService? languageMirroring = null,
         BotSecretRedactor? secretRedactor = null,
         ILogger<BotUpdateDispatcher>? logger = null,
-        RelayLongPollingBackgroundService? miniAppRelayService = null,
         IOptions<MiniAppOptions>? miniAppOptions = null)
     {
         ArgumentNullException.ThrowIfNull(transport);
@@ -129,7 +127,13 @@ internal sealed partial class BotUpdateDispatcher : IBotUpdateDispatcher, IDispo
         _pdfExtractor = new DeterministicPdfExtractor(_catalog, _timeProvider);
         _jobRepository = new SqliteBackgroundJobRepository(_connectionFactory, _controlPlane, _timeProvider);
         _uiSessionRepository = new SqliteUiSessionRepository(_connectionFactory, _controlPlane, _timeProvider);
-        _miniAppRelayService = miniAppRelayService;
+        _miniAppReducer = new MiniAppSessionReducer(
+            _controlPlane,
+            _uiSessionRepository,
+            _jobRepository,
+            _connectionFactory,
+            new AiMedical.Harness.Security.LlmPromptPiiScrubber(),
+            _timeProvider);
         _miniAppOptions = miniAppOptions?.Value ?? new MiniAppOptions();
     }
 
@@ -339,6 +343,11 @@ internal sealed partial class BotUpdateDispatcher : IBotUpdateDispatcher, IDispo
         if (update.DocumentAttachment is not null)
         {
             return "document";
+        }
+
+        if (update.WebAppDataJson is not null)
+        {
+            return "web_app_data";
         }
 
         return "message";
@@ -680,6 +689,14 @@ internal sealed partial class BotUpdateDispatcher : IBotUpdateDispatcher, IDispo
         if (activePatient is null)
         {
             await HandleUnmappedTopicAsync(update, account, detectedLocale, nowUtc, ct).ConfigureAwait(false);
+            return;
+        }
+
+        if (update.WebAppDataJson is not null)
+        {
+            await HandleInboundWebAppDataAsync(
+                update, senderUserId, account, activePatient, activeRoute.TopicPurpose, detectedLocale, nowUtc, ct)
+                .ConfigureAwait(false);
             return;
         }
 

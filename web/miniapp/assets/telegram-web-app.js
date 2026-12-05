@@ -141,6 +141,14 @@
     expand: function expand() {
       postBridgeEvent("web_app_expand", {});
     },
+    sendData: function sendData(data) {
+      const str = String(data || "");
+      if (str.length === 0 || str.length > 4096) {
+        throw new Error("WebApp.sendData payload must be 1..4096 characters.");
+      }
+      webApp.__lastSentData = str;
+      postBridgeEvent("web_app_data_send", { data: str });
+    },
     close: function close() {
       postBridgeEvent("web_app_close", {});
     }

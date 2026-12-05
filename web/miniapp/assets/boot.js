@@ -1,17 +1,15 @@
-(function initAiMedBootScrubber(globalObj) {
+(function initAiMedStaticFragmentScrubber(globalObj) {
   "use strict";
 
   let consumed = false;
-  let mailboxId = null;
-  let bootKeyB64 = null;
+  let fragmentPayload = null;
 
-  function scrubFragmentKeys(rawHash, pathname, search) {
+  function scrubStaticFragment(rawHash, pathname, search) {
     const cleanHash = typeof rawHash === "string" && rawHash.startsWith("#")
       ? rawHash.slice(1)
       : (rawHash || "");
 
-    let extractedM = null;
-    let extractedK = null;
+    let extractedP = null;
     const preservedParts = [];
 
     if (cleanHash.length > 0) {
@@ -31,17 +29,11 @@
           decodedKey = rawKey;
         }
 
-        if (decodedKey === "m") {
+        if (decodedKey === "p") {
           try {
-            extractedM = decodeURIComponent(rawVal);
+            extractedP = decodeURIComponent(rawVal);
           } catch {
-            extractedM = rawVal;
-          }
-        } else if (decodedKey === "k") {
-          try {
-            extractedK = decodeURIComponent(rawVal);
-          } catch {
-            extractedK = rawVal;
+            extractedP = rawVal;
           }
         } else {
           preservedParts.push(segment);
@@ -49,28 +41,22 @@
       }
     }
 
-    if (!extractedM && typeof pathname === "string" && pathname.startsWith("/s/")) {
-      extractedM = pathname.slice(3).split("/")[0] || null;
-    }
-
     const remainingHash = preservedParts.join("&");
     const rewrittenUrl = (pathname || "/") + (search || "") + (remainingHash ? "#" + remainingHash : "");
     return {
-      m: extractedM,
-      k: extractedK,
+      p: extractedP,
       remainingHash: remainingHash,
       rewrittenUrl: rewrittenUrl
     };
   }
 
   if (globalObj && globalObj.location) {
-    const result = scrubFragmentKeys(
+    const result = scrubStaticFragment(
       globalObj.location.hash,
       globalObj.location.pathname,
       globalObj.location.search
     );
-    mailboxId = result.m;
-    bootKeyB64 = result.k;
+    fragmentPayload = result.p;
 
     if (globalObj.history && typeof globalObj.history.replaceState === "function") {
       globalObj.history.replaceState(null, "", result.rewrittenUrl);
@@ -79,19 +65,18 @@
     }
   }
 
-  Object.defineProperty(globalObj, "__aimedConsumeBootCredentials", {
+  Object.defineProperty(globalObj, "__aimedConsumeFragmentPayload", {
     configurable: false,
     enumerable: false,
     writable: false,
-    value: function consumeBootCredentialsOnce() {
+    value: function consumeFragmentPayloadOnce() {
       if (consumed) {
-        return { m: null, k: null };
+        return null;
       }
       consumed = true;
-      const snapshot = { m: mailboxId, k: bootKeyB64 };
-      mailboxId = null;
-      bootKeyB64 = null;
-      return snapshot;
+      const val = fragmentPayload;
+      fragmentPayload = null;
+      return val;
     }
   });
 
@@ -99,6 +84,6 @@
     configurable: false,
     enumerable: false,
     writable: false,
-    value: scrubFragmentKeys
+    value: scrubStaticFragment
   });
 })(typeof globalThis !== "undefined" ? globalThis : window);

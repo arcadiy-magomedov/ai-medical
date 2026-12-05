@@ -1,6 +1,7 @@
 using System.Diagnostics.CodeAnalysis;
 using System.Text.Json;
 using AiMedical.Bot.Host.Jobs;
+using AiMedical.Bot.Host.Transport;
 using AiMedical.Domain.Clinical;
 using AiMedical.Domain.ControlPlane;
 using AiMedical.Domain.Jobs;
@@ -436,14 +437,23 @@ internal sealed partial class BotUpdateDispatcher
             await draft.StreamVerifiedPreviewAsync(payload.FormattedMarkdown, ct).ConfigureAwait(false);
         }
 
-        IReadOnlyList<IReadOnlyList<AiMedical.Bot.Host.Transport.BotInlineButton>>? outboxKeyboard = BuildOptionalOutboxWebAppKeyboard(payload);
-        int sentMessageId = await ActiveTransport.SendRichMessageAsync(
-            stagedJob.TelegramChatId,
-            stagedJob.MessageThreadId,
-            payload.FormattedMarkdown,
-            inlineKeyboard: outboxKeyboard,
-            protectContent: payload.ProtectContent,
-            ct: ct).ConfigureAwait(false);
+        BotWebAppKeyboardButton? outboxWebAppBtn = BuildOptionalOutboxWebAppButton(payload);
+        int sentMessageId = outboxWebAppBtn is not null
+            ? await ActiveTransport.SendRichMessageAsync(
+                stagedJob.TelegramChatId,
+                stagedJob.MessageThreadId,
+                payload.FormattedMarkdown,
+                webAppReplyButton: outboxWebAppBtn,
+                removeReplyKeyboard: false,
+                protectContent: payload.ProtectContent,
+                ct: ct).ConfigureAwait(false)
+            : await ActiveTransport.SendRichMessageAsync(
+                stagedJob.TelegramChatId,
+                stagedJob.MessageThreadId,
+                payload.FormattedMarkdown,
+                inlineKeyboard: null,
+                protectContent: payload.ProtectContent,
+                ct: ct).ConfigureAwait(false);
 
         if (payload.AttachedUiSessionId is Guid attachedUiSessionId)
         {

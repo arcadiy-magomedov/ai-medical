@@ -33,7 +33,7 @@ internal sealed partial class BotUpdateDispatcher
 
         string cardText = FormatHitlCardBody(activePatient.DisplayName, draft, locale);
         string extStr = draft.ExtractionId.ToString("D");
-        List<IReadOnlyList<BotInlineButton>> rows =
+        IReadOnlyList<IReadOnlyList<BotInlineButton>> rows =
         [
             [
                 new BotInlineButton(LocalizeHitlConfirmButton(locale), $"hitl:ok:{extStr}"),
@@ -41,15 +41,13 @@ internal sealed partial class BotUpdateDispatcher
             ],
         ];
 
-        BotInlineButton? tableMiniAppBtn = await TryProvisionHitlTableMiniAppButtonAsync(
-            account, activePatient, chatId, threadId, draft, locale, ct).ConfigureAwait(false);
-        if (tableMiniAppBtn is not null)
-        {
-            rows.Insert(0, [tableMiniAppBtn]);
-        }
-
-        return await _transport.SendTextMessageAsync(chatId, threadId, cardText, inlineKeyboard: rows, protectContent: true, ct: ct)
+        int cardMessageId = await _transport.SendTextMessageAsync(chatId, threadId, cardText, inlineKeyboard: rows, protectContent: true, ct: ct)
             .ConfigureAwait(false);
+
+        await MaybeSendHitlTableMiniAppReplyKeyboardAsync(
+            account, activePatient, chatId, threadId, draft, locale, _timeProvider.GetUtcNow(), ct).ConfigureAwait(false);
+
+        return cardMessageId;
     }
 
     private async Task HandleHitlExtractionCallbackAsync(

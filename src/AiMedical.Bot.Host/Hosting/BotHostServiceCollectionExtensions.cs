@@ -1,7 +1,6 @@
 using AiMedical.Bot.Host.Configuration;
 using AiMedical.Bot.Host.Jobs;
 using AiMedical.Bot.Host.MiniApp.Reducers;
-using AiMedical.Bot.Host.MiniApp.Relay;
 using AiMedical.Bot.Host.Observability;
 using AiMedical.Bot.Host.Routing;
 using AiMedical.Bot.Host.Transport;
@@ -90,15 +89,14 @@ internal static class BotHostServiceCollectionExtensions
                 Environment.GetEnvironmentVariable("COPILOT_GITHUB_TOKEN"),
                 Environment.GetEnvironmentVariable("GH_TOKEN"),
                 Environment.GetEnvironmentVariable("GITHUB_TOKEN"),
-            ],
-            effectiveMiniApp);
+            ]);
         services.TryAddSingleton(redactor);
         services.UseRedactingLoggerProviders();
 
         RegisterStorageServices(services, hostOptions);
         RegisterHarnessAndGroundingServices(services, hostOptions, inferenceOptions);
         RegisterTelegramTransportAndWorker(services);
-        RegisterMiniAppRelayServices(services);
+        services.TryAddSingleton<MiniAppSessionReducer>();
 
         return services;
     }
@@ -305,20 +303,6 @@ internal static class BotHostServiceCollectionExtensions
         services.AddHostedService<DurableJobRecoveryService>();
     }
 
-    private static void RegisterMiniAppRelayServices(IServiceCollection services)
-    {
-        services.TryAddSingleton<RelayHttpClientHolder>(_ =>
-            new RelayHttpClientHolder(CreateHardenedOutboundHttpClient(TimeSpan.FromSeconds(60))));
-        services.TryAddSingleton<IMiniAppRelayClient>(sp =>
-            new HttpMiniAppRelayClient(
-                sp.GetRequiredService<RelayHttpClientHolder>().Client,
-                sp.GetRequiredService<IOptions<MiniAppOptions>>(),
-                sp.GetRequiredService<BotSecretRedactor>()));
-        services.TryAddSingleton<MiniAppSessionReducer>();
-        services.TryAddSingleton<RelayLongPollingBackgroundService>();
-        services.AddHostedService(sp => sp.GetRequiredService<RelayLongPollingBackgroundService>());
-    }
-
     internal static HttpClient CreateHardenedOutboundHttpClient(TimeSpan timeout)
     {
         SocketsHttpHandler? handler = new();
@@ -355,13 +339,6 @@ internal static class BotHostServiceCollectionExtensions
     }
 
     private sealed class GroundingHttpClientHolder(HttpClient client) : IDisposable
-    {
-        public HttpClient Client { get; } = client;
-
-        public void Dispose() => Client.Dispose();
-    }
-
-    private sealed class RelayHttpClientHolder(HttpClient client) : IDisposable
     {
         public HttpClient Client { get; } = client;
 

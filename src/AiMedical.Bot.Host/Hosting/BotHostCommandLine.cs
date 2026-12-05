@@ -96,8 +96,7 @@ internal static partial class BotHostCommandLine
                 GetEnv(env, "COPILOT_GITHUB_TOKEN"),
                 GetEnv(env, "GH_TOKEN"),
                 GetEnv(env, "GITHUB_TOKEN"),
-            ],
-            miniAppOptions);
+            ]);
 
         (RootCommand rootCommand, Func<int> readHostExitCode) = CreateRootCommand(
             env,
@@ -414,19 +413,13 @@ internal static partial class BotHostCommandLine
         ICollection<string> errors = bindingErrors ?? sink;
 
         bool enabled = TryParseStrictBoolean(GetEnv(env, "AIMED__MINIAPP__ENABLED"), "AIMED__MINIAPP__ENABLED", fallback: false, errors);
-        bool allowLoopback = TryParseStrictBoolean(GetEnv(env, "AIMED__MINIAPP__ALLOWLOOPBACKHTTP"), "AIMED__MINIAPP__ALLOWLOOPBACKHTTP", fallback: false, errors);
         int ttlMinutes = ParseOptionalInt(GetEnv(env, "AIMED__MINIAPP__SESSIONTTLMINUTES"), "AIMED__MINIAPP__SESSIONTTLMINUTES", 1440, errors);
-        int pollWait = ParseOptionalInt(GetEnv(env, "AIMED__MINIAPP__POLLWAITSECONDS"), "AIMED__MINIAPP__POLLWAITSECONDS", 25, errors);
 
         return new MiniAppOptions
         {
             Enabled = enabled,
             PublicBaseUrl = NullIfBlank(GetEnv(env, "AIMED__MINIAPP__PUBLICBASEURL")),
-            RelayBaseUrl = NullIfBlank(GetEnv(env, "AIMED__MINIAPP__RELAYBASEURL")),
-            HostPublishToken = NullIfBlank(GetEnv(env, "AIMED__MINIAPP__HOSTPUBLISHTOKEN")),
             SessionTtlMinutes = ttlMinutes,
-            PollWaitSeconds = pollWait,
-            AllowLoopbackHttp = allowLoopback,
         };
     }
 

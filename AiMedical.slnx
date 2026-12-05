@@ -17,7 +17,6 @@
     <Project Path="src/AiMedical.Storage/AiMedical.Storage.csproj" />
     <Project Path="src/AiMedical.Harness/AiMedical.Harness.csproj" />
     <Project Path="src/AiMedical.Bot.Host/AiMedical.Bot.Host.csproj" />
-    <Project Path="src/AiMedical.MiniApp.Relay/AiMedical.MiniApp.Relay.csproj" />
     <Project Path="src/AiMedical.Cli/AiMedical.Cli.csproj" />
   </Folder>
   <Folder Name="/tests/">
