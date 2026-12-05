@@ -1132,6 +1132,152 @@ public sealed class TelegramBotEndToEndEvaluationTests : IDisposable
         EmojiToneGuard.AssertAllTransportOutputsEmojiFree(graph.Transport);
     }
 
+    [Fact]
+    public async Task Dispatcher_PersistsActiveUserLanguageOnTextTurn_AndMirrorsSubsequentCaptionlessPdfAndPhotoUploads_Async()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string vaultDir = _workspace.CreateChildDirectory("persisted-lang-captionless-uploads");
+        using var keyManager = new VaultKeyManager(vaultDir);
+        var factory = new SqlCipherConnectionFactory(keyManager);
+        await ControlPlaneSchemaMigrator.MigrateAsync(factory, _workspace.Clock, ct).ConfigureAwait(true);
+
+        using var graph = new DisposableHostGraph(keyManager, factory, _workspace.Clock);
+        (Guid userId, int clinicalThreadId) = await OnboardEnglishTelegramClientUserAsync(graph, chatId: 7901L, ct).ConfigureAwait(true);
+        Assert.Equal("en", (await graph.ControlRepo.GetAccountByIdAsync(userId, ct).ConfigureAwait(true))?.PreferredLanguageTag);
+
+        // 1. User speaks German (despite Telegram client still sending SenderLanguageCode="en") -> persists "de"
+        await graph.Dispatcher.DispatchUpdateAsync(
+            new BotInboundUpdate(2, 7901L, true, 7901L, clinicalThreadId, "Hallo, bitte prüfe meine Nierenwerte", SenderLanguageCode: "en"),
+            ct).ConfigureAwait(true);
+        Assert.Equal("de", (await graph.ControlRepo.GetAccountByIdAsync(userId, ct).ConfigureAwait(true))?.PreferredLanguageTag);
+        Assert.Contains("Informationelle Hinweise", graph.Transport.SentTexts[^1].Text, StringComparison.Ordinal);
+
+        // 2. Slash command and captionless PDF upload keep active "de" instead of reverting to SenderLanguageCode="en"
+        await VerifyCaptionlessPdfUsesPersistedGermanAsync(graph, userId, clinicalThreadId, ct).ConfigureAwait(true);
+
+        // 3. User switches to Ukrainian -> persists "uk" -> subsequent captionless photo consultation runs in "uk"
+        await VerifyCaptionlessPhotoUsesPersistedUkrainianAsync(graph, factory, userId, clinicalThreadId, ct).ConfigureAwait(true);
+        EmojiToneGuard.AssertAllTransportOutputsEmojiFree(graph.Transport);
+    }
+
+    private async Task<(Guid UserId, int ClinicalThreadId)> OnboardEnglishTelegramClientUserAsync(
+        DisposableHostGraph graph,
+        long chatId,
+        CancellationToken ct)
+    {
+        DateTimeOffset now = _workspace.Clock.GetUtcNow();
+        Guid userId = UuidV7.NewUuidV7(now);
+        GeneratedInviteToken invite = InviteTokenGenerator.Generate();
+        _ = await graph.ControlRepo.CreateAccountWithInviteAsync(
+            new CreateAccountRequest(userId, UuidV7.NewUuidV7(now), "Anna Berg", VaultKeyManager.GenerateAccountSalt(), invite.TokenSha256, 30, "en", now),
+            ct).ConfigureAwait(false);
+
+        await graph.Dispatcher.DispatchUpdateAsync(
+            new BotInboundUpdate(1, chatId, true, chatId, 0, $"/start {invite.PlaintextToken}", SenderLanguageCode: "en", MessageId: 5),
+            ct).ConfigureAwait(false);
+
+        int clinicalThreadId = graph.Transport.CreatedForumTopics
+            .Single(t => t.ChatId == chatId && t.Title.StartsWith("General Physician", StringComparison.Ordinal))
+            .ThreadId;
+        return (userId, clinicalThreadId);
+    }
+
+    private async Task VerifyCaptionlessPdfUsesPersistedGermanAsync(
+        DisposableHostGraph graph,
+        Guid userId,
+        int clinicalThreadId,
+        CancellationToken ct)
+    {
+        await graph.Dispatcher.DispatchUpdateAsync(
+            new BotInboundUpdate(3, 7901L, true, 7901L, clinicalThreadId, "/whoami", SenderLanguageCode: "en"),
+            ct).ConfigureAwait(false);
+        Assert.Equal("de", (await graph.ControlRepo.GetAccountByIdAsync(userId, ct).ConfigureAwait(false))?.PreferredLanguageTag);
+
+        ReadOnlyMemory<byte> labPdf = SyntheticClinicalPdfGenerator.GeneratePdfBytes(new SyntheticClinicalPdfSpec(
+            "en-US", "Anna Berg", new DateOnly(1988, 3, 14), null, "Synthetic Lab",
+            _workspace.Clock.GetUtcNow(), [new SyntheticLabPdfRowSpec("Creatinine", "0.92", "mg/dL", "0.60 - 1.10")]));
+        graph.Transport.RegisterDownloadableFile("captionless-de-pdf", labPdf);
+
+        await graph.Dispatcher.DispatchUpdateAsync(
+            new BotInboundUpdate(
+                4,
+                7901L,
+                true,
+                7901L,
+                clinicalThreadId,
+                Text: null,
+                DocumentAttachment: new BotDocumentAttachment("captionless-de-pdf", "labs.pdf", "application/pdf", labPdf.Length),
+                SenderLanguageCode: "en"),
+            ct).ConfigureAwait(false);
+
+        SentBotTextRecord pdfSummary = graph.Transport.SentTexts[^1];
+        Assert.Contains("Klinischer Bericht gespeichert", pdfSummary.Text, StringComparison.Ordinal);
+        Assert.Contains("Informationelle Hinweise", pdfSummary.Text, StringComparison.Ordinal);
+        Assert.DoesNotContain("Informational notice (non-SaMD)", pdfSummary.Text, StringComparison.Ordinal);
+    }
+
+    private async Task VerifyCaptionlessPhotoUsesPersistedUkrainianAsync(
+        DisposableHostGraph graph,
+        SqlCipherConnectionFactory factory,
+        Guid userId,
+        int clinicalThreadId,
+        CancellationToken ct)
+    {
+        await graph.Dispatcher.DispatchUpdateAsync(
+            new BotInboundUpdate(5, 7901L, true, 7901L, clinicalThreadId, "Привіт, подивись мої аналізи нирок", SenderLanguageCode: "en"),
+            ct).ConfigureAwait(false);
+        Assert.Equal("uk", (await graph.ControlRepo.GetAccountByIdAsync(userId, ct).ConfigureAwait(false))?.PreferredLanguageTag);
+
+        ReadOnlyMemory<byte> samplePng = await BuildSmallSyntheticPngAsync(ct).ConfigureAwait(false);
+        graph.Transport.RegisterDownloadableFile("captionless-uk-photo", samplePng);
+        int reqCountBefore = graph.AgentTransport.CapturedRequests.Count;
+
+        await graph.Dispatcher.DispatchUpdateAsync(
+            new BotInboundUpdate(
+                6,
+                7901L,
+                true,
+                7901L,
+                clinicalThreadId,
+                Text: null,
+                DocumentAttachment: new BotDocumentAttachment("captionless-uk-photo", "skin.png", "image/png", samplePng.Length, IsPhotoAttachment: true),
+                SenderLanguageCode: "en"),
+            ct).ConfigureAwait(false);
+
+        AgentTurnRequest[] photoTurnRequests = graph.AgentTransport.CapturedRequests.Skip(reqCountBefore).ToArray();
+        Assert.NotEmpty(photoTurnRequests);
+        Assert.All(photoTurnRequests, static r => Assert.Equal("uk", r.TargetLocale));
+
+        string photoReply = graph.Transport.SentTexts[^1].Text;
+        Assert.Contains("Інформаційна довідка", photoReply, StringComparison.Ordinal);
+        Assert.DoesNotContain("Informational notice (non-SaMD)", photoReply, StringComparison.Ordinal);
+
+        PatientProfile self = Assert.Single(await graph.VaultRepo.ListHouseholdPatientsAsync(userId, false, ct).ConfigureAwait(false));
+        var scope = new SqlitePatientClinicalScope(
+            new PatientExecutionScope(userId, self.PatientId, PatientRelationship.Self, 7901L, clinicalThreadId, self.DateOfBirth, self.SexAtBirth, "uk", self.IsDemographicsConfirmed),
+            factory);
+        IReadOnlyList<ClinicalDocumentRecord> docs = await scope.GetClinicalDocumentsAsync(10, ct).ConfigureAwait(false);
+        Assert.Contains(docs, static d => string.Equals(d.MimeType, "image/png", StringComparison.Ordinal) && string.Equals(d.LanguageTag, "uk-UA", StringComparison.Ordinal));
+    }
+
+    private async Task<ReadOnlyMemory<byte>> BuildSmallSyntheticPngAsync(CancellationToken ct)
+    {
+        DateTimeOffset t0 = _workspace.Clock.GetUtcNow();
+        var spec = new ClinicalBiomarkerChartSpecDto(
+            new LoincCode("2160-0"),
+            new UcumUnit("umol/L"),
+            "Creatinine",
+            "Sample",
+            "Date",
+            "umol/L",
+            "en",
+            [new ClinicalBiomarkerChartPointDto(t0, 82m, LabAbnormalityClassification.Normal, 0)],
+            []);
+        return await new AiMedical.Storage.Charts.InMemoryClinicalChartRenderer()
+            .RenderBiomarkerChartPngAsync(spec, ct)
+            .ConfigureAwait(false);
+    }
+
     private async Task VerifyHospitalPdfJourneyForChatAsync(
         DisposableHostGraph graph,
         SqlCipherConnectionFactory factory,

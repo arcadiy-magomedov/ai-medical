@@ -62,13 +62,7 @@ internal static class RichMessageFormatter
         if (result.Advice.ClarifyingQuestions.Count > 0)
         {
             sb.AppendLine();
-            string followUpHeading = normalized switch
-            {
-                LanguageMirroringService.RussianLocale => "**Уточняющие вопросы**",
-                LanguageMirroringService.CzechLocale => "**Doplňující otázky**",
-                _ => "**Follow-up Questions**",
-            };
-            sb.AppendLine(followUpHeading);
+            sb.AppendLine(FormatFollowUpQuestionsHeading(normalized));
             foreach (string question in result.Advice.ClarifyingQuestions)
             {
                 sb.AppendLine(CultureInfo.InvariantCulture, $"- {question}");
@@ -100,6 +94,13 @@ internal static class RichMessageFormatter
         {
             LanguageMirroringService.RussianLocale => $"### Клинический отчёт сохранён — {patient.DisplayName}",
             LanguageMirroringService.CzechLocale => $"### Klinická zpráva uložena — {patient.DisplayName}",
+            LanguageMirroringService.UkrainianLocale => $"### Клінічний звіт збережено — {patient.DisplayName}",
+            LanguageMirroringService.GermanLocale => $"### Klinischer Bericht gespeichert — {patient.DisplayName}",
+            LanguageMirroringService.SpanishLocale => $"### Informe clínico verificado — {patient.DisplayName}",
+            LanguageMirroringService.FrenchLocale => $"### Rapport médical vérifié — {patient.DisplayName}",
+            LanguageMirroringService.PolishLocale => $"### Raport kliniczny zapisany — {patient.DisplayName}",
+            LanguageMirroringService.ItalianLocale => $"### Referto clinico salvato — {patient.DisplayName}",
+            LanguageMirroringService.PortugueseLocale => $"### Relatório clínico verificado — {patient.DisplayName}",
             _ => $"### Clinical Report Verified — {patient.DisplayName}",
         };
         sb.AppendLine(heading);
@@ -664,6 +665,21 @@ internal static class RichMessageFormatter
         sb.AppendLine(CultureInfo.InvariantCulture, $"- {defaultQuestion}");
     }
 
+    private static string FormatFollowUpQuestionsHeading(string normalizedLocale) =>
+        normalizedLocale switch
+        {
+            LanguageMirroringService.RussianLocale => "**Уточняющие вопросы**",
+            LanguageMirroringService.CzechLocale => "**Doplňující otázky**",
+            LanguageMirroringService.UkrainianLocale => "**Уточнювальні запитання**",
+            LanguageMirroringService.GermanLocale => "**Rückfragen**",
+            LanguageMirroringService.SpanishLocale => "**Preguntas de seguimiento**",
+            LanguageMirroringService.FrenchLocale => "**Questions complémentaires**",
+            LanguageMirroringService.PolishLocale => "**Pytania uzupełniające**",
+            LanguageMirroringService.ItalianLocale => "**Domande di approfondimento**",
+            LanguageMirroringService.PortugueseLocale => "**Perguntas de acompanhamento**",
+            _ => "**Follow-up Questions**",
+        };
+
     private static void AppendCollapsibleNotice(
         StringBuilder sb,
         string normalizedLocale,
@@ -676,6 +692,20 @@ internal static class RichMessageFormatter
             (LanguageMirroringService.RussianLocale, false) => "Клиническое уведомление",
             (LanguageMirroringService.CzechLocale, true) => "Bezpečnostní upozornění",
             (LanguageMirroringService.CzechLocale, false) => "Klinické upozornění",
+            (LanguageMirroringService.UkrainianLocale, true) => "Безпека тренувань",
+            (LanguageMirroringService.UkrainianLocale, false) => "Клінічне повідомлення",
+            (LanguageMirroringService.GermanLocale, true) => "Trainingssicherheitshinweis",
+            (LanguageMirroringService.GermanLocale, false) => "Klinischer Hinweis",
+            (LanguageMirroringService.SpanishLocale, true) => "Aviso de seguridad deportiva",
+            (LanguageMirroringService.SpanishLocale, false) => "Aviso clínico",
+            (LanguageMirroringService.FrenchLocale, true) => "Avis de sécurité sportive",
+            (LanguageMirroringService.FrenchLocale, false) => "Avis clinique",
+            (LanguageMirroringService.PolishLocale, true) => "Bezpieczeństwo treningu",
+            (LanguageMirroringService.PolishLocale, false) => "Informacja kliniczna",
+            (LanguageMirroringService.ItalianLocale, true) => "Sicurezza dell'allenamento",
+            (LanguageMirroringService.ItalianLocale, false) => "Avviso clinico",
+            (LanguageMirroringService.PortugueseLocale, true) => "Segurança do treino",
+            (LanguageMirroringService.PortugueseLocale, false) => "Aviso clínico",
             (_, true) => "Training Safety Notice",
             _ => "Clinical Notice",
         };

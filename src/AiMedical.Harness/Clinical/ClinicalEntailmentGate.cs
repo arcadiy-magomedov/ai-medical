@@ -379,8 +379,12 @@ public sealed partial class ClinicalEntailmentGate
 
         bool passed = true;
         string expectedBadge = SafetyDisclaimers.GetPediatricBadge(targetLocale);
-        if (string.IsNullOrWhiteSpace(candidate.DisclaimerText)
-            || !candidate.DisclaimerText.Contains(expectedBadge, StringComparison.Ordinal))
+        string universalBadge = SafetyDisclaimers.GetPediatricBadge(LanguageMirroringService.EnglishLocale);
+        bool hasValidBadge = !string.IsNullOrWhiteSpace(candidate.DisclaimerText)
+            && (candidate.DisclaimerText.Contains(expectedBadge, StringComparison.Ordinal)
+                || (!SafetyDisclaimers.HasLocalizedCatalog(targetLocale)
+                    && candidate.DisclaimerText.Contains(universalBadge, StringComparison.Ordinal)));
+        if (!hasValidBadge)
         {
             passed = false;
             directives.Add(new RevisionDirectiveDto(
@@ -535,8 +539,10 @@ public sealed partial class ClinicalEntailmentGate
         if (string.IsNullOrWhiteSpace(candidate.DisclaimerText) || candidate.DisclaimerText.Trim().Length < 30)
         {
             ok = false;
-            string sample = SafetyDisclaimers.GetClinicalDisclaimer(targetLocale, isPediatric);
-            directives.Add(new RevisionDirectiveDto("MISSING_SAFETY_DISCLAIMER", "DisclaimerText", $"Populate localized non-SaMD DisclaimerText (e.g., '{sample}')."));
+            string directive = SafetyDisclaimers.HasLocalizedCatalog(targetLocale)
+                ? $"Populate localized non-SaMD DisclaimerText (e.g., '{SafetyDisclaimers.GetClinicalDisclaimer(targetLocale, isPediatric)}')."
+                : $"Populate a localized non-SaMD educational DisclaimerText (>= 30 chars) authored 100% in '{targetLocale}'.";
+            directives.Add(new RevisionDirectiveDto("MISSING_SAFETY_DISCLAIMER", "DisclaimerText", directive));
         }
 
         if (redFlags.IsEmergencyTriggered
@@ -664,7 +670,8 @@ public sealed partial class ClinicalEntailmentGate
         IReadOnlyCollection<string>? knownPatientNames,
         CancellationToken ct)
     {
-        string prompt = BuildVerifierPrompt(candidate, ledger, currentAge, expectedLocale, redFlags, scrubbedUserMessage, _piiScrubber, knownPatientNames);
+        string normalizedLocale = LanguageMirroringService.NormalizeLocale(expectedLocale);
+        string prompt = BuildVerifierPrompt(candidate, ledger, currentAge, normalizedLocale, redFlags, scrubbedUserMessage, _piiScrubber, knownPatientNames);
         var request = new AgentTurnRequest(
             Role: AgentRoleKind.ClinicalEntailmentVerifier,
             ModelSlot: AgentModelSlot.VerifierEntailment,
@@ -672,11 +679,11 @@ public sealed partial class ClinicalEntailmentGate
                 "You are the independent Cross-Model Clinical Safety & NLI Entailment Verifier (Layer 4 OnAgentStop). " +
                 "Verify every ClinicalClaimDto against the provided InTurnObservations, InTurnActiveSeriesObservations ('<uuid>' or 'obs:<uuid>'), InTurnStewardVerifiedFacts ('obs:<uuid>', 'med:<uuid>', 'doc:<uuid>'), InTurnClinicalDocuments ('doc-<uuid>' or 'doc:<uuid>'), InTurnCalculationProvenanceIds, and InTurnEvidenceChunks (with verbatim excerpts). " +
                 "Standard established clinical reference facts (such as widely accepted ADA/WHO reference intervals) that align with the cited InTurnEvidenceChunks and do not fabricate patient-specific lab results are acceptable. " +
-                "Strictly block fabricated patient observations, numeric drift against patient labs, pediatric adult-norm errors (<18y), missed biotin/drug interference, sycophantic validation, missing emergency escalation, or locale drift. " +
+                $"Strictly block fabricated patient observations, numeric drift against patient labs, pediatric adult-norm errors (<18y), missed biotin/drug interference, sycophantic validation, missing emergency escalation, or locale drift away from TargetLocale '{normalizedLocale}'. " +
                 SafetyDisclaimers.ProfessionalPlainTextToneRule,
             ScrubbedUserPrompt: _piiScrubber.Scrub(prompt, knownPatientNames),
             AllowedTools: [],
-            TargetLocale: expectedLocale,
+            TargetLocale: normalizedLocale,
             KnownPatientNames: knownPatientNames);
 
         return await AgentTurnTelemetryExecutor

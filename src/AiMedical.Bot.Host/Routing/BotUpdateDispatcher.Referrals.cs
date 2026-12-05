@@ -284,12 +284,14 @@ internal sealed partial class BotUpdateDispatcher
         string normalized = AiMedical.Harness.Localization.LanguageMirroringService.NormalizeLocale(locale);
         return normalized switch
         {
+            AiMedical.Harness.Localization.LanguageMirroringService.EnglishLocale =>
+                $"Initial specialist assessment following General Physician referral: {referral.ReferralReasonLocalized}. Clinical handoff: {referral.ClinicalHandoffSummary}",
             AiMedical.Harness.Localization.LanguageMirroringService.RussianLocale =>
                 $"Первичная консультация по направлению Терапевта: {referral.ReferralReasonLocalized}. Клиническая сводка: {referral.ClinicalHandoffSummary}",
             AiMedical.Harness.Localization.LanguageMirroringService.CzechLocale =>
                 $"Úvodní zhodnocení na základě předání od Praktického lékaře: {referral.ReferralReasonLocalized}. Klinické shrnutí: {referral.ClinicalHandoffSummary}",
             _ =>
-                $"Initial specialist assessment following General Physician referral: {referral.ReferralReasonLocalized}. Clinical handoff: {referral.ClinicalHandoffSummary}",
+                $"{referral.ReferralReasonLocalized} (\"{referral.ClinicalHandoffSummary}\")",
         };
     }
 

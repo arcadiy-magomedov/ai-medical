@@ -1803,6 +1803,13 @@ internal sealed partial class BotUpdateDispatcher
         {
             LanguageMirroringService.RussianLocale => "График динамики",
             LanguageMirroringService.CzechLocale => "Graf vývoje",
+            LanguageMirroringService.UkrainianLocale => "Графік динаміки",
+            LanguageMirroringService.GermanLocale => "Verlaufsdiagramm",
+            LanguageMirroringService.SpanishLocale => "Gráfico de evolución",
+            LanguageMirroringService.FrenchLocale => "Graphique d'évolution",
+            LanguageMirroringService.PolishLocale => "Wykres trendu",
+            LanguageMirroringService.ItalianLocale => "Grafico dell'andamento",
+            LanguageMirroringService.PortugueseLocale => "Gráfico de evolução",
             _ => "View Trend Chart",
         };
 

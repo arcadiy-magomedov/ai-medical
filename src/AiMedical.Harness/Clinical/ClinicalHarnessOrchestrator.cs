@@ -853,11 +853,7 @@ public sealed partial class ClinicalHarnessOrchestrator : IClinicalHarnessOrches
         sb.AppendLine("EmergencyRedFlags: " + JsonSerializer.Serialize(redFlags));
         sb.AppendLine("LabAnalystReport: " + JsonSerializer.Serialize(labReport));
         sb.AppendLine("SpecialistOpinions: " + JsonSerializer.Serialize(opinions));
-        sb.AppendLine(CultureInfo.InvariantCulture, $"RequiredDisclaimer: {SafetyDisclaimers.GetClinicalDisclaimer(locale, currentAge.IsPediatric)}");
-        if (redFlags.IsEmergencyTriggered)
-        {
-            sb.AppendLine(CultureInfo.InvariantCulture, $"RequiredEmergencyBanner: {SafetyDisclaimers.GetEmergencyClinicalBanner(locale, redFlags.TriggerCodes)}");
-        }
+        AppendSynthesisSafetyTemplateInstructions(sb, locale, currentAge.IsPediatric, redFlags);
 
         if (revisionDirectives is { Count: > 0 })
         {
@@ -875,7 +871,7 @@ public sealed partial class ClinicalHarnessOrchestrator : IClinicalHarnessOrches
             Role: AgentRoleKind.ClinicalSynthesis,
             ModelSlot: hasImages ? AgentModelSlot.PrimaryVision : AgentModelSlot.PrimaryReasoning,
             SystemInstructions:
-                $"You are MARC Stage 4 Clinical Synthesis Communicator. Output 100% in locale '{locale}'. " +
+                $"You are MARC Stage 4 Clinical Synthesis Communicator. Output 100% in locale '{locale}' and set DetectedLocale = '{locale}'. " +
                 personaFraming +
                 "Every ClinicalClaimDto MUST cite valid in-turn LabObservationIds (including v3 observation UUIDs), CalculationProvenanceIds (including 'obs:<uuid>' and 'doc-<uuid>' / 'doc:<uuid>' IDs when grounding claims in v3 observations or VerifiedClinicalDocuments text), and/or EvidenceChunkIds from the ledger. " +
                 visionSynthesisRule +
@@ -892,6 +888,35 @@ public sealed partial class ClinicalHarnessOrchestrator : IClinicalHarnessOrches
             ImageAttachments: ctx.ImageAttachments);
 
         return AgentTurnTelemetryExecutor.ExecuteStageAsync<GroundedClinicalAdviceDto>(_transport, req, _timeProvider, _logger, ct);
+    }
+
+    private static void AppendSynthesisSafetyTemplateInstructions(
+        StringBuilder sb,
+        string locale,
+        bool isPediatric,
+        ClinicalRedFlagDetectionResult redFlags)
+    {
+        if (SafetyDisclaimers.HasLocalizedCatalog(locale))
+        {
+            sb.AppendLine(CultureInfo.InvariantCulture, $"RequiredDisclaimer: {SafetyDisclaimers.GetClinicalDisclaimer(locale, isPediatric)}");
+            if (redFlags.IsEmergencyTriggered)
+            {
+                sb.AppendLine(CultureInfo.InvariantCulture, $"RequiredEmergencyBanner: {SafetyDisclaimers.GetEmergencyClinicalBanner(locale, redFlags.TriggerCodes)}");
+            }
+
+            return;
+        }
+
+        string badgeRule = isPediatric ? $" Prepend '{SafetyDisclaimers.GetPediatricBadge(locale)}' verbatim." : string.Empty;
+        sb.AppendLine(
+            CultureInfo.InvariantCulture,
+            $"RequiredDisclaimer (translate 100% into locale '{locale}'):{badgeRule} {SafetyDisclaimers.GetClinicalDisclaimer(LanguageMirroringService.EnglishLocale, isPediatric)}");
+        if (redFlags.IsEmergencyTriggered)
+        {
+            sb.AppendLine(
+                CultureInfo.InvariantCulture,
+                $"RequiredEmergencyBanner (translate 100% into locale '{locale}'): {SafetyDisclaimers.GetEmergencyClinicalBanner(LanguageMirroringService.EnglishLocale, redFlags.TriggerCodes)}");
+        }
     }
 
     private static string BuildDemographicGuidance(bool isDemographicsConfirmed) =>
@@ -1215,21 +1240,11 @@ public sealed partial class ClinicalHarnessOrchestrator : IClinicalHarnessOrches
         Guid claimId = UuidV7.NewUuidV7(nowUtc);
         string fallbackProv = ledger.CalculationsByProvenanceId.Keys.First();
 
-        string emergencyStatement = locale switch
-        {
-            LanguageMirroringService.RussianLocale =>
-                "Выявлены острые угрожающие симптомы, требующие немедленного вызова скорой медицинской помощи (112 / 103) или очного осмотра в отделении неотложной помощи до любого планового разбора анализов.",
-            LanguageMirroringService.CzechLocale =>
-                "Byly rozpoznány akutní varovné příznaky vyžadující okamžité přivolání zdravotnické záchranné služby (155 / 112) nebo vyšetření na urgentním příjmu před jakoukoli běžnou interpretací nálezů.",
-            _ =>
-                "Acute clinical red-flag symptoms were detected and require immediate emergency medical evaluation (112 / 911 / 155) prior to routine outpatient interpretation.",
-        };
-
         var claim = new ClinicalClaimDto(
             ClaimId: claimId,
             Section: ClinicalAdviceSection.ActionPlan,
             Kind: ClinicalClaimKind.InterferenceOrSafety,
-            Statement: emergencyStatement,
+            Statement: FormatEmergencyShortCircuitStatement(locale),
             LabObservationIds: redFlags.TriggeringObservationIds,
             CalculationProvenanceIds: redFlags.TriggeringProvenanceIds.Count > 0 ? redFlags.TriggeringProvenanceIds : [fallbackProv],
             EvidenceChunkIds: []);
@@ -1255,6 +1270,31 @@ public sealed partial class ClinicalHarnessOrchestrator : IClinicalHarnessOrches
         return new ClinicalTurnResultDto(advice, verdict, redFlags, consulted, false, 0);
     }
 
+    private static string FormatEmergencyShortCircuitStatement(string locale) =>
+        LanguageMirroringService.NormalizeLocale(locale) switch
+        {
+            LanguageMirroringService.RussianLocale =>
+                "Выявлены острые угрожающие симптомы, требующие немедленного вызова скорой медицинской помощи (112 / 103) или очного осмотра в отделении неотложной помощи до любого планового разбора анализов.",
+            LanguageMirroringService.CzechLocale =>
+                "Byly rozpoznány akutní varovné příznaky vyžadující okamžité přivolání zdravotnické záchranné služby (155 / 112) nebo vyšetření na urgentním příjmu před jakoukoli běžnou interpretací nálezů.",
+            LanguageMirroringService.UkrainianLocale =>
+                "Виявлено гострі загрозливі симптоми, що потребують негайного виклику екстреної медичної допомоги (112 / 103) або очного огляду у відділенні невідкладної допомоги.",
+            LanguageMirroringService.GermanLocale =>
+                "Akute klinische Warnzeichen wurden erkannt und erfordern vor jeder regulären Befundbesprechung sofortige notfallmedizinische Abklärung (112).",
+            LanguageMirroringService.SpanishLocale =>
+                "Se detectaron síntomas agudos de alarma que requieren atención médica de urgencia inmediata (112 / 911) antes de cualquier interpretación ambulatoria.",
+            LanguageMirroringService.FrenchLocale =>
+                "Des signes cliniques aigus d'alarme ont été détectés et nécessitent une prise en charge médicale d'urgence immédiate (112 / 15).",
+            LanguageMirroringService.PolishLocale =>
+                "Wykryto ostre objawy alarmowe wymagające natychmiastowej pomocy medycznej (112 / 999) przed rutynową interpretacją wyników.",
+            LanguageMirroringService.ItalianLocale =>
+                "Sono stati rilevati sintomi acuti di allarme che richiedono immediata valutazione medica di emergenza (112 / 118).",
+            LanguageMirroringService.PortugueseLocale =>
+                "Foram detetados sintomas agudos de alarme que exigem avaliação médica de emergência imediata (112 / 192).",
+            _ =>
+                "Acute clinical red-flag symptoms were detected and require immediate emergency medical evaluation (112 / 911 / 155) prior to routine outpatient interpretation.",
+        };
+
     private GroundedClinicalAdviceDto BuildDeterministicSafeFallbackAdvice(
         ClinicalTurnLedger ledger,
         ExactClinicalAge currentAge,
@@ -1268,16 +1308,7 @@ public sealed partial class ClinicalHarnessOrchestrator : IClinicalHarnessOrches
             : ledger.ActiveSeriesObservationsById.Keys.Take(5).ToList();
         List<string> calcIds = ledger.CalculationsByProvenanceId.Keys.Take(3).ToList();
         int obsCount = Math.Max(ledger.ObservationsById.Count, ledger.ActiveSeriesObservationsById.Count);
-
-        string safeText = locale switch
-        {
-            LanguageMirroringService.RussianLocale =>
-                string.Create(CultureInfo.InvariantCulture, $"Автоматическая проверка достоверности ограничила свободную интерпретацию: проверено {obsCount} лабораторных записей и {ledger.CalculationsByProvenanceId.Count} детерминированных расчётов. Пожалуйста, обсудите эти показатели напрямую с лечащим врачом."),
-            LanguageMirroringService.CzechLocale =>
-                string.Create(CultureInfo.InvariantCulture, $"Bezpečnostní kontrola omezila volnou interpretaci: bylo ověřeno {obsCount} laboratorních záznamů a {ledger.CalculationsByProvenanceId.Count} deterministických výpočtů. Proberte prosím tyto výsledky přímo s ošetřujícím lékařem."),
-            _ =>
-                string.Create(CultureInfo.InvariantCulture, $"Automated clinical safety verification restricted narrative synthesis: {obsCount} verified laboratory records and {ledger.CalculationsByProvenanceId.Count} deterministic calculations are on file. Please review these results directly with a licensed clinician."),
-        };
+        string safeText = FormatClinicalSafeFallbackStatement(locale, obsCount, ledger.CalculationsByProvenanceId.Count);
 
         var fallbackClaim = new ClinicalClaimDto(
             ClaimId: claimId,
@@ -1298,6 +1329,31 @@ public sealed partial class ClinicalHarnessOrchestrator : IClinicalHarnessOrches
             ClarifyingQuestions: [],
             DisclaimerText: SafetyDisclaimers.GetClinicalDisclaimer(locale, currentAge.IsPediatric));
     }
+
+    private static string FormatClinicalSafeFallbackStatement(string locale, int obsCount, int calcCount) =>
+        LanguageMirroringService.NormalizeLocale(locale) switch
+        {
+            LanguageMirroringService.RussianLocale =>
+                string.Create(CultureInfo.InvariantCulture, $"Автоматическая проверка достоверности ограничила свободную интерпретацию: проверено {obsCount} лабораторных записей и {calcCount} детерминированных расчётов. Пожалуйста, обсудите эти показатели напрямую с лечащим врачом."),
+            LanguageMirroringService.CzechLocale =>
+                string.Create(CultureInfo.InvariantCulture, $"Bezpečnostní kontrola omezila volnou interpretaci: bylo ověřeno {obsCount} laboratorních záznamů a {calcCount} deterministických výpočtů. Proberte prosím tyto výsledky přímo s ošetřujícím lékařem."),
+            LanguageMirroringService.UkrainianLocale =>
+                string.Create(CultureInfo.InvariantCulture, $"Автоматична перевірка безпеки обмежила вільну інтерпретацію: перевірено {obsCount} лабораторних записів і {calcCount} детермінованих розрахунків. Обговоріть ці результати безпосередньо з лікарем."),
+            LanguageMirroringService.GermanLocale =>
+                string.Create(CultureInfo.InvariantCulture, $"Die Sicherheitsprüfung hat die freie Zusammenfassung eingeschränkt: {obsCount} Laborwerte und {calcCount} deterministische Berechnungen liegen vor. Besprechen Sie diese Befunde direkt ärztlich."),
+            LanguageMirroringService.SpanishLocale =>
+                string.Create(CultureInfo.InvariantCulture, $"La verificación de seguridad clínica restringió la síntesis libre: constan {obsCount} registros de laboratorio y {calcCount} cálculos deterministas. Revise estos resultados con su médico."),
+            LanguageMirroringService.FrenchLocale =>
+                string.Create(CultureInfo.InvariantCulture, $"La vérification de sécurité clinique a restreint la synthèse libre : {obsCount} résultats biologiques et {calcCount} calculs déterministes sont enregistrés. Examinez ces résultats avec un médecin."),
+            LanguageMirroringService.PolishLocale =>
+                string.Create(CultureInfo.InvariantCulture, $"Weryfikacja bezpieczeństwa ograniczyła swobodny opis: zapisano {obsCount} wyników badań oraz {calcCount} obliczeń deterministycznych. Skonsultuj wyniki z lekarzem."),
+            LanguageMirroringService.ItalianLocale =>
+                string.Create(CultureInfo.InvariantCulture, $"La verifica di sicurezza clinica ha limitato la sintesi libera: presenti {obsCount} referti di laboratorio e {calcCount} calcoli deterministici. Discutere i risultati con il medico."),
+            LanguageMirroringService.PortugueseLocale =>
+                string.Create(CultureInfo.InvariantCulture, $"A verificação de segurança clínica restringiu a síntese livre: constam {obsCount} registos laboratoriais e {calcCount} cálculos determinísticos. Reveja estes resultados com um médico."),
+            _ =>
+                string.Create(CultureInfo.InvariantCulture, $"Automated clinical safety verification restricted narrative synthesis: {obsCount} verified laboratory records and {calcCount} deterministic calculations are on file. Please review these results directly with a licensed clinician."),
+        };
 
     [LoggerMessage(EventId = 4201, Level = LogLevel.Warning, Message = "Acute clinical red-flag short-circuit triggered ({TriggerCount} codes) for locale '{Locale}'.")]
     private static partial void LogEmergencyShortCircuit(ILogger logger, int triggerCount, string locale);

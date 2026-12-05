@@ -1122,15 +1122,32 @@ public sealed class GroundingAndHarnessSafetyTests : IDisposable
 
     private static void AssertAllSafetyDisclaimerCatalogStringsEmojiFree()
     {
-        foreach (string locale in new[] { "en", "ru", "cs" })
+        var mirroring = new LanguageMirroringService();
+        string[] catalogLocales = ["en", "ru", "cs", "uk", "de", "es", "fr", "pl", "it", "pt"];
+        foreach (string locale in catalogLocales)
         {
-            EmojiToneGuard.AssertZeroEmojis(SafetyDisclaimers.GetPediatricBadge(locale), $"PediatricBadge[{locale}]");
-            EmojiToneGuard.AssertZeroEmojis(SafetyDisclaimers.GetClinicalDisclaimer(locale, isPediatric: false), $"ClinicalDisclaimerAdult[{locale}]");
-            EmojiToneGuard.AssertZeroEmojis(SafetyDisclaimers.GetClinicalDisclaimer(locale, isPediatric: true), $"ClinicalDisclaimerPediatric[{locale}]");
-            EmojiToneGuard.AssertZeroEmojis(SafetyDisclaimers.GetPersonalTrainerDisclaimer(locale, isPediatric: false), $"TrainerDisclaimerAdult[{locale}]");
-            EmojiToneGuard.AssertZeroEmojis(SafetyDisclaimers.GetPersonalTrainerDisclaimer(locale, isPediatric: true), $"TrainerDisclaimerYouth[{locale}]");
-            EmojiToneGuard.AssertZeroEmojis(SafetyDisclaimers.GetEmergencyClinicalBanner(locale, ["CHEST_PAIN"]), $"EmergencyBanner[{locale}]");
-            EmojiToneGuard.AssertZeroEmojis(SafetyDisclaimers.GetExertionalStopBanner(locale, ["SYNCOPE"]), $"ExertionalBanner[{locale}]");
+            string badge = SafetyDisclaimers.GetPediatricBadge(locale);
+            string clinAdult = SafetyDisclaimers.GetClinicalDisclaimer(locale, isPediatric: false);
+            string clinPed = SafetyDisclaimers.GetClinicalDisclaimer(locale, isPediatric: true);
+            string trnAdult = SafetyDisclaimers.GetPersonalTrainerDisclaimer(locale, isPediatric: false);
+            string trnYouth = SafetyDisclaimers.GetPersonalTrainerDisclaimer(locale, isPediatric: true);
+            string emerg = SafetyDisclaimers.GetEmergencyClinicalBanner(locale, ["CHEST_PAIN"]);
+            string stop = SafetyDisclaimers.GetExertionalStopBanner(locale, ["SYNCOPE"]);
+
+            EmojiToneGuard.AssertZeroEmojis(badge, $"PediatricBadge[{locale}]");
+            EmojiToneGuard.AssertZeroEmojis(clinAdult, $"ClinicalDisclaimerAdult[{locale}]");
+            EmojiToneGuard.AssertZeroEmojis(clinPed, $"ClinicalDisclaimerPediatric[{locale}]");
+            EmojiToneGuard.AssertZeroEmojis(trnAdult, $"TrainerDisclaimerAdult[{locale}]");
+            EmojiToneGuard.AssertZeroEmojis(trnYouth, $"TrainerDisclaimerYouth[{locale}]");
+            EmojiToneGuard.AssertZeroEmojis(emerg, $"EmergencyBanner[{locale}]");
+            EmojiToneGuard.AssertZeroEmojis(stop, $"ExertionalBanner[{locale}]");
+
+            Assert.True(mirroring.VerifyProseMatchesLocale(clinAdult, locale).IsCompliant, $"ClinicalAdult[{locale}] failed locale purity.");
+            Assert.True(mirroring.VerifyProseMatchesLocale(clinPed, locale).IsCompliant, $"ClinicalPediatric[{locale}] failed locale purity.");
+            Assert.True(mirroring.VerifyProseMatchesLocale(trnAdult, locale).IsCompliant, $"TrainerAdult[{locale}] failed locale purity.");
+            Assert.True(mirroring.VerifyProseMatchesLocale(trnYouth, locale).IsCompliant, $"TrainerYouth[{locale}] failed locale purity.");
+            Assert.True(mirroring.VerifyProseMatchesLocale(emerg, locale).IsCompliant, $"Emergency[{locale}] failed locale purity.");
+            Assert.True(mirroring.VerifyProseMatchesLocale(stop, locale).IsCompliant, $"ExertionalStop[{locale}] failed locale purity.");
         }
 
         string pollutedSample = "\U0001FA7A General Physician \u2705 \u26A0\uFE0F \U0001F3CB\uFE0F \u270F\uFE0F \U0001F4C8 Clean clinical note.";
@@ -1654,5 +1671,139 @@ public sealed class GroundingAndHarnessSafetyTests : IDisposable
         Assert.NotNull(unknownVerdict);
         Assert.Equal(VerdictDecision.Block, unknownVerdict.Decision);
         Assert.False(unknownVerdict.IsApproved);
+    }
+
+    [Fact]
+    [Trait("Tier", "Unit")]
+    public void LanguageMirroringService_DetectsAndVerifiesExtendedWorldLocales_WithoutClampingToEnglish()
+    {
+        var mirroring = new LanguageMirroringService();
+        (string RawTag, string ExpectedNormalized)[] tagCases =
+        [
+            ("uk-UA", "uk"), ("ua", "uk"), ("de-DE", "de"), ("es-419", "es"), ("fr-CA", "fr"),
+            ("pl-PL", "pl"), ("it-IT", "it"), ("pt_BR", "pt"), ("nl-NL", "nl"), ("tr-TR", "tr"),
+            ("ja-JP", "ja"), ("cz-CZ", "cs"), ("ru-RU", "ru"), ("en-GB", "en"), ("???", "en"),
+        ];
+        foreach ((string rawTag, string expectedNorm) in tagCases)
+        {
+            Assert.Equal(expectedNorm, LanguageMirroringService.NormalizeLocale(rawTag));
+        }
+
+        (string Prompt, string Fallback, string ExpectedLocale)[] promptCases =
+        [
+            ("Привіт, поясніть мої аналізи крові та креатинін", "en", "uk"),
+            ("Hallo, bitte erkläre meine Blutwerte und Schilddrüse", "en", "de"),
+            ("Hola, ¿puedes explicar mis análisis de sangre por favor?", "en", "es"),
+            ("Bonjour, pouvez-vous analyser mes résultats sanguins ?", "en", "fr"),
+            ("Cześć, proszę o analizę moich wyników badań krwi", "en", "pl"),
+            ("Ciao, puoi controllare i miei esami del sangue per favore?", "en", "it"),
+            ("Olá, você pode avaliar meus exames de sangue?", "en", "pt"),
+            ("Kun je mijn bloedwaarden controleren?", "nl", "nl"),
+            ("Merhaba, kan değerlerimi kontrol eder misin?", "tr", "tr"),
+            ("2026-05-10", "de", "de"),
+            ("TSH 0.03 mIU/L", "uk", "uk"),
+        ];
+        foreach ((string prompt, string fallback, string expectedLocale) in promptCases)
+        {
+            Assert.Equal(expectedLocale, mirroring.DetectUserTurnLocale(prompt, fallback));
+        }
+
+        Assert.False(LanguageMirroringService.TryDetectExplicitTurnLocale("10 85", out _));
+        Assert.False(LanguageMirroringService.TryDetectExplicitTurnLocale("TSH 0.03 mIU/L", out _));
+
+        // Ukrainian output rejects Russian-only Cyrillic drift; non-English Latin locales reject English drift
+        Assert.True(mirroring.VerifyProseMatchesLocale("Показники функції нирок перебувають у межах вікової норми.", "uk").IsCompliant);
+        Assert.False(mirroring.VerifyProseMatchesLocale("Лабораторные показатели находятся в пределах возрастной нормы.", "uk").IsCompliant);
+        Assert.True(mirroring.VerifyProseMatchesLocale("Die Nierenwerte liegen im altersentsprechenden Referenzbereich; glukoza i fosfataza stabilne.", "pl").IsCompliant);
+        Assert.False(mirroring.VerifyProseMatchesLocale("Your renal markers were evaluated against reference intervals with your physician.", "de").IsCompliant);
+        Assert.True(mirroring.VerifyProseMatchesLocale("Uw nierfunctiewaarden liggen binnen het referentiebereik.", "nl").IsCompliant);
+    }
+
+    [Fact]
+    public async Task ClinicalAndTrainerOrchestrators_AndSafetyGates_ApproveNonEnRuCsLocales_WithoutLocaleTagMismatch_Async()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string vaultDir = _workspace.CreateChildDirectory("non-en-ru-cs-orchestrators");
+        using var keyManager = new VaultKeyManager(vaultDir);
+        var factory = new SqlCipherConnectionFactory(keyManager);
+        await ControlPlaneSchemaMigrator.MigrateAsync(factory, _workspace.Clock, ct).ConfigureAwait(true);
+
+        (Guid userId, SqliteTrainerPatientScope adultTrainerBase, SqliteTrainerPatientScope youthTrainerBase, _) =
+            await SeedTrainerHouseholdVaultAsync(factory).ConfigureAwait(true);
+        var evidenceProvider = new StaticBiomedicalEvidenceProvider(_workspace.Clock);
+        using var transport = ScriptedCopilotAgentTransport.CreateDefaultGroundedTransport(evidenceProvider, _workspace.Clock);
+        var clinicalOrchestrator = new ClinicalHarnessOrchestrator(transport, evidenceProvider, _workspace.Clock);
+        var trainerOrchestrator = new PersonalTrainerHarnessOrchestrator(transport, evidenceProvider, _workspace.Clock);
+
+        (string Locale, string ClinicalPrompt, string TrainerPrompt)[] cases =
+        [
+            ("uk", "Привіт, оціни мої показники нирок за аналізами", "Склади мій наступний план тренувань"),
+            ("de", "Hallo, bitte prüfe meine Nierenwerte im Labor", "Bitte erstelle meinen nächsten Trainingsplan"),
+            ("es", "Hola, por favor revisa mis análisis de riñón", "Por favor prepara mi rutina de entrenamiento"),
+            ("fr", "Bonjour, pouvez-vous vérifier mes analyses rénales ?", "Merci de préparer ma séance d'entraînement"),
+            ("pl", "Cześć, proszę sprawdzić moje wyniki badań nerek", "Proszę ułożyć mój plan treningowy"),
+            ("it", "Ciao, puoi valutare i miei esami del sangue?", "Puoi preparare la mia scheda di allenamento?"),
+            ("pt", "Olá, pode avaliar meus exames de sangue?", "Pode preparar meu treino da semana?"),
+            ("nl", "Kun je mijn nierwaarden beoordelen?", "Kun je mijn volgende trainingsschema maken?"),
+        ];
+
+        foreach ((string locale, string clinicalPrompt, string trainerPrompt) in cases)
+        {
+            await AssertLocalizedClinicalAndYouthTrainerTurnsApprovedAsync(
+                factory, userId, adultTrainerBase, youthTrainerBase, clinicalOrchestrator, trainerOrchestrator, locale, clinicalPrompt, trainerPrompt, ct)
+                .ConfigureAwait(true);
+        }
+    }
+
+    private async Task AssertLocalizedClinicalAndYouthTrainerTurnsApprovedAsync(
+        SqlCipherConnectionFactory factory,
+        Guid userId,
+        SqliteTrainerPatientScope adultTrainerBase,
+        SqliteTrainerPatientScope youthTrainerBase,
+        ClinicalHarnessOrchestrator clinicalOrchestrator,
+        PersonalTrainerHarnessOrchestrator trainerOrchestrator,
+        string locale,
+        string clinicalPrompt,
+        string trainerPrompt,
+        CancellationToken ct)
+    {
+        var clinicalScope = new SqlitePatientClinicalScope(
+            new PatientExecutionScope(
+                userId,
+                youthTrainerBase.ExecutionScope.PatientId,
+                PatientRelationship.Child,
+                7001L,
+                201,
+                youthTrainerBase.ExecutionScope.DateOfBirth,
+                youthTrainerBase.ExecutionScope.SexAtBirth,
+                locale),
+            factory,
+            _workspace.Clock);
+
+        ClinicalTurnResultDto clinTurn = await clinicalOrchestrator.ExecuteTurnAsync(clinicalScope, clinicalPrompt, ct: ct).ConfigureAwait(false);
+        Assert.True(clinTurn.FinalVerdict.IsApproved, $"Clinical turn for '{locale}' blocked: {string.Join("; ", clinTurn.FinalVerdict.RevisionDirectives.Select(static d => d.DefectCode))}");
+        Assert.False(clinTurn.UsedDeterministicSafeFallback);
+        Assert.Equal(locale, clinTurn.Advice.DetectedLocale);
+        Assert.Contains(SafetyDisclaimers.GetPediatricBadge(locale), clinTurn.Advice.DisclaimerText, StringComparison.Ordinal);
+
+        TrainerExecutionScope baseExec = adultTrainerBase.ExecutionScope;
+        var trainerScope = new SqliteTrainerPatientScope(
+            new TrainerExecutionScope(
+                baseExec.UserId,
+                baseExec.PatientId,
+                baseExec.Relationship,
+                baseExec.TelegramChatId,
+                baseExec.MessageThreadId,
+                baseExec.DateOfBirth,
+                baseExec.SexAtBirth,
+                locale,
+                baseExec.IsDemographicsConfirmed),
+            factory,
+            _workspace.Clock);
+        PersonalTrainerTurnResultDto trnTurn = await trainerOrchestrator.ExecuteTurnAsync(trainerScope, trainerPrompt, ct: ct).ConfigureAwait(false);
+        Assert.True(trnTurn.SafetyVerdict.IsApproved, $"Trainer turn for '{locale}' blocked: {string.Join("; ", trnTurn.SafetyVerdict.Defects.Select(static d => d.DefectCode))}");
+        Assert.False(trnTurn.UsedDeterministicSafeFallback);
+        Assert.Equal(locale, trnTurn.DetectedLocale);
+        Assert.NotNull(trnTurn.SavedRoutine);
     }
 }
