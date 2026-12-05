@@ -1,0 +1,932 @@
+# Curated LOINC 2.83 overrides & category refusal sentinels (EN / RU / CS). Apache-2.0.
+term	target
+12 hr-hpv	Human papilloma virus 31+33+35+39+45+51+52+56+58+59+66+68 DNA [Presence] in Cervix by NAA with probe detection
+2 hour postprandial glucose	Glucose^2H post meal
+2-hour postprandial glucose	Glucose^2H post meal
+25 hydroxy vitamin d	Calcidiol
+25-hydroxyvitamin d	Calcidiol
+25-oh vit d	25-hydroxyvitamin D3 [Mass/volume] in Serum or Plasma
+25-oh vitamin d	1989-3
+25-oh-d	Calcidiol
+25-oh-d3	Calcidiol
+25-oh-vitd	Calcidiol
+25-гидроксивитамин d	Calcidiol
+60 sec hr	Heart rate
+60 sec. pulse	Heart rate
+abo	ABO group [Type] in Blood
+abo grouping	ABO group [Type] in Blood
+abo grp	ABO group [Type] in Blood
+abo typing	ABO group [Type] in Blood
+absolute basophil count	Basophils [#/volume] in Blood
+absolute basophils	Basophils [#/volume] in Blood
+absolute eosinophil count	Eosinophils [#/volume] in Blood
+absolute eosinophils	Eosinophils [#/volume] in Blood
+absolute lymphocyte count	Lymphocytes [#/volume] in Blood
+absolute lymphocytes	Lymphocytes [#/volume] in Blood
+absolute monocyte count	Monocytes [#/volume] in Blood
+absolute monocytes	Monocytes [#/volume] in Blood
+absolute neutrophil count	Neutrophils [#/volume] in Blood
+absolute neutrophils	Neutrophils [#/volume] in Blood
+ache	!condition
+acr	Albumin/Creatinine [Mass Ratio] in Urine
+active time	Duration of physical activity
+agr	Albumin/Globulin [Mass Ratio] in Serum or Plasma
+aids	!condition
+alanine aminotransferase [enzymatic activity/volume] in serum or plasma	Alanine aminotransferase
+alb/cr	Albumin/Creatinine [Mass Ratio] in Urine
+alb/crea	Albumin/Creatinine [Mass Ratio] in Urine
+albumin	1751-7
+albumin, refrigerated serum	Albumin
+alc	Lymphocytes [#/volume] in Blood
+alkalická fosfatáza	6768-6
+alkaline phosphatase [enzymatic activity/volume] in serum or plasma	Alkaline phosphatase
+alkaline phosphatase-balp	Alkaline phosphatase.bone
+alkaline phosphatase-bone	Alkaline phosphatase.bone
+allergy	!condition
+alp	6768-6
+alt	1742-6
+altitude gain	Elevation climbed
+anc	Neutrophils [#/volume] in Blood
+anti-hbe	HBeAb
+anti-hbs	HBsAb
+anti-hcv	Hepatitis C virus Ab
+anti-hp	Helicobacter pylori Ab [Presence] in Serum
+anti-tg	Thyroglobulin Ab
+anti-tpo	Thyroperoxidase Ab
+apo b	Apolipoprotein B [Mass/volume] in Serum or Plasma
+apo-a1	Apolipoprotein A-I [Mass/volume] in Serum or Plasma
+apo-b	Apolipoprotein B [Mass/volume] in Serum or Plasma
+apob	Apolipoprotein B [Mass/volume] in Serum or Plasma
+apob-100	Apolipoprotein B-100 [Mass/volume] in Serum or Plasma
+apoe e2/e3/e4 genotype	APOE gene alleles e2 & e3 & e4
+apoe genotype	APOE gene mutations
+asl-o	Streptolysin O Ab [Units/volume] in Serum or Plasma
+aspartate aminotransferase [enzymatic activity/volume] in serum or plasma	Aspartate aminotransferase
+ast	1920-8
+ast/alt ratio	Aspartate aminotransferase/Alanine aminotransferase
+ast:alt	Aspartate aminotransferase/Alanine aminotransferase
+awake time	Awakening duration
+awakenings	Number of awakenings
+açlık kan şekeri	Fasting glucose [Mass/volume] in Serum or Plasma
+b-alp	Alkaline phosphatase.bone
+b2-mg	Beta-2-Microglobulin [Mass/volume] in Serum or Plasma
+b2mg	Beta-2-Microglobulin [Mass/volume] in Serum or Plasma
+ba#	Basophils [#/volume] in Blood
+ba%	Basophils/Leukocytes in Blood
+balp	Alkaline phosphatase.bone
+bapwv	pulse wave velocity
+bapwv (left)	pulse wave velocity
+bapwv (right)	pulse wave velocity
+bas#	Basophils [#/volume] in Blood
+bas%	Basophils/Leukocytes in Blood
+basal metabolic rate	!uncoded
+baso abs	Basophils [#/volume] in Blood
+baso#	Basophils [#/volume] in Blood
+baso%	Basophils/Leukocytes in Blood
+basophil absolute count	Basophils [#/volume] in Blood
+basophil count	Basophils [#/volume] in Blood
+basophil percent	Basophils/Leukocytes in Blood
+basophil percentage	Basophils/Leukocytes in Blood
+basophils %	Basophils/Leukocytes in Blood
+basophils absolute	Basophils [#/volume] in Blood
+basophils relative	Basophils/Leukocytes in Blood
+basophils%	Basophils/Leukocytes in Blood
+basos %	Basophils/Leukocytes in Blood
+basos abs	Basophils [#/volume] in Blood
+basos%	Basophils/Leukocytes in Blood
+bf%	Percentage of body fat Measured
+bfm	Body fat [Mass] Calculated
+bfp	Percentage of body fat Measured
+bil	!ambiguous
+bil-d	Bilirubin.direct [Mass/volume] in Serum or Plasma
+bil-i	Bilirubin.indirect [Mass/volume] in Serum or Plasma
+bil-t	Bilirubin.total [Mass/volume] in Serum or Plasma
+bild	Bilirubin.direct [Mass/volume] in Serum or Plasma
+bilirubin celkový	14631-6
+bilirubin total	Bilirubin
+bilt	Bilirubin.total [Mass/volume] in Serum or Plasma
+blood glucose	glucose
+blood group	ABO group
+blood pressure	Blood pressure panel with all children optional
+blood sugar	Glucose
+blood type	ABO group
+bmr	!uncoded
+body battery	!uncoded
+body fat %	Percentage of body fat Measured
+body fat percentage	Percentage of body fat Measured
+body fat(%)	Percentage of body fat Measured
+body height	8302-2
+body water percentage	Percentage of body water
+body weight	29463-7
+bone alkaline phosphatase	Alkaline phosphatase.bone
+bone alp	Alkaline phosphatase.bone
+bone mass	Body bone mass
+bone percentage	Body bone percentage
+bone-specific alkaline phosphatase	Alkaline phosphatase.bone
+bp	Blood pressure panel with all children optional
+bun	3094-0
+c-pep	C peptide [Mass/volume] in Serum or Plasma
+c-reaktivní protein	1988-5
+ca	Calcium
+ca-125	Cancer Ag 125
+ca125	Cancer Ag 125
+ca125ii	Cancer Ag 125 [Units/volume] in Serum or Plasma
+ca15-3ii	Cancer Ag 15-3 [Units/volume] in Serum or Plasma
+ca19-9	Cancer Ag 19-9
+ca199	Cancer Ag 19-9
+calcium	17861-6
+calcium, total	Calcium
+cancer	!condition
+carcinoembryonic antigen	Carcinoembryonic Ag [Mass/volume] in Serum or Plasma
+ccp ab	Cyclic citrullinated peptide IgG Ab [Units/volume] in Serum or Plasma
+celkovy cholesterol	14647-2
+celkový cholesterol	14647-2
+cervical lbc	General categories [Interpretation] of Cervical or vaginal smear or scraping by Cyto stain
+chest circumference	Chest Circumference at nipple line
+chol	Cholesterol
+chol-ldl	LDL-C
+cholesterol hdl	14646-4
+cholesterol ldl	22748-8
+cholesterol total	Cholesterol
+cholesterol, refrigerated serum	Cholesterol
+cholesterol/hdl ratio	Cholesterol.total/Cholesterol.in HDL
+ck	Creatine kinase
+ck-mb isoenzyme	Creatine kinase.MB
+ck-mb mass	Creatine kinase.MB
+complete blood count	!category
+conjugated bilirubin	Bilirubin.glucuronidated
+covid-19	!condition
+cpep	C peptide [Mass/volume] in Serum or Plasma
+cpk	Creatine kinase [Enzymatic activity/volume] in Serum or Plasma
+cr	Creatinine
+cre	Creatinine
+crea	Creatinine
+creat	Creatinine [Mass/volume] in Serum or Plasma
+creatine kinase mb	Creatine kinase.MB
+creatine kinase mb isoenzyme	Creatine kinase.MB
+creatine kinase-mb	Creatine kinase.MB
+creatinine	2160-0
+creatinine clearance	Creatinine renal clearance in 24 hour Urine and Serum or Plasma
+creatinine, refrigerated serum	Creatinine
+crp	1988-5
+cyp2c19 genotype	CYP2C19 gene allele
+cys c	Cystatin C
+cys-c	Cystatin C
+cysc	Cystatin C
+cyst c	Cystatin C [Mass/volume] in Serum or Plasma
+d antigen typing	Rh [Type] in Blood
+d type	Rh [Type] in Blood
+d-bili	Bilirubin.direct [Mass/volume] in Serum or Plasma
+d-d	Fibrin D-dimer [Mass/volume] in Blood by rapid FEU immunoassay
+d-vitamiin	Calcidiol
+daily activity intensity high	Duration of vigorous activity
+daily activity intensity low	Duration of light activity
+daily activity intensity medium	Duration of moderate activity
+daily awake time	Awakening duration
+daily calories active	Calories burned in 24 hour Calculated
+daily deep sleep	Deep sleep duration
+daily distance	Distance traveled
+daily heart rate avg	Mean heart rate
+daily heart rate max	Maximum heart rate
+daily heart rate min	Heart rate.minimum
+daily heart rate resting	Heart rate --resting
+daily light sleep	Light sleep duration
+daily max respiratory rates	Maximum respiratory rate
+daily min respiratory rates	Minimum respiratory rate
+daily rem sleep	REM sleep duration
+daily respiratory rates	Mean respiratory rate
+daily sleep duration	Duration in bed
+daily sleep latency	Duration of falling asleep
+daily steps	Number of steps
+daily total sleep time	Sleep duration
+dbili	Bilirubin.direct [Mass/volume] in Serum or Plasma
+dbp	dias bp
+de ritis ratio	Aspartate aminotransferase/Alanine aminotransferase
+deep sleep	Deep sleep duration
+deep sleep time	Deep sleep duration
+dia	Diastolic blood pressure
+diabetes	!condition
+diastolic	Diastolic blood pressure
+diastolic blood pressure	8462-4
+diastolic: blood pres (1st rdg) mm hg	Diastolic blood pressure
+diastolic: blood pres (2nd rdg) mm hg	Diastolic blood pressure
+diastolic: blood pres (3rd rdg) mm hg	Diastolic blood pressure
+diastolic: blood pres (4th rdg) mm hg	Diastolic blood pressure
+direct bilirubin	Bilirubin.glucuronidated
+distance	Distance walking or running
+draslík	2823-3
+dxa	!category
+egfr	Glomerular filtration rate
+electrolytes	!category
+elevation gain	Elevation climbed
+enzymes	!category
+eo abs	Eosinophils [#/volume] in Blood
+eo#	Eosinophils [#/volume] in Blood
+eo%	Eosinophils/Leukocytes in Blood
+eos %	Eosinophils/Leukocytes in Blood
+eos abs	Eosinophils [#/volume] in Blood
+eos#	Eosinophils [#/volume] in Blood
+eos%	Eosinophils/Leukocytes in Blood
+eosinophil absolute count	Eosinophils [#/volume] in Blood
+eosinophil count	Eosinophils [#/volume] in Blood
+eosinophil percent	Eosinophils/Leukocytes in Blood
+eosinophil percentage	Eosinophils/Leukocytes in Blood
+eosinophils %	Eosinophils/Leukocytes in Blood
+eosinophils absolute	Eosinophils [#/volume] in Blood
+eosinophils relative	Eosinophils/Leukocytes in Blood
+eosinophils%	Eosinophils/Leukocytes in Blood
+erythrocyte count	RBC # Bld
+erythrocyte sedimentation rate	Erythrocyte [Sedimentation Rate] in Blood
+erytrocyty	789-8
+estimated glomerular filtration rate	Glomerular filtration rate
+f/tpsa	Prostate Specific Ag Free/Prostate specific Ag.total in Serum or Plasma
+fasting blood glucose	Fasting glucose [Mass/volume] in Serum or Plasma
+fasting glucose	1558-6
+fasting plasma glucose	Fasting glucose [Mass/volume] in Serum or Plasma
+fat	Body fat [Mass] Calculated
+fat mass	Body fat [Mass] Calculated
+fat%	Percentage of body fat Measured
+fat-free mass	Lean body weight
+fbg	Fasting glucose [Mass/volume] in Serum or Plasma
+fbs	Fasting glucose [Mass/volume] in Serum or Plasma
+fer	Ferritin
+feritin	2276-4
+ferritin	2276-4
+fev1 % predicted	FEV1 measured/predicted
+fev1%p	FEV1 measured/predicted
+fg	Fibrinogen [Mass/volume] in Platelet poor plasma by Coagulation assay
+fib	Fibrinogen [Mass/volume] in Platelet poor plasma by Coagulation assay
+fins	Insulin [Units/volume] in Serum or Plasma --fasting
+floors climbed	Flights climbed
+fol	Folate [Mass/volume] in Serum or Plasma
+forced expiratory volume in 1 second	FEV1
+fpg	Fasting glucose [Mass/volume] in Serum or Plasma
+fpsa/tpsa	Prostate Specific Ag Free/Prostate specific Ag.total in Serum or Plasma
+free psa	Prostate specific Ag.free
+free t3	Triiodothyronine.free
+free t4	3024-7
+free thyroxine	FT4
+free triiodothyronine	Triiodothyronine.free
+ft3	Triiodothyronine.free
+ft4	3024-7
+fvc	Forced vital capacity [Volume] Respiratory system
+fvc % predicted	FVC measured/predicted
+fvc%p	FVC measured/predicted
+galb	Albumin.glycated/Albumin.total in Serum or Plasma
+gamma glutamyl transferase [enzymatic activity/volume] in serum or plasma	Gamma glutamyl transferase
+ggt	2324-2
+glb	Globulin
+glob	Globulin [Mass/volume] in Serum by calculation
+glu	Glucose
+glu(u)	Glucose [Mass/volume] in Urine
+glu0	Fasting glucose [Mass/volume] in Serum or Plasma
+glucose	2345-7
+glucose, fasting	Fasting glucose [Mass/volume] in Serum or Plasma
+glucose, refrigerated serum	Glucose
+glukoz (açlık)	Fasting glucose [Mass/volume] in Serum or Plasma
+glukoza	14749-6
+glukóza	14749-6
+glukóza nalačno	14771-0
+glycalb	Albumin.glycated/Albumin.total in Serum or Plasma
+glycated albumin	Albumin glycated
+glycated hemoglobin	4548-4
+glycosylated albumin	Albumin glycated
+glykovaný hemoglobin	4548-4
+glykémie	14749-6
+h pylori ab	Helicobacter pylori Ab [Presence] in Serum
+h. pylori ab	Helicobacter pylori Ab [Presence] in Serum
+h.pylori-ab	Helicobacter pylori Ab [Presence] in Serum
+haematocrit	HCT Fr Sg Auto
+haemoglobin	718-7
+hb	Hemoglobin
+hba1c	4548-4
+hbc-ab	Hepatitis B virus core Ab
+hbe-ab	HBeAb
+hbe-ag	HBeAg
+hbs-ab	HBsAb
+hbs-ag	Hepatitis B virus surface Ag
+hbsag	Hepatitis B virus surface Ag
+hct	4544-3
+hcv ab	Hepatitis C virus Ab
+hcv-ab	Hepatitis C virus Ab
+hdl	HDL-C
+hdl cholesterol	2085-9
+hdl kolesterol	HDL-C
+hdl-c	2085-9
+hdl-chol	HDL-C
+hdl-cholesterol	HDL-C
+hearing loss	!condition
+heart rate	8867-4
+heart rate variability	Heart rate variability SDNN
+heart rate variability (rmssd)	!uncoded
+heart rate variability rmssd	!uncoded
+heavy metals	!category
+height	Body height
+hematocrit	4544-3
+hematokrit	4544-3
+hemoglobin	718-7
+hemoglobin a1c	Hemoglobin A1c/Hemoglobin.total
+hep b	!condition
+hep c	!condition
+hepatitis b core antibody	Hepatitis B virus core Ab [Presence] in Serum or Plasma by Immunoassay
+hgb	718-7
+high density lipoprotein cholesterol	HDL-C
+high-density lipoprotein	HDL-C
+high-density lipoprotein cholesterol	HDL-C
+hiv	!condition
+hla-b*5801	HLA-B*58:01
+hmotnost	29463-7
+holotranskobalamiin	holotranscobalamin
+hořčík	2601-3
+hp ab	Helicobacter pylori Ab [Presence] in Serum
+hpv type 16	Human papilloma virus 16 DNA [Presence] in Cervix by NAA with probe detection
+hpv type 18	Human papilloma virus 18 DNA [Presence] in Cervix by NAA with probe detection
+hpv-18	Human papilloma virus 18 DNA [Presence] in Cervix by NAA with probe detection
+hpv-18 dna	Human papilloma virus 18 DNA [Presence] in Cervix by NAA with probe detection
+hpv16	Human papilloma virus 16 DNA [Presence] in Cervix by NAA with probe detection
+hpv16 (hr)	Human papilloma virus 16 DNA [Presence] in Cervix by NAA with probe detection
+hpv16 (type 16)	Human papilloma virus 16 DNA [Presence] in Cervix by NAA with probe detection
+hpv16 dna	Human papilloma virus 16 DNA [Presence] in Cervix by NAA with probe detection
+hpv18	Human papilloma virus 18 DNA [Presence] in Cervix by NAA with probe detection
+hpv18 (hr)	Human papilloma virus 18 DNA [Presence] in Cervix by NAA with probe detection
+hpv18 (type 18)	Human papilloma virus 18 DNA [Presence] in Cervix by NAA with probe detection
+hpv18 dna	Human papilloma virus 18 DNA [Presence] in Cervix by NAA with probe detection
+hrv	Heart rate variability SDNN
+hrv (rmssd)	!uncoded
+hrv rmssd	!uncoded
+hrv sdnn	Heart rate variability SDNN
+hrv-rmssd	!uncoded
+hs-ctni	Troponin I.cardiac [Mass/volume] in Serum or Plasma by High sensitivity method
+hstni	Troponin I.cardiac [Mass/volume] in Serum or Plasma by High sensitivity method
+i-bili	Bilirubin.indirect [Mass/volume] in Serum or Plasma
+ibd	!condition
+ibili	Bilirubin.indirect [Mass/volume] in Serum or Plasma
+ibs	!condition
+indirect bilirubin	Bilirubin.non-glucuronidated
+inorganic phosphorus	Phosphate
+ip	Phosphate [Mass/volume] in Serum or Plasma
+iri	Insulin [Units/volume] in Serum or Plasma
+iron	2498-4
+iron, refrigerated serum	Iron
+jaterní testy	!category
+ket	!ambiguous
+ketony	!ambiguous
+kreatinin	14682-9
+krevní obraz	!category
+kyselina močová	14933-6
+lactate dehydrogenase [enzymatic activity/volume] in serum or plasma by lactate to pyruvate reaction	Lactate dehydrogenase
+lactate dehydrogenase-ldh1	LDH1
+lactate dehydrogenase-ldh2	LDH2
+lactate dehydrogenase-ldh3	LDH3
+lactate dehydrogenase-ldh4	LDH4
+lactate dehydrogenase-ldh5	LDH5
+lbc	General categories [Interpretation] of Cervical or vaginal smear or scraping by Cyto stain
+ld	Lactate dehydrogenase [Enzymatic activity/volume] in Serum or Plasma by Lactate to pyruvate reaction
+ldh-1	LDH1
+ldh-2	LDH2
+ldh-3	LDH3
+ldh-4	LDH4
+ldh-5	LDH5
+ldl	LDL-C
+ldl cholesterol	13457-7
+ldl-c	13457-7
+ldl-chol	LDL-C
+ldl-cholesterol	LDL-C
+ldl/hdl ratio	Cholesterol.in LDL/Cholesterol.in HDL
+lean body mass	Lean body weight
+leu	!ambiguous
+leukocyte count	WBC # Bld
+leukocyty	6690-2
+lh	Luteinizing hormone
+light sleep	Light sleep duration
+light sleep time	Light sleep duration
+light-headed	!condition
+lip	lipase
+lipid panel	!category
+lipid-free fatty acids	free fatty acids
+lipid-low-density lipoprotein calculated	LDL-C
+lipid-phospholipids	phospholipid
+lipidogram	!category
+lipidový profil	!category
+lipoprotein a	Lp(a)
+lipoprotein(a)	Lp(a)
+liquid-based cytology	General categories [Interpretation] of Cervical or vaginal smear or scraping by Cyto stain
+liver panel	!category
+low density lipoprotein cholesterol	LDL-C
+low-density lipoprotein	LDL-C
+low-density lipoprotein cholesterol	LDL-C
+lp(a)	Lp(a)
+lp(a) mass	Lipoprotein a [Mass/volume] in Serum or Plasma
+ly#	Lymphocytes [#/volume] in Blood
+ly%	Lymphocytes/Leukocytes in Blood
+lym abs	Lymphocytes [#/volume] in Blood
+lym#	Lymphocytes [#/volume] in Blood
+lym%	Lymphocytes/Leukocytes in Blood
+lymph abs	Lymphocytes [#/volume] in Blood
+lymph#	Lymphocytes [#/volume] in Blood
+lymph%	Lymphocytes/Leukocytes in Blood
+lymphocyte absolute count	Lymphocytes [#/volume] in Blood
+lymphocyte count	Lymphocytes [#/volume] in Blood
+lymphocyte percent	Lymphocytes/Leukocytes in Blood
+lymphocyte percentage	Lymphocytes/Leukocytes in Blood
+lymphocytes %	Lymphocytes/Leukocytes in Blood
+lymphocytes absolute	Lymphocytes [#/volume] in Blood
+lymphocytes relative	Lymphocytes/Leukocytes in Blood
+lymphocytes%	Lymphocytes/Leukocytes in Blood
+lymphs %	Lymphocytes/Leukocytes in Blood
+lymphs abs	Lymphocytes [#/volume] in Blood
+lymphs%	Lymphocytes/Leukocytes in Blood
+magnesium	19123-9
+malb/cr	Albumin/Creatinine [Mass Ratio] in Urine
+mau	Microalbumin [Mass/volume] in Urine
+mch	785-6
+mch (ср. содер. hb в эр.)	mch
+mchc	786-4
+mchc (ср. конц. hb в эр.)	mchc
+mcv	787-2
+mcv (ср. объем эритр.)	mcv
+mean cell hemoglobin	MCH [Entitic mass] by Automated count
+mean cell hemoglobin concentration	MCHC
+mean cell volume	MCV [Entitic mean volume] in Red Blood Cells
+mean corpuscular haemoglobin	MCH [Entitic mass] by Automated count
+mean corpuscular haemoglobin concentration	MCHC
+mean corpuscular hemoglobin	MCH [Entitic mass] by Automated count
+mean corpuscular hemoglobin concentration	MCHC
+mean corpuscular volume	MCV [Entitic mean volume] in Red Blood Cells
+mean platelet volume	Platelet [Entitic mean volume] in Blood
+mg	Magnesium
+minerály	!category
+mini-stroke	!condition
+mo#	Monocytes [#/volume] in Blood
+mo%	Monocytes/Leukocytes in Blood
+mon#	Monocytes [#/volume] in Blood
+mon%	Monocytes/Leukocytes in Blood
+mono abs	Monocytes [#/volume] in Blood
+mono#	Monocytes [#/volume] in Blood
+mono%	Monocytes/Leukocytes in Blood
+monocyte absolute count	Monocytes [#/volume] in Blood
+monocyte count	Monocytes [#/volume] in Blood
+monocyte percent	Monocytes/Leukocytes in Blood
+monocyte percentage	Monocytes/Leukocytes in Blood
+monocytes %	Monocytes/Leukocytes in Blood
+monocytes absolute	Monocytes [#/volume] in Blood
+monocytes relative	Monocytes/Leukocytes in Blood
+monocytes%	Monocytes/Leukocytes in Blood
+monos %	Monocytes/Leukocytes in Blood
+monos abs	Monocytes [#/volume] in Blood
+monos%	Monocytes/Leukocytes in Blood
+moč chemicky a sediment	!category
+močovina	22664-7
+mthfr c.677c>t	MTHFR gene.c.677C>T
+mthfr c677t	MTHFR gene.c.677C>T
+muscle	Body muscle mass Calculated
+muscle mass	Body muscle mass Calculated
+myelin basic protein (csf)	Myelin basic protein [Mass/volume] in Cerebrospinal Fluid
+n-terminal probnp	NTproBNP
+ne%	Neutrophils/Leukocytes in Blood
+neu abs	Neutrophils [#/volume] in Blood
+neu#	Neutrophils [#/volume] in Blood
+neu%	Neutrophils/Leukocytes in Blood
+neut abs	Neutrophils [#/volume] in Blood
+neut#	Neutrophils [#/volume] in Blood
+neut%	Neutrophils/Leukocytes in Blood
+neutrophil absolute count	Neutrophils [#/volume] in Blood
+neutrophil count	Neutrophils [#/volume] in Blood
+neutrophil percent	Neutrophils/Leukocytes in Blood
+neutrophil percentage	Neutrophils/Leukocytes in Blood
+neutrophils %	Neutrophils/Leukocytes in Blood
+neutrophils absolute	Neutrophils [#/volume] in Blood
+neutrophils relative	Neutrophils/Leukocytes in Blood
+neutrophils%	Neutrophils/Leukocytes in Blood
+nhdl	Cholesterol non HDL [Mass/volume] in Serum or Plasma
+nhdl-c	Cholesterol non HDL [Mass/volume] in Serum or Plasma
+nibp-d	Diastolic blood pressure
+nibp-dia	Diastolic blood pressure
+nibp-s	Systolic blood pressure
+nibp-sys	Systolic blood pressure
+nit	!ambiguous
+non hdl-chol	Cholesterol non HDL [Mass/volume] in Serum or Plasma
+non-16/18 hr hpv	Human papilloma virus 31+33+35+39+45+51+52+56+58+59+66+68 DNA [Presence] in Cervix by NAA with probe detection
+non-hdl	Cholesterol non HDL [Mass/volume] in Serum or Plasma
+non-hdl cholesterol	Cholesterol.non HDL
+non-hdl cholesterol-non-hdl	Cholesterol non HDL
+non-hdl cholesterol-non-hdl-c	Cholesterol non HDL
+nt pro bnp	NTproBNP
+nt-pro bnp	NTproBNP
+nt-probnp	NTproBNP
+o2 sat	Oxygen saturation in Blood
+ogtt	Glucose^2H post 75 g glucose PO
+oral glucose tolerance test	Glucose^2H post 75 g glucose PO
+osmolality	Osmolality of Serum or Plasma
+osmolality serum	Osmolality of Serum or Plasma
+osmolality urine	Osmolality of Urine
+other 12 hr hpv	Human papilloma virus 31+33+35+39+45+51+52+56+58+59+66+68 DNA [Presence] in Cervix by NAA with probe detection
+other hr hpv	Human papilloma virus 31+33+35+39+45+51+52+56+58+59+66+68 DNA [Presence] in Cervix by NAA with probe detection
+other hr-hpv	Human papilloma virus 31+33+35+39+45+51+52+56+58+59+66+68 DNA [Presence] in Cervix by NAA with probe detection
+oxygen consumption (vo2)/body weight [volume rate content] --peak during exercise	VO2/BW max dur exercise
+oxygen consumption/body weight^peak during exercise	VO2/BW max dur exercise
+oxygen saturation in arterial blood by pulse oximetry	SaO2 % BldA PulseOx
+p-lcr	Platelets Large/Platelets in Blood by Automated count
+pab	prealbumin
+packed cell volume	HCT Fr Sg Auto
+pche	Cholinesterase [Enzymatic activity/volume] in Serum or Plasma
+pcv	HCT Fr Sg Auto
+pg1	Pepsinogen I [Mass/volume] in Serum or Plasma
+pg2	Pepsinogen II [Mass/volume] in Serum or Plasma
+ph	!ambiguous
+plasma osmolality	Osmolality of Serum or Plasma
+platelets	777-3
+plt	777-3
+post prandial blood sugar	Glucose^post meal
+postprandial blood glucose	Glucose^post meal
+postprandial blood glucose-pbg	Glucose^post meal
+postprandial glucose	Glucose^post meal
+potassium	2823-3
+ppbs	Glucose^post meal
+ppg	Glucose^post meal
+pro	!ambiguous
+prot	Protein [Mass/volume] in Serum or Plasma
+psa	Prostate specific Ag [Mass/volume] in Serum or Plasma
+pt	Prothrombin time (PT)
+pulse rate	Heart rate
+r-gt	Gamma glutamyl transferase
+ra factor	Rheumatoid factor [Units/volume] in Serum or Plasma
+rbc	789-8
+rbc (hpf)	Erythrocytes [#/area] in Urine sediment by Microscopy high power field
+rbc (micro)	Erythrocytes [#/area] in Urine sediment by Microscopy high power field
+rbc count	RBC # Bld
+rbc(u)	Erythrocytes [Presence] in Urine
+rbc/hp	Erythrocytes [#/area] in Urine sediment by Microscopy high power field
+rbc/hpf	Erythrocytes [#/area] in Urine sediment by Microscopy high power field
+rdw	788-0
+rdw (шир. распред. эритр)	RDW
+rdw-sd	Erythrocytes [DistWidth] in Red Blood Cells by Standard deviation
+rdw-sd%	!ambiguous
+red blood cell count	RBC # Bld
+red blood cell distribution width	Erythrocyte [DistWidth] in Blood
+red blood cell distribution width-cv	Erythrocyte [DistWidth] in Blood
+red blood cell distribution width-sd	Erythrocytes [DistWidth] in Red Blood Cells by Standard deviation
+red blood cells	RBC # Bld
+red cell distribution width	Erythrocyte [DistWidth] in Blood
+red cell distribution width-cv	Erythrocyte [DistWidth] in Blood
+red cell distribution width-sd	Erythrocytes [DistWidth] in Red Blood Cells by Standard deviation
+rem sleep	REM sleep duration
+rem sleep time	REM sleep duration
+resp	Respiratory rate
+resting heart rate	heart rate resting
+reticulocyte count	Reticulocytes
+rh	!category
+rh type	Rh [Type] in Blood
+rh(d) typing	Rh [Type] in Blood
+rhd	Rh typing
+rhf	Rheumatoid factor [Units/volume] in Serum or Plasma
+sbp	sys bp
+scca	Squamous cell carcinoma Ag [Mass/volume] in Serum or Plasma
+sed rate	Erythrocyte [Sedimentation Rate] in Blood
+serum cholesterol	Cholesterol
+serum creatinine	Creatinine
+serum osmolality	Osmolality of Serum or Plasma
+serum total bilirubin	Bilirubin
+sf	Ferritin [Mass/volume] in Serum or Plasma by Immunoassay
+sgot	Aspartate aminotransferase
+sgpt	Alanine aminotransferase
+six minute walk distance	Six minute walk test
+skeletal muscle	!uncoded
+skeletal muscle mass	!uncoded
+skin temperature	Body surface temperature
+sleep analysis asleep core	Light sleep duration
+sleep analysis asleep deep	Deep sleep duration
+sleep analysis asleep rem	REM sleep duration
+sleep analysis asleep unspecified	Sleep duration
+sleep analysis awake	Awakening duration
+sleep asleep core	Light sleep duration
+sleep asleep deep	Deep sleep duration
+sleep asleep rem	REM sleep duration
+sleep awake	Awakening duration
+sleep disturbances	Number of awakenings
+sleep in bed	Duration in bed
+sleep latency	Duration of falling asleep
+sleep unspecified	Sleep duration
+sodium	2951-2
+sodík	2951-2
+specific gravity	!ambiguous
+specifická hmotnost	!ambiguous
+spo2	Oxygen saturation in Arterial blood by Pulse oximetry
+standing height	Body height
+step count	Number of steps
+steps	Number of steps
+stool	!category
+stroke	!condition
+sys	Systolic blood pressure
+systolic	Systolic blood pressure
+systolic blood pressure	8480-6
+systolic: blood pres (1st rdg) mm hg	Systolic blood pressure
+systolic: blood pres (2nd rdg) mm hg	Systolic blood pressure
+systolic: blood pres (3rd rdg) mm hg	Systolic blood pressure
+systolic: blood pres (4th rdg) mm hg	Systolic blood pressure
+t-bili	Bilirubin.total [Mass/volume] in Serum or Plasma
+t-cho	Cholesterol [Mass/volume] in Serum or Plasma
+t3	Triiodothyronine
+t4	Thyroxine
+tbili	Bilirubin.total [Mass/volume] in Serum or Plasma
+tc	Cholesterol
+tch	Cholesterol [Mass/volume] in Serum or Plasma
+tcho	Cholesterol [Mass/volume] in Serum or Plasma
+temp	Body temperature
+tg	Triglyceride
+tg-ab	Thyroglobulin Ab
+tgab	Thyroglobulin Ab
+tgl	Triglyceride [Mass/volume] in Serum or Plasma
+thcy	Homocysteine [Moles/volume] in Serum or Plasma
+thyroglobulin antibody	Thyroglobulin Ab
+thyroid peroxidase antibody	Thyroperoxidase Ab
+tia	!condition
+time in bed	Duration in bed
+total 25-hydroxyvitamin d	Calcidiol
+total bilirubin	1975-2
+total body water	Body water mass
+total calcium	Calcium
+total chol	Cholesterol [Mass/volume] in Serum or Plasma
+total cholesterol	2093-3
+total kolesterol	Cholesterol
+total protein	Protein
+total sleep time	Sleep duration
+total t3	Triiodothyronine
+total t4	Thyroxine
+total thyroxine	Thyroxine (T4) [Mass/volume] in Serum or Plasma
+total triiodothyronine	Triiodothyronine
+tp	Protein
+tpo antibody	Thyroperoxidase Ab
+tpo-ab	Thyroperoxidase Ab
+tpoab	Thyroperoxidase Ab
+tppa	Treponema pallidum Ab
+tpsa	Prostate specific Ag [Mass/volume] in Serum or Plasma
+trab	Thyrotropin receptor Ab [Units/volume] in Serum
+training load	Workout intensity
+transthyretin	Prealbumin
+triacylglyceroly	14927-8
+trigliserit	Triglyceride
+triglycerides	2571-8
+triglycerides, refrig serum	Triglycerides
+triglyceridy	14927-8
+trombocyty	777-3
+trust	RPR
+tsh	3016-3
+tt	Thrombin time
+tt3	Triiodothyronine
+tt4	Thyroxine (T4) [Mass/volume] in Serum or Plasma
+ttr	Prealbumin [Mass/volume] in Serum or Plasma
+u-acr	Albumin/Creatinine [Mass Ratio] in Urine
+u-alb	Microalbumin [Mass/volume] in Urine
+u-alb/crea	Albumin/Creatinine [Mass Ratio] in Urine
+u-bil	Bilirubin.total [Presence] in Urine
+u-bld	Hemoglobin [Presence] in Urine by Test strip
+u-gluc	Glucose [Mass/volume] in Urine
+u-ket	Ketones [Mass/volume] in Urine
+u-leu	Leukocyte esterase [Presence] in Urine by Test strip
+u-nit	Nitrite [Presence] in Urine
+u-ph	pH of Urine
+u-pro	Protein [Presence] in Urine
+u-prot	Protein [Presence] in Urine
+u-sg	Specific gravity of Urine
+u-uro	Urobilinogen [Presence] in Urine
+ua	Urate
+uacr	Albumin/Creatinine [Mass Ratio] in Urine
+uglu	Glucose [Mass/volume] in Urine
+ulcer	!condition
+uma	Microalbumin [Mass/volume] in Urine
+uma-cr	Albumin/Creatinine [Mass Ratio] in Urine
+uma/cr	Albumin/Creatinine [Mass Ratio] in Urine
+unconjugated bilirubin	Bilirubin.non-glucuronidated
+uph	pH of Urine
+urea	3091-6
+uric acid	3084-1
+urinalysis	!category
+urine glucose	Glucose [Mass/volume] in Urine
+urine ketones	Ketones [Mass/volume] in Urine
+urine osmolality	Osmolality of Urine
+urine ph	pH of Urine
+urine protein	Protein [Presence] in Urine
+urine rbc	Erythrocytes [#/area] in Urine sediment by Microscopy high power field
+urine specific gravity	Specific gravity of Urine
+urine wbc	Leukocytes [#/area] in Urine sediment by Microscopy high power field
+uro	!ambiguous
+usg	Specific gravity of Urine
+visceral fat area	Visceral fat [Area] Measured
+vitamiin b12	vitamin B12
+vitamiin d (25-oh)	Calcidiol
+vitamin	!category
+vitamin b12	2132-9
+vitamin b9	Folate
+vitamin d	1989-3
+vitamin d (25-oh)	Calcidiol
+vitamin d 25-oh	Calcidiol
+vitamin d3	Calcidiol
+vitamins	!category
+vldl cholesterol	Cholesterol VLDL
+vo2max	Oxygen consumption (VO2)/Body weight [Volume Rate Content] --peak during exercise
+vápník	2000-8
+výška	8302-2
+waist	Waist Circumference at umbilicus by Tape measure
+waist circumference	Waist Circumference at umbilicus by Tape measure
+waistline	Waist Circumference at umbilicus by Tape measure
+wbc	6690-2
+wbc (hpf)	Leukocytes [#/area] in Urine sediment by Microscopy high power field
+wbc (micro)	Leukocytes [#/area] in Urine sediment by Microscopy high power field
+wbc count	WBC # Bld
+wbc(u)	Leukocyte esterase [Presence] in Urine by Test strip
+wbc/hp	Leukocytes [#/area] in Urine sediment by Microscopy high power field
+wbc/hpf	Leukocytes [#/area] in Urine sediment by Microscopy high power field
+wcc	Leukocytes [#/volume] in Blood
+white blood cell count	WBC # Bld
+white blood cells	WBC # Bld
+whooping cough	!condition
+wrist temperature	Body surface temperature
+ürik asit	Urate
+železo	14798-3
+β2-gp1	Beta 2 glycoprotein 1
+β2-mg	Beta-2-Microglobulin [Mass/volume] in Serum or Plasma
+β2m	Beta-2-Microglobulin [Mass/volume] in Serum or Plasma
+β2mg	Beta-2-Microglobulin [Mass/volume] in Serum or Plasma
+γ-gt	Gamma glutamyl transferase
+аланинаминотрансфераза	1742-6
+алат	alanine aminotransferase
+алт	1742-6
+алт (аланиновая трансаминаза)	alanine aminotransferase
+альбумин	1751-7
+альфа-амилаза	amylase
+анти-тг	thyroglobulin Ab
+анти-тпо	thyroperoxidase ab
+антитела к тиреоглобулину	thyroglobulin Ab
+антитела к тиреоглобулину (анти-тг)	thyroglobulin Ab
+антитела к тиреоидной пероксидазе	thyroperoxidase ab
+антитела к тиреопероксидазе	thyroperoxidase ab
+антитела к тиреопероксидазе (анти-тпо)	thyroperoxidase ab
+асат	aspartate aminotransferase
+асло	ASO
+аспартатаминотрансфераза	1920-8
+аст	1920-8
+аст (аспарагиновая трансаминаза)	aspartate aminotransferase
+ачтв	aPTT
+базофилы абс. к-во	basophils
+базофилы, абс.	basophils
+билирубин непрямой	bilirubin indirect
+билирубин общий	14631-6
+билирубин прямой	bilirubin direct
+вес	29463-7
+витамин 25(он) d	Calcidiol
+витамин b12	2132-9
+витамин b9	folate
+витамин d	14635-7
+витамин d (25-oh)	Calcidiol
+витамин d 25-oh	Calcidiol
+витамин в12	vitamin B12
+витамин в9	folate
+вчсрб	hs-CRP
+гамма-глутамилтранспептидаза	GGT
+гамма-глутамилтрансфераза	GGT
+гамма-гт	GGT
+ггт	2324-2
+ггтп	GGT
+гематокрит	4544-3
+гемоглобин	718-7
+гемоглобин гликированный	HbA1c
+гемоглобин общий	hemoglobin
+гликированный гемоглобин	4548-4
+гликогемоглобин	HbA1c
+гликозилированный гемоглобин	HbA1c
+глюкоза	14749-6
+глюкоза (натощак)	Fasting glucose [Mass/volume] in Serum or Plasma
+глюкоза в крови	glucose
+глюкоза натощак	14771-0
+дгэа-с	DHEA-S
+дгэа-сульфат	DHEA-S
+диабет	!condition
+диастолическое давление	8462-4
+железо	14798-3
+железо сывороточное	iron
+иммуноглобулин e	IgE total
+иммуноглобулин е	IgE total
+иммуноглобулин е (ige)	IgE total
+индекс homa-ir	Homeostasis model assessment
+индекс атерогенности	!uncoded
+инсулин натощак	Insulin [Units/volume] in Serum or Plasma --fasting
+калий	2823-3
+кальций	2000-8
+кальций ионизированный	calcium free
+кальций общий	calcium
+кетоны	!ambiguous
+клинический анализ крови	!category
+количество лейкоцитов	leukocytes
+количество тромбоцитов	platelet count
+количество эритроцитов	RBC # Bld
+коэффициент атерогенности	!uncoded
+креатинин	14682-9
+креатинкиназа	creatine kinase
+лактатдегидрогеназа	LDH
+лг	Luteinizing hormone
+лдг	LDH
+лейкоциты	6690-2
+лимфоциты абс. к-во	lymphocytes
+лимфоциты, абс.	lymphocytes
+липаза	lipase
+липидный профиль	!category
+липидный спектр	!category
+липидограмма	!category
+лпвп	14646-4
+лпнп	22748-8
+лпнп-холестерин	22748-8
+лпонп	Cholesterol VLDL
+лютеинизирующий гормон	Luteinizing hormone
+магний	2601-3
+мно	INR
+моноциты абс. к-во	monocytes
+моноциты, абс.	monocytes
+мочевая кислота	14933-6
+мочевина	22664-7
+мсhс (ср. конц. hb в эр.)	mchc
+натрий	2951-2
+нейтрофилы (общ.число)	neutrophils/leukocytes
+нейтрофилы абс. к-во	neutrophils
+нейтрофилы, абс.	neutrophils
+общая железосвязывающая способность сыворотки	TIBC
+общий анализ крови	!category
+общий анализ мочи	!category
+общий белок	protein
+общий холестерин	14647-2
+ожсс	TIBC
+паратгормон	PTH
+паратиреоидный гормон	PTH
+печеночные пробы	!category
+печёночные пробы	!category
+протромбиновое время	Prothrombin time (PT)
+пса общий	Prostate specific Ag
+пса свободный	Prostate specific Ag.free
+пульс	8867-4
+рак	!condition
+распределение эритроцитов по объему	RDW
+ревматоидный фактор	rheumatoid factor
+рост	8302-2
+с-реактивный белок	1988-5
+с-реактивный белок высокочувствительный	hs-CRP
+свободный т4	3024-7
+систолическое давление	8480-6
+скорость оседания эритроцитов	esr
+соэ	esr
+срб	1988-5
+срб высокочувствительный	hs-CRP
+среднее содержание hb в эритроците	mch
+среднее содержание гемоглобина в эритроците	mch
+средний объем эритроцита	mcv
+средний объем эритроцитов	mcv
+средняя концентрация hb в эритроците	mchc
+средняя концентрация гемоглобина в эритроците	mchc
+сывороточное железо	14798-3
+т3 общий	Triiodothyronine
+т3 свободный	free t3
+т4 общий	Thyroxine (T4) [Mass/volume] in Serum or Plasma
+т4 свободный	3024-7
+температура	!condition
+тестостерон общий	testosterone
+тиреотропный гормон	3016-3
+тиреотропный гормон (ттг)	thyroid stimulating hormone
+тиреотропный гормон -ттг	thyroid stimulating hormone
+тироксин общий	Thyroxine (T4) [Mass/volume] in Serum or Plasma
+тироксин свободный	t4 free
+триглицериды	14927-8
+трийодтиронин общий	Triiodothyronine
+трийодтиронин свободный	free t3
+тромбоциты	777-3
+ттг	3016-3
+удельный вес	!ambiguous
+ферритин	2276-4
+фибриноген	Fibrinogen [Mass/volume] in Platelet poor plasma by Coagulation assay
+фолиевая кислота	folate
+фолликулостимулирующий гормон	FSH
+фосфор	inorganic phosphate
+фосфор неорганический	inorganic phosphate
+фсг	FSH
+хлор	chloride
+хлориды	chloride
+холестерин липопротеинов высокой плотности	HDL-C
+холестерин липопротеинов высокой плотности (лпвп)	HDL-C
+холестерин липопротеинов низкой плотности	LDL-C
+холестерин липопротеинов низкой плотности (лпнп)	LDL-C
+холестерин липопротеинов очень низкой плотности	Cholesterol VLDL
+холестерин лпвп	14646-4
+холестерин лпнп	22748-8
+холестерин лпонп	Cholesterol VLDL
+холестерин не-лпвп	Cholesterol non HDL
+холестерин общий	14647-2
+холестерин-лпвп	HDL-C
+холестерин-лпнп	LDL-C
+хс лпвп	HDL-C
+хс лпнп	LDL-C
+хс-лпвп	HDL-C
+хс-лпнп	LDL-C
+ширина распределения эритроцитов	RDW
+щелочная фосфатаза	6768-6
+электролиты	!category
+эозинофилы абс. к-во	eosinophils
+эозинофилы, абс.	eosinophils
+эритроциты	789-8

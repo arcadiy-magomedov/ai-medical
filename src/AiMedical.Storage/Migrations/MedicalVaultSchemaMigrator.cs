@@ -14,13 +14,16 @@ namespace AiMedical.Storage.Migrations;
 public static class MedicalVaultSchemaMigrator
 {
     /// <summary>
-    /// Current medical vault schema migration version (ADR-012).
+    /// Current medical vault schema migration version (<c>SPEC-09</c>, <c>SPEC-11</c>, <c>SPEC-12</c>).
     /// </summary>
-    public const int CurrentVersion = 2;
+    public const int CurrentVersion = 3;
 
     private const int BaselineVersion = 1;
+    private const int MigrationV2Version = 2;
+    private const int MigrationV3Version = 3;
     private const string MigrationNameV1 = "0001_medical_vault_and_trainer_strict_baseline";
     private const string MigrationNameV2 = "0002_conversational_demographics_and_doc_text";
+    private const string MigrationNameV3 = "0003_sota_v2_series_steward_and_jobs";
     private const string GroundingCacheMigrationNameV1 = "0001_grounding_cache_strict_baseline";
 
     private const string MigrationV2Sql = """
@@ -797,6 +800,7 @@ public static class MedicalVaultSchemaMigrator
             ct).ConfigureAwait(false);
 
         await ApplyMigrationV2InternalAsync(connection, timeProvider, ct).ConfigureAwait(false);
+        await ApplyMigrationV3InternalAsync(connection, timeProvider, ct).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -854,7 +858,7 @@ public static class MedicalVaultSchemaMigrator
         CancellationToken ct)
     {
         string expectedChecksum = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(MigrationV2Sql)));
-        if (await IsMigrationVersionAlreadyAppliedAsync(connection, CurrentVersion, MigrationNameV2, expectedChecksum, ct).ConfigureAwait(false))
+        if (await IsMigrationVersionAlreadyAppliedAsync(connection, MigrationV2Version, MigrationNameV2, expectedChecksum, ct).ConfigureAwait(false))
         {
             return;
         }
@@ -886,8 +890,56 @@ public static class MedicalVaultSchemaMigrator
                     INSERT INTO schema_migrations (version, name, checksum_sha256, applied_at_utc)
                     VALUES ($version, $name, $checksum, $applied_at);
                     """;
-                recordCmd.Parameters.AddWithValue("$version", CurrentVersion);
+                recordCmd.Parameters.AddWithValue("$version", MigrationV2Version);
                 recordCmd.Parameters.AddWithValue("$name", MigrationNameV2);
+                recordCmd.Parameters.AddWithValue("$checksum", expectedChecksum);
+                recordCmd.Parameters.AddWithValue("$applied_at", SqliteValueCodec.FormatUtc(timeProvider.GetUtcNow()));
+                await recordCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            }
+
+            await transaction.CommitAsync(ct).ConfigureAwait(false);
+        }
+    }
+
+    private static async Task ApplyMigrationV3InternalAsync(
+        SqliteConnection connection,
+        TimeProvider timeProvider,
+        CancellationToken ct)
+    {
+        string expectedChecksum = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(MedicalVaultSchemaV3Sql.DdlSql)));
+        if (await IsMigrationVersionAlreadyAppliedAsync(connection, MigrationV3Version, MigrationNameV3, expectedChecksum, ct).ConfigureAwait(false))
+        {
+            return;
+        }
+
+        System.Data.Common.DbTransaction transaction = await connection.BeginTransactionAsync(ct).ConfigureAwait(false);
+        await using (transaction.ConfigureAwait(false))
+        {
+            SqliteTransaction sqliteTx = (SqliteTransaction)transaction;
+            if (!await TableHasColumnAsync(connection, sqliteTx, "patients", "vault_mutation_seq", ct).ConfigureAwait(false))
+            {
+                using SqliteCommand alterPatients = connection.CreateCommand();
+                alterPatients.Transaction = sqliteTx;
+                alterPatients.CommandText = "ALTER TABLE patients ADD COLUMN vault_mutation_seq INTEGER NOT NULL DEFAULT 1 CHECK (vault_mutation_seq >= 1);";
+                await alterPatients.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            }
+
+            using (SqliteCommand ddlCmd = connection.CreateCommand())
+            {
+                ddlCmd.Transaction = sqliteTx;
+                ddlCmd.CommandText = MedicalVaultSchemaV3Sql.DdlSql;
+                await ddlCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            }
+
+            using (SqliteCommand recordCmd = connection.CreateCommand())
+            {
+                recordCmd.Transaction = sqliteTx;
+                recordCmd.CommandText = """
+                    INSERT INTO schema_migrations (version, name, checksum_sha256, applied_at_utc)
+                    VALUES ($version, $name, $checksum, $applied_at);
+                    """;
+                recordCmd.Parameters.AddWithValue("$version", MigrationV3Version);
+                recordCmd.Parameters.AddWithValue("$name", MigrationNameV3);
                 recordCmd.Parameters.AddWithValue("$checksum", expectedChecksum);
                 recordCmd.Parameters.AddWithValue("$applied_at", SqliteValueCodec.FormatUtc(timeProvider.GetUtcNow()));
                 await recordCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);

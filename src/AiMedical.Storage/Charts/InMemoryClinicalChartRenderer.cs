@@ -24,6 +24,12 @@ public sealed class InMemoryClinicalChartRenderer : IClinicalChartRenderer
     private static readonly RgbaColor _panicPointColor = new(220, 38, 38);
     private static readonly RgbaColor _percentileLineColor = new(148, 163, 184);
     private static readonly RgbaColor _percentileMedianColor = new(13, 148, 136);
+    private static readonly RgbaColor _popBandMutedFill = new(148, 163, 184, 34);
+    private static readonly RgbaColor _popBandMutedEdge = new(100, 116, 139, 130);
+    private static readonly RgbaColor _setpointLineColor = new(4, 120, 87, 210);
+    private static readonly RgbaColor _rcvRingColor = new(147, 51, 234);
+    private static readonly RgbaColor _medStartColor = new(2, 132, 199);
+    private static readonly RgbaColor _medStopColor = new(185, 28, 28);
 
     /// <inheritdoc />
     public Task<ReadOnlyMemory<byte>> RenderBiomarkerChartPngAsync(
@@ -60,13 +66,16 @@ public sealed class InMemoryClinicalChartRenderer : IClinicalChartRenderer
             plotHeight);
 
         List<ClinicalBiomarkerChartPointDto> sortedPoints = spec.Points.OrderBy(static p => p.ObservedAtUtc).ToList();
-        (DateTimeOffset minTime, DateTimeOffset maxTime) = ResolveBiomarkerTimeBounds(sortedPoints, spec.ReferenceBands);
-        (decimal minY, decimal maxY) = ResolveBiomarkerValueBounds(sortedPoints, spec.ReferenceBands);
+        (DateTimeOffset minTime, DateTimeOffset maxTime) = ResolveBiomarkerTimeBounds(sortedPoints, spec.ReferenceBands, spec.MedicationMarkers);
+        (decimal minY, decimal maxY) = ResolveBiomarkerValueBounds(sortedPoints, spec.ReferenceBands, spec.PersonalSetpoint, spec.PersonalPrRiLow, spec.PersonalPrRiHigh);
 
+        bool hasPrRi = spec.PersonalPrRiLow.HasValue || spec.PersonalPrRiHigh.HasValue || spec.PersonalSetpoint.HasValue;
         DrawGridAndYAxisTicks(canvas, plotLeft, plotTop, plotWidth, plotHeight, minY, maxY);
         DrawXAxisDateTicks(canvas, plotLeft, plotBottom, plotWidth, minTime, maxTime, spec.LocaleTag);
-        DrawReferenceBands(canvas, spec.ReferenceBands, minTime, maxTime, minY, maxY, plotLeft, plotTop, plotBottom, plotWidth, plotHeight);
-        DrawBiomarkerSeries(canvas, sortedPoints, minTime, maxTime, minY, maxY, plotLeft, plotTop, plotWidth, plotHeight);
+        DrawReferenceBands(canvas, spec.ReferenceBands, minTime, maxTime, minY, maxY, plotLeft, plotTop, plotBottom, plotWidth, plotHeight, muteForPersonalPrRi: hasPrRi);
+        DrawPersonalPrRiOverlay(canvas, spec, minY, maxY, plotLeft, plotTop, plotBottom, plotWidth, plotHeight);
+        DrawMedicationMarkers(canvas, spec.MedicationMarkers, minTime, maxTime, plotLeft, plotTop, plotBottom, plotWidth);
+        DrawBiomarkerSeries(canvas, sortedPoints, spec.RcvExcursionTimestamps, minTime, maxTime, minY, maxY, plotLeft, plotTop, plotWidth, plotHeight);
 
         return Task.FromResult(canvas.EncodeToPng());
     }
@@ -134,8 +143,12 @@ public sealed class InMemoryClinicalChartRenderer : IClinicalChartRenderer
         int plotTop,
         int plotBottom,
         int plotWidth,
-        int plotHeight)
+        int plotHeight,
+        bool muteForPersonalPrRi)
     {
+        RgbaColor fill = muteForPersonalPrRi ? _popBandMutedFill : _refBandFill;
+        RgbaColor edge = muteForPersonalPrRi ? _popBandMutedEdge : _refBandEdge;
+
         foreach (ClinicalReferenceBandSegmentDto band in bands)
         {
             int x1 = MapTimeX(band.FromUtc, minTime, maxTime, plotLeft, plotWidth);
@@ -150,22 +163,80 @@ public sealed class InMemoryClinicalChartRenderer : IClinicalChartRenderer
 
             if (bandBottom > bandTop && x2 > x1)
             {
-                canvas.FillRect(x1, bandTop, x2 - x1, bandBottom - bandTop, _refBandFill);
+                canvas.FillRect(x1, bandTop, x2 - x1, bandBottom - bandTop, fill);
             }
 
             if (band.High.HasValue)
             {
-                canvas.DrawDashedHorizontalLine(x1, x2, bandTop, 8, 5, 2, _refBandEdge);
+                canvas.DrawDashedHorizontalLine(x1, x2, bandTop, 8, 5, 2, edge);
             }
 
             if (band.Low.HasValue)
             {
-                canvas.DrawDashedHorizontalLine(x1, x2, bandBottom, 8, 5, 2, _refBandEdge);
+                canvas.DrawDashedHorizontalLine(x1, x2, bandBottom, 8, 5, 2, edge);
             }
 
             if (!string.IsNullOrWhiteSpace(band.BandLabelLocalized))
             {
-                canvas.DrawText(x1 + 6, Math.Max(plotTop + 4, bandTop + 4), band.BandLabelLocalized, 1, _refBandEdge, Math.Max(40, x2 - x1 - 12));
+                canvas.DrawText(x1 + 6, Math.Max(plotTop + 4, bandTop + 4), band.BandLabelLocalized, 1, edge, Math.Max(40, x2 - x1 - 12));
+            }
+        }
+    }
+
+    private static void DrawPersonalPrRiOverlay(
+        PngRasterCanvas canvas,
+        ClinicalBiomarkerChartSpecDto spec,
+        decimal minY,
+        decimal maxY,
+        int plotLeft,
+        int plotTop,
+        int plotBottom,
+        int plotWidth,
+        int plotHeight)
+    {
+        int x1 = plotLeft + 2;
+        int x2 = plotLeft + plotWidth - 2;
+        if (spec.PersonalPrRiLow.HasValue || spec.PersonalPrRiHigh.HasValue)
+        {
+            int top = spec.PersonalPrRiHigh.HasValue ? MapValueY(spec.PersonalPrRiHigh.Value, minY, maxY, plotTop, plotHeight) : plotTop;
+            int bottom = spec.PersonalPrRiLow.HasValue ? MapValueY(spec.PersonalPrRiLow.Value, minY, maxY, plotTop, plotHeight) : plotBottom;
+            if (bottom > top)
+            {
+                canvas.FillRect(x1, top, x2 - x1, bottom - top, _refBandFill);
+            }
+        }
+
+        if (spec.PersonalSetpoint is decimal sp)
+        {
+            int sy = MapValueY(sp, minY, maxY, plotTop, plotHeight);
+            canvas.DrawDashedHorizontalLine(x1, x2, sy, 10, 4, 2, _setpointLineColor);
+            canvas.DrawText(x1 + 8, Math.Max(plotTop + 4, sy - 14), "Setpoint / prRI", 1, _setpointLineColor, Math.Max(60, plotWidth - 16));
+        }
+    }
+
+    private static void DrawMedicationMarkers(
+        PngRasterCanvas canvas,
+        IReadOnlyList<ClinicalChartMedicationMarkerDto>? markers,
+        DateTimeOffset minTime,
+        DateTimeOffset maxTime,
+        int plotLeft,
+        int plotTop,
+        int plotBottom,
+        int plotWidth)
+    {
+        if (markers is null || markers.Count == 0)
+        {
+            return;
+        }
+
+        foreach (ClinicalChartMedicationMarkerDto m in markers)
+        {
+            int mx = MapTimeX(m.EventAtUtc, minTime, maxTime, plotLeft, plotWidth);
+            RgbaColor color = m.IsStop ? _medStopColor : _medStartColor;
+            canvas.FillRect(mx - 1, Math.Max(plotTop + 2, plotBottom - 26), 2, 26, color);
+            if (!string.IsNullOrWhiteSpace(m.Label))
+            {
+                canvas.DrawText(Math.Min(mx + 4, plotLeft + plotWidth - 72), plotBottom - 22, m.Label, 1, color, 80);
             }
         }
     }
@@ -173,6 +244,7 @@ public sealed class InMemoryClinicalChartRenderer : IClinicalChartRenderer
     private static void DrawBiomarkerSeries(
         PngRasterCanvas canvas,
         List<ClinicalBiomarkerChartPointDto> sortedPoints,
+        IReadOnlyList<DateTimeOffset>? rcvExcursions,
         DateTimeOffset minTime,
         DateTimeOffset maxTime,
         decimal minY,
@@ -182,6 +254,7 @@ public sealed class InMemoryClinicalChartRenderer : IClinicalChartRenderer
         int plotWidth,
         int plotHeight)
     {
+        HashSet<DateTimeOffset>? rcvSet = rcvExcursions is { Count: > 0 } ? [.. rcvExcursions] : null;
         for (int i = 1; i < sortedPoints.Count; i++)
         {
             ClinicalBiomarkerChartPointDto prev = sortedPoints[i - 1];
@@ -203,6 +276,10 @@ public sealed class InMemoryClinicalChartRenderer : IClinicalChartRenderer
             int px = MapTimeX(pt.ObservedAtUtc, minTime, maxTime, plotLeft, plotWidth);
             int py = MapValueY(pt.Value, minY, maxY, plotTop, plotHeight);
             DrawBiomarkerMarker(canvas, px, py, pt.AbnormalClassification);
+            if (rcvSet is not null && rcvSet.Contains(pt.ObservedAtUtc))
+            {
+                canvas.DrawCircleRing(px, py, 12, 10, _rcvRingColor);
+            }
         }
     }
 
@@ -422,13 +499,22 @@ public sealed class InMemoryClinicalChartRenderer : IClinicalChartRenderer
 
     private static (DateTimeOffset MinTime, DateTimeOffset MaxTime) ResolveBiomarkerTimeBounds(
         List<ClinicalBiomarkerChartPointDto> points,
-        IReadOnlyList<ClinicalReferenceBandSegmentDto> bands)
+        IReadOnlyList<ClinicalReferenceBandSegmentDto> bands,
+        IReadOnlyList<ClinicalChartMedicationMarkerDto>? medMarkers)
     {
         List<DateTimeOffset> times = [.. points.Select(static p => p.ObservedAtUtc)];
         foreach (ClinicalReferenceBandSegmentDto b in bands)
         {
             times.Add(b.FromUtc);
             times.Add(b.ToUtc);
+        }
+
+        if (medMarkers is not null)
+        {
+            foreach (ClinicalChartMedicationMarkerDto m in medMarkers)
+            {
+                times.Add(m.EventAtUtc);
+            }
         }
 
         if (times.Count == 0)
@@ -444,7 +530,10 @@ public sealed class InMemoryClinicalChartRenderer : IClinicalChartRenderer
 
     private static (decimal MinY, decimal MaxY) ResolveBiomarkerValueBounds(
         List<ClinicalBiomarkerChartPointDto> points,
-        IReadOnlyList<ClinicalReferenceBandSegmentDto> bands)
+        IReadOnlyList<ClinicalReferenceBandSegmentDto> bands,
+        decimal? personalSetpoint,
+        decimal? personalLow,
+        decimal? personalHigh)
     {
         List<decimal> values = [.. points.Select(static p => p.Value)];
         foreach (ClinicalReferenceBandSegmentDto b in bands)
@@ -458,6 +547,21 @@ public sealed class InMemoryClinicalChartRenderer : IClinicalChartRenderer
             {
                 values.Add(b.High.Value);
             }
+        }
+
+        if (personalSetpoint.HasValue)
+        {
+            values.Add(personalSetpoint.Value);
+        }
+
+        if (personalLow.HasValue)
+        {
+            values.Add(personalLow.Value);
+        }
+
+        if (personalHigh.HasValue)
+        {
+            values.Add(personalHigh.Value);
         }
 
         return ExpandNumericBounds(values);

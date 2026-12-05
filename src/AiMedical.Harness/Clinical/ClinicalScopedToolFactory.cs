@@ -16,7 +16,7 @@ namespace AiMedical.Harness.Clinical;
 /// <see cref="ClinicalCalculators"/>, <see cref="UcumUnitConverter"/>, <see cref="ReferenceIntervalEvaluator"/>,
 /// and <see cref="IBiomedicalEvidenceProvider"/> with strictly zero <c>userId</c> or <c>patientId</c> parameters.
 /// </summary>
-public static class ClinicalScopedToolFactory
+public static partial class ClinicalScopedToolFactory
 {
     /// <summary>
     /// Builds the explicit per-role allowlist of closure-pinned <see cref="AIFunction"/> tools.
@@ -33,13 +33,13 @@ public static class ClinicalScopedToolFactory
 
         return role switch
         {
-            AgentRoleKind.ClinicalTriageRouter => [.. CreateTriageVaultReadTools(context), CreateUpdatePatientDemographicsTool(context)],
-            AgentRoleKind.ClinicalLabAnalyst => [.. CreateVaultReadTools(context), .. CreateCalculatorTools(context)],
+            AgentRoleKind.ClinicalTriageRouter => [.. CreateTriageVaultReadTools(context), .. CreateDataGatedFlatQueryTools(context), CreateUpdatePatientDemographicsTool(context)],
+            AgentRoleKind.ClinicalLabAnalyst => [.. CreateVaultReadTools(context), .. CreateDataGatedFlatQueryTools(context), .. CreateCalculatorTools(context), CreateComputeSeriesComparisonTool(context), CreateCodeExecSandboxTool(context)],
             AgentRoleKind.SpecialistEndocrinology
                 or AgentRoleKind.SpecialistGastroenterology
                 or AgentRoleKind.SpecialistDermatology
                 or AgentRoleKind.SpecialistPediatrics =>
-                [.. CreateVaultReadTools(context), .. CreateCalculatorTools(context), CreateBiomedicalSearchTool(context)],
+                [.. CreateVaultReadTools(context), .. CreateDataGatedFlatQueryTools(context), .. CreateCalculatorTools(context), CreateComputeSeriesComparisonTool(context), CreateCodeExecSandboxTool(context), CreateBiomedicalSearchTool(context)],
             AgentRoleKind.ClinicalSynthesis => CreateSynthesisTools(context),
             _ => [],
         };
@@ -47,7 +47,7 @@ public static class ClinicalScopedToolFactory
 
     private static List<AIFunction> CreateSynthesisTools(ClinicalScopedToolContext ctx)
     {
-        List<AIFunction> tools = [.. CreateVaultReadTools(ctx), CreateBiomedicalSearchTool(ctx)];
+        List<AIFunction> tools = [.. CreateVaultReadTools(ctx), .. CreateDataGatedFlatQueryTools(ctx), CreateComputeSeriesComparisonTool(ctx), CreateBiomedicalSearchTool(ctx)];
         if (ctx.ConsultationBroker is { } broker && broker.CurrentDepth < broker.MaxDepth)
         {
             tools.Add(CreateConsultSpecialistPersonaTool(ctx, broker));

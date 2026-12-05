@@ -174,9 +174,10 @@ public sealed partial class CopilotSdkAgentTransport : ICopilotAgentTransport
             await using (session.ConfigureAwait(false))
             {
                 using IDisposable? progressSub = AttachToolProgressSubscription(session, request);
+                MessageOptions messageOptions = BuildSessionMessageOptions(request.ScrubbedUserPrompt, request.ImageAttachments);
                 TResponse? response = await session
                     .SendAndWaitAsync<TResponse>(
-                        request.ScrubbedUserPrompt,
+                        messageOptions,
                         _schemaGeneratorOptions,
                         effectiveTimeout,
                         ct)
@@ -235,8 +236,44 @@ public sealed partial class CopilotSdkAgentTransport : ICopilotAgentTransport
                 && !trainerVerdict.LocalePurityVerified
                 && (trainerVerdict.Defects is null || trainerVerdict.Defects.Count == 0)
                 && (trainerVerdict.RevisionDirectives is null || trainerVerdict.RevisionDirectives.Count == 0),
+            AiMedical.Harness.Clinical.ClinicalVisionIntakeResultDto vision =>
+                string.IsNullOrWhiteSpace(vision.VisualObservationSummary)
+                && (vision.TableReadings is null || vision.TableReadings.Count == 0)
+                && (vision.ProseFacts is null || vision.ProseFacts.Count == 0),
             _ => false,
         };
+
+    private static MessageOptions BuildSessionMessageOptions(
+        string prompt,
+        IReadOnlyList<AgentImageAttachment>? imageAttachments)
+    {
+        if (imageAttachments is not { Count: > 0 })
+        {
+            return new MessageOptions { Prompt = prompt };
+        }
+
+        List<Attachment> attachments = new(imageAttachments.Count);
+        foreach (AgentImageAttachment image in imageAttachments)
+        {
+            if (image.SanitizedBytes.IsEmpty)
+            {
+                continue;
+            }
+
+            attachments.Add(new AttachmentBlob
+            {
+                Data = Convert.ToBase64String(image.SanitizedBytes.Span),
+                MimeType = image.MimeType,
+                DisplayName = string.IsNullOrWhiteSpace(image.DisplayName) ? "clinical-image.jpg" : image.DisplayName,
+            });
+        }
+
+        return new MessageOptions
+        {
+            Prompt = prompt,
+            Attachments = attachments.Count > 0 ? attachments : null,
+        };
+    }
 
     private async Task<TResponse> ExecuteRawJsonFallbackSessionAsync<TResponse>(
         CopilotClient client,
@@ -254,8 +291,9 @@ public sealed partial class CopilotSdkAgentTransport : ICopilotAgentTransport
         await using (fallbackSession.ConfigureAwait(false))
         {
             using IDisposable? progressSub = AttachToolProgressSubscription(fallbackSession, request);
+            MessageOptions fallbackMessage = BuildSessionMessageOptions(fallbackPrompt, request.ImageAttachments);
             AssistantMessageEvent? assistantEvent = await fallbackSession
-                .SendAndWaitAsync(new MessageOptions { Prompt = fallbackPrompt }, effectiveTimeout, ct)
+                .SendAndWaitAsync(fallbackMessage, effectiveTimeout, ct)
                 .ConfigureAwait(false);
 
             string cleanedJson = StripMarkdownJsonFences(assistantEvent?.Data?.Content);

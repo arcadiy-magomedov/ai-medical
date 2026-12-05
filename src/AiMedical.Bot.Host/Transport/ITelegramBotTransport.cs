@@ -267,6 +267,15 @@ internal interface ITelegramBotTransport
         Task.CompletedTask;
 
     /// <summary>
+    /// Removes the bot's native Telegram menu command list for an optional ISO 639-1 language code.
+    /// </summary>
+    /// <param name="languageCode">Optional two-letter language code, or <see langword="null"/> for the default list.</param>
+    /// <param name="ct">Cancellation token.</param>
+    /// <returns>A task representing the best-effort command deletion.</returns>
+    Task DeleteMyCommandsAsync(string? languageCode = null, CancellationToken ct = default) =>
+        Task.CompletedTask;
+
+    /// <summary>
     /// Retrieves the API token of a Telegram Managed Bot owned by this coordinator bot (<c>getManagedBotToken</c>).
     /// </summary>
     /// <param name="managedBotUserId">Telegram user ID of the managed bot.</param>

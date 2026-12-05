@@ -83,7 +83,7 @@ flowchart LR
 
 ## 4. Per-User SQLCipher `medical.db` Schema v3 (`STRICT` DDL with Composite Patient Ownership)
 
-All tables enforce SQLite `STRICT` typing, cross-column semantic `CHECK` invariants (`M2`), and **composite `(patient_id, entity_id)` foreign keys (`H8`)** so cross-patient contamination inside a household vault is structurally impossible at the database engine layer. Existing `clinical_documents` gains `UNIQUE (patient_id, document_id)` during the v3 migration.
+All tables enforce SQLite `STRICT` typing, cross-column semantic `CHECK` invariants (`M2`), and **composite `(patient_id, entity_id)` foreign keys (`H8`)** so cross-patient contamination inside a household vault is structurally impossible at the database engine layer. Fresh schema initialization creates `clinical_documents` with `UNIQUE (patient_id, document_id)`. Per `SPEC-12`, this release starts with empty vaults and does not migrate legacy data.
 
 ### 4.1 Extractions, Acyclic Single-Head Observations, Codings & Daily Source Election
 

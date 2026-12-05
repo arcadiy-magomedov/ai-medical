@@ -8,7 +8,7 @@
   - [`09-terminology-series-and-temporal-data-model.md`](./09-terminology-series-and-temporal-data-model.md) — Offline standardization engine (`LOINC 2.83` / `UCUM 2.2` / `ICPC-3` / molar-mass bridges), unified `series_id` streams, append-only `medical.db` Schema v3 `STRICT`, and Temporal Event Graph.
   - [`10-multimodal-ingestion-and-longitudinal-dynamics.md`](./10-multimodal-ingestion-and-longitudinal-dynamics.md) — Hybrid born-digital + Vision-LLM page/prose ingestion with Telegram confirmation cards, negation-aware journal parser, and personalized longitudinal math (`Setpoint`, `prRI`, `RCV`, `Theil-Sen` slope).
   - [`11-steward-v2-tools-sandbox-and-async-runtime.md`](./11-steward-v2-tools-sandbox-and-async-runtime.md) — Hallucination-resistant recomputable `Steward 2.0` clinical passport, flat closed-schema query tools, sandboxed `code_exec` evaluator, and AMIE two-loop durable async job engine.
-  - [`12-sota-v2-roadmap-and-migration-plan.md`](./12-sota-v2-roadmap-and-migration-plan.md) — Six-wave implementation roadmap, lossless `Schema v2 -> v3` vault migration, and quantitative evaluation gates.
+  - [`12-sota-v2-roadmap-and-migration-plan.md`](./12-sota-v2-roadmap-and-migration-plan.md) — Six-wave implementation roadmap, fresh-install schema initialization (no legacy data migration), and quantitative evaluation gates.
 
 ---
 

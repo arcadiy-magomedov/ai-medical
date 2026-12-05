@@ -16,6 +16,11 @@ namespace AiMedical.Domain.Ports;
 /// <param name="ReferenceBands">Shaded reference-interval band segments.</param>
 /// <param name="WidthPixels">Target pixel width (defaults to <c>1200</c>).</param>
 /// <param name="HeightPixels">Target pixel height (defaults to <c>720</c>).</param>
+/// <param name="PersonalSetpoint">Optional personal Empirical-Bayes setpoint line.</param>
+/// <param name="PersonalPrRiLow">Optional lower 95% personal predictive reference bound.</param>
+/// <param name="PersonalPrRiHigh">Optional upper 95% personal predictive reference bound.</param>
+/// <param name="RcvExcursionTimestamps">Optional UTC timestamps of points exceeding conservative RCV.</param>
+/// <param name="MedicationMarkers">Optional medication start/stop markers along the timeline track.</param>
 public sealed record ClinicalBiomarkerChartSpecDto(
     LoincCode LoincCode,
     UcumUnit CanonicalUnit,
@@ -27,4 +32,9 @@ public sealed record ClinicalBiomarkerChartSpecDto(
     IReadOnlyList<ClinicalBiomarkerChartPointDto> Points,
     IReadOnlyList<ClinicalReferenceBandSegmentDto> ReferenceBands,
     int WidthPixels = 1200,
-    int HeightPixels = 720);
+    int HeightPixels = 720,
+    decimal? PersonalSetpoint = null,
+    decimal? PersonalPrRiLow = null,
+    decimal? PersonalPrRiHigh = null,
+    IReadOnlyList<DateTimeOffset>? RcvExcursionTimestamps = null,
+    IReadOnlyList<ClinicalChartMedicationMarkerDto>? MedicationMarkers = null);

@@ -1,9 +1,12 @@
 using System.Diagnostics.CodeAnalysis;
 using System.Text.RegularExpressions;
+using AiMedical.Bot.Host.Jobs;
 using AiMedical.Bot.Host.Observability;
 using AiMedical.Bot.Host.Transport;
 using AiMedical.Domain.Clinical;
 using AiMedical.Domain.ControlPlane;
+using AiMedical.Domain.Ingestion;
+using AiMedical.Domain.Jobs;
 using AiMedical.Domain.Ports;
 using AiMedical.Domain.Primitives;
 using AiMedical.Harness.Clinical;
@@ -11,6 +14,7 @@ using AiMedical.Harness.Localization;
 using AiMedical.Harness.Training;
 using AiMedical.Storage.Catalog;
 using AiMedical.Storage.Charts;
+using AiMedical.Storage.Ingestion;
 using AiMedical.Storage.Migrations;
 using AiMedical.Storage.Pdf;
 using AiMedical.Storage.Repositories;
@@ -48,6 +52,7 @@ internal sealed partial class BotUpdateDispatcher : IBotUpdateDispatcher, IDispo
     private readonly AsyncLocal<ITelegramBotTransport?> _activeTransportOverride = new();
     private readonly BotSessionStateStore _stateStore = new();
     private readonly DeterministicPdfExtractor _pdfExtractor;
+    private readonly SqliteBackgroundJobRepository _jobRepository;
 
     private ITelegramBotTransport ActiveTransport => _activeTransportOverride.Value ?? _transport;
 
@@ -110,6 +115,7 @@ internal sealed partial class BotUpdateDispatcher : IBotUpdateDispatcher, IDispo
         _elicitationCoordinator = new PendingElicitationCoordinator(_timeProvider);
         _draftCoordinator = new DraftGenerationCoordinator(_timeProvider);
         _pdfExtractor = new DeterministicPdfExtractor(_catalog, _timeProvider);
+        _jobRepository = new SqliteBackgroundJobRepository(_connectionFactory, _controlPlane, _timeProvider);
     }
 
     /// <inheritdoc />
@@ -134,6 +140,7 @@ internal sealed partial class BotUpdateDispatcher : IBotUpdateDispatcher, IDispo
             if (update.StoppedGeneration is { } stopped)
             {
                 _ = _draftCoordinator.TryStopGeneration(stopped.ChatId, stopped.MessageThreadId, stopped.DraftId);
+                await CancelActiveJobsForStoppedDraftAsync(stopped.ChatId, stopped.MessageThreadId, nowUtc, ct).ConfigureAwait(false);
                 return;
             }
 
@@ -469,9 +476,9 @@ internal sealed partial class BotUpdateDispatcher : IBotUpdateDispatcher, IDispo
         DateTimeOffset nowUtc,
         CancellationToken ct)
     {
-        if (IsCommandMatch(trimmedText, "/cancel"))
+        if (IsCommandMatch(trimmedText, "/cancel") || BotNaturalIntentRouter.IsCancellation(trimmedText))
         {
-            await HandleCancelCommandAsync(update, detectedLocale, ct).ConfigureAwait(false);
+            await HandleCancelCommandAsync(update, account.UserId, detectedLocale, ct).ConfigureAwait(false);
             return true;
         }
 
@@ -531,14 +538,16 @@ internal sealed partial class BotUpdateDispatcher : IBotUpdateDispatcher, IDispo
         DateTimeOffset nowUtc,
         CancellationToken ct)
     {
-        if (activeRoute.TopicPurpose == TopicPurpose.PersonalTrainer && update.DocumentAttachment is not null)
+        if (await TryRefuseTrainerTopicUploadAsync(update, account, activeRoute, detectedLocale, ct).ConfigureAwait(false))
         {
-            await RefuseTrainerTopicUploadAsync(update, account, activeRoute, detectedLocale, ct).ConfigureAwait(false);
             return;
         }
 
-        await MedicalVaultSchemaMigrator
-            .ProvisionAndMigrateUserVaultAsync(account.UserId, _connectionFactory, _timeProvider, ct)
+        await MedicalVaultSchemaMigrator.ProvisionAndMigrateUserVaultAsync(
+                account.UserId,
+                _connectionFactory,
+                _timeProvider,
+                ct)
             .ConfigureAwait(false);
 
         PatientProfile? activePatient = await _medicalVault
@@ -550,29 +559,211 @@ internal sealed partial class BotUpdateDispatcher : IBotUpdateDispatcher, IDispo
             return;
         }
 
-        if (IsCommandMatch(trimmedText, "/whoami") || IsCommandMatch(trimmedText, "/start"))
+        if (await TryHandleRoutedTopicCommandAsync(
+                update,
+                account,
+                activePatient,
+                activeRoute,
+                detectedLocale,
+                trimmedText,
+                nowUtc,
+                ct).ConfigureAwait(false))
         {
-            await SendWhoAmICardAsync(update.ChatId, update.MessageThreadId, account, activePatient, activeRoute.TopicPurpose, detectedLocale, ct)
-                .ConfigureAwait(false);
             return;
         }
 
-        if (IsTrainerStartCommand(trimmedText))
+        if (await TryHandleSpecializedTopicTurnAsync(
+                update,
+                senderUserId,
+                account,
+                activePatient,
+                activeRoute,
+                detectedLocale,
+                trimmedText,
+                nowUtc,
+                ct).ConfigureAwait(false))
         {
-            await HandleTrainerStartCommandAsync(update, account, activePatient, detectedLocale, nowUtc, ct).ConfigureAwait(false);
-            return;
-        }
-
-        if (activeRoute.TopicPurpose == TopicPurpose.PersonalTrainer)
-        {
-            await HandlePersonalTrainerTopicTurnAsync(update, senderUserId, account, activePatient, activeRoute, detectedLocale, trimmedText, nowUtc, ct)
-                .ConfigureAwait(false);
             return;
         }
 
         SpecialistPersonaKind activePersona = SpecialistPersonaRegistry.GetByPurpose(activeRoute.TopicPurpose).PersonaKind;
         await HandleClinicalTopicTurnAsync(update, senderUserId, account, activePatient, activeRoute, activePersona, detectedLocale, trimmedText, nowUtc, ct)
             .ConfigureAwait(false);
+    }
+
+    private async Task<bool> TryHandleSpecializedTopicTurnAsync(
+        BotInboundUpdate update,
+        long senderUserId,
+        AccountRecord account,
+        PatientProfile patient,
+        TopicPatientRouteRecord route,
+        string locale,
+        string text,
+        DateTimeOffset nowUtc,
+        CancellationToken ct)
+    {
+        if (route.TopicPurpose == TopicPurpose.PersonalTrainer)
+        {
+            await HandlePersonalTrainerTopicTurnAsync(update, senderUserId, account, patient, route, locale, text, nowUtc, ct)
+                .ConfigureAwait(false);
+            return true;
+        }
+
+        if (await TryHandleNaturalExtractionDecisionAsync(update, account, patient, locale, text, nowUtc, ct).ConfigureAwait(false))
+        {
+            return true;
+        }
+
+        return await TryHandleNaturalTrainingRequestAsync(update, senderUserId, account, patient, locale, text, nowUtc, ct)
+            .ConfigureAwait(false);
+    }
+
+    private async Task<bool> TryRefuseTrainerTopicUploadAsync(
+        BotInboundUpdate update,
+        AccountRecord account,
+        TopicPatientRouteRecord route,
+        string locale,
+        CancellationToken ct)
+    {
+        if (route.TopicPurpose != TopicPurpose.PersonalTrainer || update.DocumentAttachment is null)
+        {
+            return false;
+        }
+
+        await RefuseTrainerTopicUploadAsync(update, account, route, locale, ct).ConfigureAwait(false);
+        return true;
+    }
+
+    private async Task<bool> TryHandleRoutedTopicCommandAsync(
+        BotInboundUpdate update,
+        AccountRecord account,
+        PatientProfile patient,
+        TopicPatientRouteRecord route,
+        string locale,
+        string text,
+        DateTimeOffset nowUtc,
+        CancellationToken ct)
+    {
+        if (IsCommandMatch(text, "/whoami") || IsCommandMatch(text, "/start"))
+        {
+            await SendWhoAmICardAsync(update.ChatId, update.MessageThreadId, account, patient, route.TopicPurpose, locale, ct)
+                .ConfigureAwait(false);
+            return true;
+        }
+
+        if (IsTrainerStartCommand(text))
+        {
+            await HandleTrainerStartCommandAsync(update, account, patient, locale, nowUtc, ct).ConfigureAwait(false);
+            return true;
+        }
+
+        return false;
+    }
+
+    private async Task<bool> TryHandleNaturalTrainingRequestAsync(
+        BotInboundUpdate update,
+        long senderUserId,
+        AccountRecord account,
+        PatientProfile patient,
+        string detectedLocale,
+        string text,
+        DateTimeOffset nowUtc,
+        CancellationToken ct)
+    {
+        if (!BotNaturalIntentRouter.IsTrainingRequest(text))
+        {
+            return false;
+        }
+
+        string trainerTopicTitle = BotLocalizedTextCatalog.FormatTrainerTopicTitle(patient.DisplayName);
+        (int trainerThreadId, bool createdNewTopic) = await EnsurePersonalTrainerTopicRouteAsync(
+            update.ChatId,
+            account.UserId,
+            patient,
+            trainerTopicTitle,
+            nowUtc,
+            ct).ConfigureAwait(false);
+        TopicPatientRouteRecord? trainerRoute = await _controlPlane
+            .GetTopicRouteByPatientAndPurposeAsync(account.UserId, patient.PatientId, TopicPurpose.PersonalTrainer, ct)
+            .ConfigureAwait(false);
+        if (trainerRoute is null)
+        {
+            throw new InvalidOperationException("Personal Trainer route was not persisted after creation.");
+        }
+
+        if (createdNewTopic)
+        {
+            await SendAndPinTrainerWelcomeCardAsync(
+                update.ChatId,
+                account.UserId,
+                patient,
+                trainerThreadId,
+                pinMessage: true,
+                detectedLocale,
+                ct).ConfigureAwait(false);
+        }
+
+        if (update.MessageThreadId != trainerThreadId)
+        {
+            await SendTrainerTopicPointerReplyAsync(
+                update.ChatId,
+                update.MessageThreadId,
+                trainerTopicTitle,
+                trainerThreadId,
+                detectedLocale,
+                ct).ConfigureAwait(false);
+        }
+
+        await HandlePersonalTrainerTopicTurnAsync(
+            update with { MessageThreadId = trainerThreadId },
+            senderUserId,
+            account,
+            patient,
+            trainerRoute,
+            detectedLocale,
+            text,
+            nowUtc,
+            ct).ConfigureAwait(false);
+        return true;
+    }
+
+    private async Task<bool> TryHandleNaturalExtractionDecisionAsync(
+        BotInboundUpdate update,
+        AccountRecord account,
+        PatientProfile patient,
+        string locale,
+        string text,
+        DateTimeOffset nowUtc,
+        CancellationToken ct)
+    {
+        bool confirm = BotNaturalIntentRouter.IsExtractionConfirmation(text);
+        bool discard = BotNaturalIntentRouter.IsExtractionRejection(text);
+        if (!confirm && !discard)
+        {
+            return false;
+        }
+
+        SqliteExtractionStagingRepository repo = new(_connectionFactory, _timeProvider);
+        StagedExtractionDraftRecord? draft = await repo.GetLatestPendingDraftAsync(
+            account.UserId,
+            account.VaultKdfSalt,
+            patient.PatientId,
+            ct).ConfigureAwait(false);
+        if (draft is null)
+        {
+            return false;
+        }
+
+        await ProcessExtractionDecisionAsync(
+            update,
+            account,
+            patient,
+            locale,
+            discard,
+            draft.ExtractionId,
+            nowUtc,
+            ct).ConfigureAwait(false);
+        return true;
     }
 
     private async Task DispatchCallbackQueryAsync(
@@ -613,6 +804,12 @@ internal sealed partial class BotUpdateDispatcher : IBotUpdateDispatcher, IDispo
             return;
         }
 
+        if (data.StartsWith("hitl:", StringComparison.Ordinal))
+        {
+            await HandleHitlExtractionCallbackAsync(update, account, detectedLocale, data, nowUtc, ct).ConfigureAwait(false);
+            return;
+        }
+
         if (data.StartsWith("chart:", StringComparison.Ordinal))
         {
             await HandleClinicalChartCallbackAsync(update, account, detectedLocale, data, nowUtc, ct).ConfigureAwait(false);
@@ -632,10 +829,16 @@ internal sealed partial class BotUpdateDispatcher : IBotUpdateDispatcher, IDispo
         }
     }
 
-    private async Task HandleCancelCommandAsync(BotInboundUpdate update, string locale, CancellationToken ct)
+    private async Task HandleCancelCommandAsync(BotInboundUpdate update, Guid userId, string locale, CancellationToken ct)
     {
         _stateStore.ClearAllWizardsForThread(update.ChatId, update.MessageThreadId);
         _ = _elicitationCoordinator.CancelForThread(update.ChatId, update.MessageThreadId);
+        _ = await _jobRepository.CancelActiveJobsInThreadAsync(
+            userId,
+            update.ChatId,
+            update.MessageThreadId,
+            _timeProvider.GetUtcNow(),
+            ct).ConfigureAwait(false);
 
         string message = LanguageMirroringService.NormalizeLocale(locale) switch
         {

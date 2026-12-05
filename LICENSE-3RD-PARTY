@@ -1,0 +1,50 @@
+Third-Party Terminology & Reference Data Notices
+================================================
+
+`src/AiMedical.ClinicalEngine/Resources/` ships offline clinical terminology,
+unit-of-measure, symptom/condition, molar-mass, and biological-variation
+datasets used by the deterministic C# standardization and longitudinal engine.
+Nothing in this repository derives from UMLS Metathesaurus or SNOMED CT.
+
+  Artifact                                       Upstream / License             Notice File
+  ---------------------------------------------  -----------------------------  ----------------------------------------------------------------------
+  loinc/loinc_clinical_cut.tsv.gz                LOINC 2.83 (Regenstrief)       src/AiMedical.ClinicalEngine/Resources/loinc/fhir_loinc_bundle.NOTICE
+  loinc/loinc_aliases_multilingual.tsv.gz        LOINC 2.83 LinguisticVariants  src/AiMedical.ClinicalEngine/Resources/loinc/fhir_loinc_bundle.NOTICE
+  loinc/panel_terms.tsv                          LOINC codes + Apache-2.0       ported/adapted from thetahealth/mirobody (Apache-2.0)
+  loinc/resolver_overrides.tsv                   Apache-2.0                     curated EN/RU/CS overrides + thetahealth/mirobody (Apache-2.0)
+  ucum/ucum-essence.xml                          UCUM 2.2 verbatim              src/AiMedical.ClinicalEngine/Resources/ucum/ucum-essence.NOTICE
+  ucum/UCUM-LICENSE.md                           UCUM License 1.1               src/AiMedical.ClinicalEngine/Resources/ucum/UCUM-LICENSE.md
+  molar/analytes.tsv                             Apache-2.0                     ported from thetahealth/mirobody (Apache-2.0)
+  molar/codes.tsv                                LOINC codes + Apache-2.0       ported from thetahealth/mirobody (Apache-2.0)
+  icpc3/icpc3.tsv                                ICPC-3 S & D verbatim          src/AiMedical.ClinicalEngine/Resources/icpc3/icpc3.NOTICE (CC BY-ND)
+  icpc3/symptoms_{en,ru,cs}.tsv                  Apache-2.0                     thetahealth/mirobody (Apache-2.0) + ai-medical Czech mappings
+  icpc3/conditions_{en,ru,cs}.tsv                Apache-2.0                     thetahealth/mirobody (Apache-2.0) + ai-medical Czech mappings
+  dose_forms.tsv                                 UCUM annotations + Apache-2.0  thetahealth/mirobody (Apache-2.0) + RU/CS surface aliases
+  variation/open_biological_variation.tsv        CC BY 4.0 / Open-Access        per-row DOI & license tags (Foy et al. Nature 2024, etc.; zero EFLM DB)
+
+1. LOINC (Regenstrief Institute, Inc.)
+   This product includes all or a portion of the LOINC(R) table, LOINC panels
+   and forms file, LOINC document ontology file, and/or LOINC hierarchies file,
+   or is derived from one or more of the foregoing, subject to a license from
+   Regenstrief Institute, Inc. LOINC is a registered United States trademark of
+   Regenstrief Institute, Inc. (LOINC 2.83).
+
+2. UCUM (Unified Code for Units of Measure)
+   Copyright 1999-2024 Regenstrief Institute, Inc. All rights reserved.
+   `ucum-essence.xml` v2.2 (SHA-256 dfccea1b5dc284245ebae97edd1dc03c45864da4e87df55bc9851797b4fd0b61)
+   is distributed unmodified under the UCUM License, Version 1.1.
+
+3. ICPC-3 (WONCA / ICPC-3 Consortium)
+   `icpc3/icpc3.tsv` contains the S and D components of ICPC-3 verbatim under
+   Creative Commons Attribution-NoDerivatives 4.0 (CC BY-ND 4.0). No ICPC-3
+   preferred term is modified or translated; multilingual surface phrase tables
+   are independent Apache-2.0 mappings.
+
+4. Mirobody Domain Kernel & Curated Tables
+   Ported to C# (.NET 10) from https://github.com/thetahealth/mirobody under
+   the Apache License, Version 2.0.
+
+5. PdfPig (UglyToad.PdfPig 0.1.16) & Jint (4.18.2)
+   - PdfPig is licensed under the Apache License, Version 2.0.
+   - Jint is licensed under the BSD 2-Clause License.
+

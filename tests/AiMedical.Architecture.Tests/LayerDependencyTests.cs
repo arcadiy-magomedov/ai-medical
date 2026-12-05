@@ -153,7 +153,7 @@ public sealed class LayerDependencyTests
     }
 
     [Fact]
-    public void Cli_Should_Not_Depend_On_BotHost_Harness_Grounding_ClinicalEngine_Or_Chat_Sdks()
+    public void Cli_Should_Not_Depend_On_BotHost_Harness_Grounding_Or_Chat_Sdks()
     {
         var result = Types.InAssembly(CliAssemblyMarker.Assembly)
             .ShouldNot()
@@ -161,7 +161,6 @@ public sealed class LayerDependencyTests
                 "AiMedical.Bot.Host",
                 "AiMedical.Harness",
                 "AiMedical.Grounding",
-                "AiMedical.ClinicalEngine",
                 "Microsoft.Copilot",
                 "Telegram.Bot")
             .GetResult();
@@ -179,7 +178,7 @@ public sealed class LayerDependencyTests
         { "AiMedical.Storage", ["AiMedical.ClinicalEngine", "AiMedical.Grounding", "AiMedical.Harness", "AiMedical.Bot.Host", "AiMedical.Cli", "Microsoft.Copilot", "Azure.Core", "Azure.Identity", "System.CommandLine", "Telegram.Bot"] },
         { "AiMedical.Harness", ["AiMedical.Storage", "AiMedical.Bot.Host", "AiMedical.Cli", "Microsoft.Data.Sqlite", "System.CommandLine", "Telegram.Bot"] },
         { "AiMedical.Bot.Host", ["AiMedical.Cli"] },
-        { "AiMedical.Cli", ["AiMedical.Bot.Host", "AiMedical.Harness", "AiMedical.Grounding", "AiMedical.ClinicalEngine", "Microsoft.Copilot", "Telegram.Bot"] },
+        { "AiMedical.Cli", ["AiMedical.Bot.Host", "AiMedical.Harness", "AiMedical.Grounding", "Microsoft.Copilot", "Telegram.Bot"] },
     };
 
     [Theory]

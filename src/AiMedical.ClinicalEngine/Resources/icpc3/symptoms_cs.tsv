@@ -1,0 +1,52 @@
+# Czech patient language -> ICPC-3 S component. Apache-2.0.
+surface	code	note
+horečka	AS03	
+horecka	AS03	
+zvýšená teplota	AS03	
+zvysena teplota	AS03	
+zimnice	AS02	
+únava	AS04	
+unava	AS04	
+slabost	AS04	
+mdloba	AS07	
+synkopa	AS07	
+otoky	AS09	
+noční pocení	AS10.01	
+nocni poceni	AS10.01	
+bolest na hrudi	AS12	
+bolest	!too-broad	
+bolest břicha	DS01	
+bolest bricha	DS01	
+bolest žaludku	DS02	
+pálení žáhy	DS03	
+paleni zahy	DS03	
+nadýmání	DS08	
+nevolnost	DS09	
+zvracení	DS10	
+zvraceni	DS10	
+průjem	DS11	
+prujem	DS11	
+zácpa	DS12	
+zacpa	DS12	
+bolest hlavy	NS01	
+migréna	NS02	
+migrena	NS02	
+závrať	NS04	
+zavrat	NS04	
+motání hlavy	NS04	
+kašel	RS05	
+kasel	RS05	
+dušnost	RS02	
+dusnost	RS02	
+bolest v krku	RS11	
+rýma	RS07	
+ryma	RS07	
+bušení srdce	KS04	
+buseni srdce	KS04	
+bolest zad	LS02	
+bolest kloubů	LS19	
+bolest kolene	LS15	
+vyrážka	SS06	
+vyrazka	SS06	
+svědění	SS02	
+nespavost	PS06	

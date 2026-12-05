@@ -371,6 +371,26 @@ internal sealed class TelegramBotClientAdapter : ITelegramBotTransport
     }
 
     /// <inheritdoc />
+    [SuppressMessage("Design", "CA1031:Do not catch general exception types", Justification = "Best-effort menu command removal must never prevent polling startup.")]
+    public async Task DeleteMyCommandsAsync(string? languageCode = null, CancellationToken ct = default)
+    {
+        try
+        {
+            await _botClient.DeleteMyCommands(
+                languageCode: languageCode,
+                cancellationToken: ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch
+        {
+            // Menu command removal is best-effort.
+        }
+    }
+
+    /// <inheritdoc />
     public Task<string> GetManagedBotTokenAsync(
         long managedBotUserId,
         CancellationToken ct = default)

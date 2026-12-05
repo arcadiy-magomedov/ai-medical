@@ -7,6 +7,21 @@
 
 ---
 
+## v2 Override — Natural-Language Interaction (2026-12-05)
+
+**Implemented for v2 release.** This contract supersedes the user-facing slash-command requirements elsewhere in this specification and the earlier v1 specifications.
+
+- **No command vocabulary for users:** All Telegram workflows must be available through ordinary conversation, including onboarding questions, patient selection, training goals and plans, workout logging, document interpretation, longitudinal comparisons, charts, specialist consultation, help, and cancellation. Users must never need to type `/trainer start`, `/chart`, `/consult`, or another slash command to complete a workflow.
+- **Context-aware routing:** Interpret the message together with the active patient, specialist, conversation, and pending action. Do not require a separate trainer activation command or discard the original request when routing to a specialist. Understand paraphrases in English, Russian, and Czech rather than replacing slash commands with a fixed set of magic phrases.
+- **Clarify before acting:** Ask a short natural-language question when the patient, requested action, or parameters are ambiguous. Keep patient isolation, authorization checks, medical safety gates, and explicit confirmation for sensitive changes. Natural-language intent is not authorization.
+- **Conversational confirmations:** Accept explicit natural-language confirmation, rejection, and correction of the identified pending action. Inline buttons may remain optional shortcuts, but must not be the only way to proceed. Bind confirmations to the requesting user, patient, and pending action; an ambiguous "yes" must not commit an unrelated draft.
+- **No command-driven guidance:** Welcome messages, help, error replies, and the Telegram command menu must not instruct users to use slash commands for product features. Telegram-generated `/start <token>` invitation payloads remain a transport-level onboarding mechanism, not a command users must compose. The operator's local `aimed` CLI is unaffected.
+- **Cancellation and long-running work:** Ordinary requests such as "stop" or "cancel that" must cancel the relevant pending task without waiting for its reasoning loop to finish. Acknowledgments and follow-up questions must remain conversational.
+
+**Acceptance:** End-to-end bot scenarios must demonstrate a first training request without prior activation, subsequent workout logging, a requested biomarker chart, specialist consultation, patient clarification, extraction confirmation/correction, and cancellation using only ordinary messages and uploaded files. Verify paraphrases and multi-turn context in EN / RU / CS, including ambiguous patient references and stale confirmations. Tests must exercise the actual dispatcher and persisted effects, not only an intent classifier.
+
+---
+
 ## 1. Runtime Topology, Assembly Boundaries & Configuration Contract
 
 `ai-medical` runs entirely on a private home server behind NAT with **zero inbound ports, webhooks, reverse proxies, tunnels, or hosted Mini Apps** (ADR-001). Two executable `.NET 10` composition roots share `{DataRoot}` under the strict ADR-007, ADR-010 & ADR-011 Clean Architecture DAG:

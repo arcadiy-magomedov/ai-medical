@@ -3,15 +3,20 @@ using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using AiMedical.Bot.Host.Jobs;
 using AiMedical.Bot.Host.Transport;
 using AiMedical.ClinicalEngine.ReferenceRanges;
 using AiMedical.Domain.Clinical;
 using AiMedical.Domain.ControlPlane;
+using AiMedical.Domain.Ingestion;
+using AiMedical.Domain.Jobs;
 using AiMedical.Domain.Ports;
 using AiMedical.Domain.Primitives;
+using AiMedical.Domain.Standardization;
 using AiMedical.Harness.Abstractions;
 using AiMedical.Harness.Clinical;
 using AiMedical.Harness.Localization;
+using AiMedical.Storage.Ingestion;
 using AiMedical.Storage.Pdf;
 using AiMedical.Storage.Repositories;
 using Microsoft.Data.Sqlite;
@@ -55,10 +60,9 @@ internal sealed partial class BotUpdateDispatcher
             return;
         }
 
-        if (StartsWithCommand(trimmedText, "/chart"))
+        if (BotNaturalIntentRouter.TryGetChartQuery(trimmedText, out string chartQuery))
         {
-            string analyteQuery = ExtractCommandArguments(trimmedText, "/chart");
-            await RenderAndSendClinicalBiomarkerChartAsync(update.ChatId, activeRoute.MessageThreadId, activePatient, clinicalScope, analyteQuery, detectedLocale, nowUtc, ct)
+            await RenderAndSendClinicalBiomarkerChartAsync(update.ChatId, activeRoute.MessageThreadId, activePatient, clinicalScope, chartQuery, detectedLocale, nowUtc, ct)
                 .ConfigureAwait(false);
             return;
         }
@@ -72,8 +76,22 @@ internal sealed partial class BotUpdateDispatcher
 
         if (!string.IsNullOrWhiteSpace(trimmedText))
         {
-            await RunSpecialtyClinicalTurnAsync(update.ChatId, activeRoute.MessageThreadId, senderUserId, account.UserId, activePatient, activePersona, trimmedText, detectedLocale, nowUtc, ct)
-                .ConfigureAwait(false);
+            Guid? persistedRouteId = update.DedicatedBotPersona is null && activeRoute.MessageThreadId > 0
+                ? activeRoute.RouteId
+                : null;
+            await RunSpecialtyClinicalTurnAsync(
+                update.ChatId,
+                activeRoute.MessageThreadId,
+                senderUserId,
+                account.UserId,
+                activePatient,
+                activePersona,
+                trimmedText,
+                detectedLocale,
+                nowUtc,
+                ct,
+                sourceUpdateId: update.UpdateId,
+                routeId: persistedRouteId).ConfigureAwait(false);
         }
     }
 
@@ -101,9 +119,9 @@ internal sealed partial class BotUpdateDispatcher
     {
         string hint = LanguageMirroringService.NormalizeLocale(locale) switch
         {
-            LanguageMirroringService.RussianLocale => "Для работы с тренировками и дневником нагрузок отправьте /trainer start или перейдите в выделенную тему Personal Trainer.",
-            LanguageMirroringService.CzechLocale => "Pro tréninkový deník odešlete /trainer start nebo přejděte do vyhrazeného tématu Personal Trainer.",
-            _ => "Send /trainer start or open your dedicated Personal Trainer thread for training goals, routines, and progress charts.",
+            LanguageMirroringService.RussianLocale => "Опишите цель или тренировку обычным сообщением — я направлю запрос персональному тренеру.",
+            LanguageMirroringService.CzechLocale => "Popište svůj cíl nebo trénink běžnou zprávou — předám požadavek osobnímu trenérovi.",
+            _ => "Describe your goal or workout in an ordinary message and I will route it to the Personal Trainer.",
         };
         return _transport.SendTextMessageAsync(chatId, threadId, hint, ct: ct);
     }
@@ -119,7 +137,12 @@ internal sealed partial class BotUpdateDispatcher
         string trimmedText,
         string detectedLocale,
         DateTimeOffset nowUtc,
-        CancellationToken ct)
+        CancellationToken ct,
+        long sourceUpdateId = 0L,
+        Guid? routeId = null,
+        IReadOnlyList<AgentImageAttachment>? imageAttachments = null,
+        EncryptedBlobDescriptor? attachedBlob = null,
+        string? attachedBlobMimeType = null)
     {
         SqlitePatientClinicalScope clinicalScope = CreateClinicalScope(userId, activePatient, chatId, threadId, detectedLocale);
         DraftStreamSession draft = await _draftCoordinator
@@ -133,11 +156,28 @@ internal sealed partial class BotUpdateDispatcher
                 try
                 {
                     await ExecuteStreamedClinicalTurnCoreAsync(
-                        chatId, threadId, senderUserId, userId, activePatient, clinicalScope, activePersona, trimmedText, detectedLocale, nowUtc, draft)
-                        .ConfigureAwait(false);
+                        chatId,
+                        threadId,
+                        senderUserId,
+                        userId,
+                        activePatient,
+                        clinicalScope,
+                        activePersona,
+                        trimmedText,
+                        detectedLocale,
+                        nowUtc,
+                        draft,
+                        sourceUpdateId,
+                        routeId,
+                        imageAttachments,
+                        attachedBlob,
+                        attachedBlobMimeType).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException) when (draft.WasStoppedByUser && !ct.IsCancellationRequested)
                 {
+                    _ = await _jobRepository
+                        .CancelActiveJobsInThreadAsync(userId, chatId, threadId, _timeProvider.GetUtcNow(), ct)
+                        .ConfigureAwait(false);
                     _ = await ActiveTransport
                         .SendTextMessageAsync(chatId, threadId, FormatGenerationStoppedNotice(detectedLocale), protectContent: true, ct: ct)
                         .ConfigureAwait(false);
@@ -146,7 +186,7 @@ internal sealed partial class BotUpdateDispatcher
         }
     }
 
-    [SuppressMessage("Major Code Smell", "S107:Methods should not have too many parameters", Justification = "Streams live progress drafts, runs local specialist consultations, and persists rich clinical guidance.")]
+    [SuppressMessage("Major Code Smell", "S107:Methods should not have too many parameters", Justification = "Streams live progress drafts, runs local specialist consultations, and persists rich clinical guidance via durable outbox.")]
     private async Task ExecuteStreamedClinicalTurnCoreAsync(
         long chatId,
         int threadId,
@@ -158,9 +198,40 @@ internal sealed partial class BotUpdateDispatcher
         string trimmedText,
         string detectedLocale,
         DateTimeOffset nowUtc,
-        DraftStreamSession draft)
+        DraftStreamSession draft,
+        long sourceUpdateId,
+        Guid? routeId,
+        IReadOnlyList<AgentImageAttachment>? imageAttachments = null,
+        EncryptedBlobDescriptor? attachedBlob = null,
+        string? attachedBlobMimeType = null)
     {
         CancellationToken turnCt = draft.TurnToken;
+        TopicPurpose purpose = SpecialistPersonaRegistry.GetByPersona(activePersona).Purpose;
+        DurableTurnEnvelope envelope = new(
+            SourceUpdateId: sourceUpdateId,
+            UserId: userId,
+            PatientId: activePatient.PatientId,
+            SenderUserId: senderUserId,
+            TelegramChatId: chatId,
+            MessageThreadId: threadId,
+            RouteId: routeId,
+            TopicPurpose: purpose,
+            ActivePersona: activePersona,
+            DetectedLocale: detectedLocale,
+            PromptText: trimmedText,
+            ForceTrainerOrchestrator: false,
+            ReceivedAtUtc: nowUtc,
+            AttachedBlobId: attachedBlob?.BlobId,
+            AttachedBlobSha256Hex: attachedBlob?.PlaintextSha256Hex,
+            AttachedBlobMimeType: attachedBlobMimeType);
+
+        BackgroundJobRecord? claimedJob = await AcceptRelayAndClaimLiveTurnJobAsync(envelope, BackgroundJobKind.ClinicalConsultation, turnCt)
+            .ConfigureAwait(false);
+        if (claimedJob is null)
+        {
+            return;
+        }
+
         IReadOnlySet<string> knownPatientNames = await ResolveKnownPatientNamesAsync(userId, activePatient, turnCt).ConfigureAwait(false);
         ExactClinicalAge initialAge = activePatient.GetCurrentAge(_timeProvider);
         string headerLine = BotLocalizedTextCatalog.FormatPatientContextHeader(detectedLocale, activePatient, initialAge, TopicPurpose.Clinical);
@@ -169,7 +240,7 @@ internal sealed partial class BotUpdateDispatcher
             userId, activePatient, chatId, threadId, detectedLocale, knownPatientNames, draft, turnCt).ConfigureAwait(false);
 
         ClinicalTurnResultDto turnResult = await _clinicalOrchestrator
-            .ExecuteTurnAsync(clinicalScope, trimmedText, elicitationBridge, knownPatientNames, activePersona, consultationHub, draft, turnCt)
+            .ExecuteTurnAsync(clinicalScope, trimmedText, elicitationBridge, knownPatientNames, activePersona, consultationHub, draft, imageAttachments, turnCt)
             .ConfigureAwait(false);
 
         PatientProfile latestPatient = await clinicalScope.GetPatientProfileAsync(turnCt).ConfigureAwait(false);
@@ -177,21 +248,18 @@ internal sealed partial class BotUpdateDispatcher
         string formattedMarkdown = RichMessageFormatter.FormatClinicalTurnMarkdown(
             activePersona, latestPatient, latestAge, turnResult, consultationHub.CompletedConsultations, detectedLocale);
 
-        await draft.StreamVerifiedPreviewAsync(formattedMarkdown, turnCt).ConfigureAwait(false);
-        _ = await ActiveTransport.SendRichMessageAsync(chatId, threadId, formattedMarkdown, inlineKeyboard: null, protectContent: true, ct: turnCt).ConfigureAwait(false);
+        string[] chartLoincCodes = turnResult.Advice.RequestedCharts?
+            .Select(static c => c.LoincCode?.Value)
+            .OfType<string>()
+            .Where(static v => !string.IsNullOrWhiteSpace(v))
+            .ToArray() ?? [];
 
-        if (turnResult.Advice.RequestedCharts is { Count: > 0 } requestedCharts)
-        {
-            SqlitePatientClinicalScope chartScope = CreateClinicalScope(userId, latestPatient, chatId, threadId, detectedLocale);
-            foreach (ClinicalChartRequestDto chartReq in requestedCharts)
-            {
-                if (chartReq.LoincCode is LoincCode reqLoinc)
-                {
-                    await RenderAndSendClinicalBiomarkerChartAsync(chatId, threadId, latestPatient, chartScope, reqLoinc.Value, detectedLocale, nowUtc, turnCt)
-                        .ConfigureAwait(false);
-                }
-            }
-        }
+        _ = await StageAndDeliverOutboxAsync(
+            userId,
+            claimedJob,
+            new DurableOutboxPayload(formattedMarkdown, chartLoincCodes),
+            draft,
+            turnCt).ConfigureAwait(false);
     }
 
     [SuppressMessage("Major Code Smell", "S107:Methods should not have too many parameters", Justification = "Internal upload pipeline binding verified account, patient, scope, and timestamp.")]
@@ -261,15 +329,44 @@ internal sealed partial class BotUpdateDispatcher
             return;
         }
 
+        if (!isPdf)
+        {
+            await HandleClinicalImageUploadAsync(
+                update,
+                senderUserId,
+                account,
+                activePatient,
+                clinicalScope,
+                rawBytes,
+                detectedLocale,
+                nowUtc,
+                ct).ConfigureAwait(false);
+            return;
+        }
+
         string sha256Hex = Convert.ToHexStringLower(SHA256.HashData(rawBytes));
         if (await IsDuplicateDocumentAsync(clinicalScope, sha256Hex, update.ChatId, update.MessageThreadId, activePatient.DisplayName, detectedLocale, ct).ConfigureAwait(false))
         {
             return;
         }
 
-        ExtractedClinicalPdfDocument extracted = isPdf
-            ? await _pdfExtractor.ExtractAsync(rawBytes, ct).ConfigureAwait(false)
-            : CreateEmptyImageExtraction(detectedLocale);
+        ExtractedClinicalPdfDocument extracted = await _pdfExtractor.ExtractAsync(rawBytes, ct).ConfigureAwait(false);
+        if (await TryHandleScannedPdfVisionUploadAsync(
+                update,
+                senderUserId,
+                account,
+                activePatient,
+                clinicalScope,
+                attachment,
+                rawBytes,
+                sha256Hex,
+                extracted,
+                detectedLocale,
+                nowUtc,
+                ct).ConfigureAwait(false))
+        {
+            return;
+        }
 
         EncryptedBlobDescriptor savedBlob = await SealRawAttachmentToVaultAsync(account.UserId, activePatient.PatientId, rawBytes, sha256Hex, nowUtc, ct)
             .ConfigureAwait(false);
@@ -439,22 +536,80 @@ internal sealed partial class BotUpdateDispatcher
         IReadOnlyList<LabObservationRecord> observations = await NormalizeExtractedLabObservationsAsync(extracted, targetPatient, documentId, nowUtc, ct)
             .ConfigureAwait(false);
 
-        ClinicalDocumentRecord documentRecord = BuildVerifiedDocumentRecord(documentId, targetPatient.PatientId, savedBlob, mimeType, originalFilename, extracted, observations.Count, matchMode, nowUtc);
+        IReadOnlyList<TableExtractedReadingDraft> ruleReadings = extracted.LabRows.Count == 0
+            ? TableRuleExtractor.ExtractPage(extracted.RedactedFullText).Readings
+            : [];
+        ClinicalDocumentRecord documentRecord = BuildVerifiedDocumentRecord(
+            documentId,
+            targetPatient.PatientId,
+            savedBlob,
+            mimeType,
+            originalFilename,
+            extracted,
+            observations.Count + ruleReadings.Count,
+            matchMode,
+            nowUtc);
         await _medicalVault.CommitVerifiedDocumentWithObservationsAsync(account.UserId, documentRecord, observations, ct).ConfigureAwait(false);
         await AppendDocumentVerifiedAuditAsync(account.UserId, chatId, targetThreadId, targetPatient.PatientId, matchMode, nowUtc, ct).ConfigureAwait(false);
 
-        ExactClinicalAge age = targetPatient.GetCurrentAge(_timeProvider);
-        string summaryMarkdown = RichMessageFormatter.FormatDocumentIngestionMarkdown(targetPatient, age, extracted, observations, locale);
-        LoincCode? primaryLoinc = observations.Select(static o => o.LoincCode).FirstOrDefault(static c => c is not null);
+        if (ruleReadings.Count > 0)
+        {
+            StagedExtractionDraftRecord draft = CreateRuleTableExtractionDraft(targetPatient.PatientId, documentId, ruleReadings, nowUtc);
+            await StageAndSendHitlExtractionCardAsync(
+                account,
+                targetPatient,
+                chatId,
+                targetThreadId,
+                draft,
+                locale,
+                ct).ConfigureAwait(false);
+            return targetPatient;
+        }
+
+        await SendVerifiedUploadSummaryAsync(targetPatient, chatId, targetThreadId, extracted, observations, locale, ct).ConfigureAwait(false);
+        return targetPatient;
+    }
+
+    private async Task SendVerifiedUploadSummaryAsync(
+        PatientProfile patient,
+        long chatId,
+        int threadId,
+        ExtractedClinicalPdfDocument extracted,
+        IReadOnlyList<LabObservationRecord> observations,
+        string locale,
+        CancellationToken ct)
+    {
+        ExactClinicalAge age = patient.GetCurrentAge(_timeProvider);
+        string summaryMarkdown = RichMessageFormatter.FormatDocumentIngestionMarkdown(patient, age, extracted, observations, locale);
+        LoincCode? primaryLoinc = observations.Select(static observation => observation.LoincCode).FirstOrDefault(static code => code is not null);
         IReadOnlyList<IReadOnlyList<BotInlineButton>>? chartButtons = primaryLoinc is null
             ? null
             : [[new BotInlineButton(TrendChartButtonLabel(locale), $"chart:{primaryLoinc.Value}")]];
 
-        _ = await ActiveTransport.SendRichMessageAsync(chatId, targetThreadId, summaryMarkdown, inlineKeyboard: chartButtons, protectContent: true, ct: ct)
-            .ConfigureAwait(false);
-
-        return targetPatient;
+        _ = await ActiveTransport.SendRichMessageAsync(
+            chatId,
+            threadId,
+            summaryMarkdown,
+            inlineKeyboard: chartButtons,
+            protectContent: true,
+            ct: ct).ConfigureAwait(false);
     }
+
+    private static StagedExtractionDraftRecord CreateRuleTableExtractionDraft(
+        Guid patientId,
+        Guid sourceDocumentId,
+        IReadOnlyList<TableExtractedReadingDraft> readings,
+        DateTimeOffset nowUtc) =>
+        new(
+            ExtractionId: UuidV7.NewUuidV7(nowUtc),
+            PatientId: patientId,
+            SourceDocumentId: sourceDocumentId,
+            SourceKind: "rules:table@v2",
+            Status: "awaiting_user_confirmation",
+            RequiresHitlConfirmation: true,
+            TableReadings: readings,
+            ProseFacts: [],
+            CreatedAtUtc: nowUtc);
 
     [SuppressMessage("Major Code Smell", "S107:Methods should not have too many parameters", Justification = "Maps verified blob and PDF header metadata into ClinicalDocumentRecord.")]
     private static ClinicalDocumentRecord BuildVerifiedDocumentRecord(
@@ -1002,6 +1157,11 @@ internal sealed partial class BotUpdateDispatcher
             locale,
             nowUtc,
             ct).ConfigureAwait(false);
+
+        if (resealed.BlobId != quarantined.BlobId)
+        {
+            _ = await _blobStore.DeleteBlobAsync(account.UserId, quarantined.BlobId, ct).ConfigureAwait(false);
+        }
     }
 
     private static bool IsQuarantinedDocumentCompatibleWithTargetPatient(
@@ -1134,18 +1294,7 @@ internal sealed partial class BotUpdateDispatcher
         DateTimeOffset nowUtc,
         CancellationToken ct)
     {
-        if (_blobStore is AesGcmEncryptedBlobStore aesStore)
-        {
-            return await aesStore.ResealForPatientAsync(
-                userId,
-                sourcePatientId,
-                targetPatientId,
-                blobId,
-                sha256Hex,
-                nowUtc,
-                ct).ConfigureAwait(false);
-        }
-
+        Guid immutableVersionBlobId = UuidV7.NewUuidV7(nowUtc);
         Stream plaintextStream = await _blobStore
             .OpenDecryptedReadAsync(userId, sourcePatientId, blobId, sha256Hex, ct)
             .ConfigureAwait(false);
@@ -1155,7 +1304,7 @@ internal sealed partial class BotUpdateDispatcher
                 new SaveEncryptedBlobRequest(
                     UserId: userId,
                     PatientId: targetPatientId,
-                    BlobId: blobId,
+                    BlobId: immutableVersionBlobId,
                     ExpectedPlaintextSha256Hex: sha256Hex,
                     EncryptedAtUtc: nowUtc),
                 plaintextStream,
@@ -1335,17 +1484,26 @@ internal sealed partial class BotUpdateDispatcher
         DateTimeOffset nowUtc,
         CancellationToken ct)
     {
-        IReadOnlyList<LabObservationRecord> allLabs = await clinicalScope
-            .GetLabObservationsAsync(loincFilter: null, fromUtc: null, toUtc: null, maxResults: 500, ct)
+        IReadOnlyList<ActiveSeriesObservationRecord> activeRows = await clinicalScope
+            .QueryActiveSeriesObservationsAsync(null, null, null, int.MaxValue, ct)
             .ConfigureAwait(false);
 
-        (LoincCode? targetLoinc, List<LabObservationRecord> series) = await ResolveChartSeriesAsync(allLabs, analyteQuery, locale, ct)
+        List<BiomarkerChartObservation> allRows = activeRows.Select(ToChartObservation).ToList();
+        (LoincCode? targetLoinc, List<BiomarkerChartObservation> series) = await ResolveChartSeriesAsync(allRows, analyteQuery, locale, ct)
             .ConfigureAwait(false);
 
         if (targetLoinc is null || series.Count == 0)
         {
-            await SendEmptyBiomarkerChartNoticeAsync(chatId, messageThreadId, locale, ct).ConfigureAwait(false);
-            return;
+            IReadOnlyList<LabObservationRecord> legacyRows = await clinicalScope
+                .GetLabObservationsAsync(null, null, null, int.MaxValue, ct)
+                .ConfigureAwait(false);
+            allRows = legacyRows.Select(ToChartObservation).ToList();
+            (targetLoinc, series) = await ResolveChartSeriesAsync(allRows, analyteQuery, locale, ct).ConfigureAwait(false);
+            if (targetLoinc is null || series.Count == 0)
+            {
+                await SendEmptyBiomarkerChartNoticeAsync(chatId, messageThreadId, locale, ct).ConfigureAwait(false);
+                return;
+            }
         }
 
         ExactClinicalAge age = patient.GetAgeAt(DateOnly.FromDateTime(nowUtc.UtcDateTime));
@@ -1357,7 +1515,7 @@ internal sealed partial class BotUpdateDispatcher
             .RenderBiomarkerChartPngAsync(spec, ct)
             .ConfigureAwait(false);
 
-        string analyteTitle = series[0].CanonicalAnalyteNameEn ?? series[0].RawAnalyteName;
+        string analyteTitle = series[0].DisplayNameEn;
         string disclaimer = SafetyDisclaimers.GetClinicalDisclaimer(normalizedLocale, confirmedPediatric);
         string caption = $"{patient.DisplayName} — {analyteTitle} ({spec.CanonicalUnit.Value}, LOINC {targetLoinc.Value})\n{disclaimer}";
         if (caption.Length > 1000)
@@ -1390,39 +1548,43 @@ internal sealed partial class BotUpdateDispatcher
         PatientProfile patient,
         ExactClinicalAge age,
         LoincCode targetLoinc,
-        List<LabObservationRecord> series,
+        List<BiomarkerChartObservation> series,
         string normalizedLocale)
     {
-        UcumUnit canonicalUnit = series[0].CanonicalUcumUnit ?? new UcumUnit("1");
-        string analyteTitle = series[0].CanonicalAnalyteNameEn ?? series[0].RawAnalyteName;
+        UcumUnit canonicalUnit = new(string.IsNullOrWhiteSpace(series[0].CanonicalUnitUcum) ? "1" : series[0].CanonicalUnitUcum);
+        string analyteTitle = series[0].DisplayNameEn;
         List<ClinicalBiomarkerChartPointDto> points = [];
         int segmentIdx = 0;
-        AssayMethodology? previousMethod = series[0].AssayMethodology;
+        string previousMethod = series[0].MethodEquivalenceKey;
 
         for (int i = 0; i < series.Count; i++)
         {
-            LabObservationRecord obs = series[i];
-            if (obs.NumericValueCanonical is not decimal value)
+            BiomarkerChartObservation obs = series[i];
+            if (obs.CanonicalValue is not decimal value)
             {
                 continue;
             }
 
-            if (i > 0 && obs.AssayMethodology != previousMethod)
+            if (i > 0 && !string.Equals(obs.MethodEquivalenceKey, previousMethod, StringComparison.Ordinal))
             {
                 segmentIdx++;
-                previousMethod = obs.AssayMethodology;
+                previousMethod = obs.MethodEquivalenceKey;
             }
 
-            points.Add(new ClinicalBiomarkerChartPointDto(obs.SpecimenCollectedAtUtc, value, obs.EvaluatedAbnormalFlag, segmentIdx));
+            points.Add(new ClinicalBiomarkerChartPointDto(
+                obs.ObservedAtUtc,
+                value,
+                obs.Abnormality,
+                segmentIdx));
         }
 
         List<ClinicalReferenceBandSegmentDto> bands = [];
         DateTimeOffset minTime = points[0].ObservedAtUtc;
         DateTimeOffset maxTime = points[^1].ObservedAtUtc == minTime ? minTime.AddDays(1) : points[^1].ObservedAtUtc;
-        LabObservationRecord latestObs = series[^1];
-        if (latestObs.EffectiveReferenceRangeLow.HasValue || latestObs.EffectiveReferenceRangeHigh.HasValue)
+        BiomarkerChartObservation latestObs = series[^1];
+        if (latestObs.CanonicalRefLow.HasValue || latestObs.CanonicalRefHigh.HasValue)
         {
-            bands.Add(new ClinicalReferenceBandSegmentDto(minTime.AddDays(-1), maxTime.AddDays(1), latestObs.EffectiveReferenceRangeLow, latestObs.EffectiveReferenceRangeHigh, "Ref"));
+            bands.Add(new ClinicalReferenceBandSegmentDto(minTime.AddDays(-1), maxTime.AddDays(1), latestObs.CanonicalRefLow, latestObs.CanonicalRefHigh, "Ref"));
         }
 
         string subtitle = patient.IsDemographicsConfirmed
@@ -1441,60 +1603,114 @@ internal sealed partial class BotUpdateDispatcher
             ReferenceBands: bands);
     }
 
-    private async Task<(LoincCode? Loinc, List<LabObservationRecord> Series)> ResolveChartSeriesAsync(
-        IReadOnlyList<LabObservationRecord> allLabs,
+    private async Task<(LoincCode? Loinc, List<BiomarkerChartObservation> Series)> ResolveChartSeriesAsync(
+        IReadOnlyList<BiomarkerChartObservation> allRows,
         string analyteQuery,
         string locale,
         CancellationToken ct)
     {
-        List<LabObservationRecord> quantitative = allLabs
-            .Where(static o => o.NumericValueCanonical.HasValue && o.LoincCode is not null)
+        List<BiomarkerChartObservation> quantitative = allRows
+            .Where(static row => row.CanonicalValue.HasValue
+                && string.Equals(row.CodeSystem, "loinc", StringComparison.Ordinal)
+                && LoincCode.TryParse(row.CodeValue, out _))
             .ToList();
         if (quantitative.Count == 0)
         {
             return (null, []);
         }
 
-        LoincCode? resolvedLoinc = null;
+        string? resolvedCode = null;
         if (!string.IsNullOrWhiteSpace(analyteQuery))
         {
             if (LoincCode.TryParse(analyteQuery.Trim(), out LoincCode? directLoinc))
             {
-                resolvedLoinc = directLoinc;
+                resolvedCode = directLoinc.Value;
             }
             else
             {
                 AnalyteCatalogMatch? match = await _catalog
                     .LookupAnalyteAsync(analyteQuery.Trim(), specimenMatrixHint: null, languageTagHint: locale, ct)
                     .ConfigureAwait(false);
-                resolvedLoinc = match?.LoincCode;
+                resolvedCode = match?.LoincCode?.Value;
             }
 
-            if (resolvedLoinc is null)
+            if (resolvedCode is null)
             {
-                LabObservationRecord? fuzzy = quantitative.LastOrDefault(
-                    o => (o.CanonicalAnalyteNameEn?.Contains(analyteQuery, StringComparison.OrdinalIgnoreCase) ?? false)
-                         || o.RawAnalyteName.Contains(analyteQuery, StringComparison.OrdinalIgnoreCase));
-                resolvedLoinc = fuzzy?.LoincCode;
+                BiomarkerChartObservation? fuzzy = quantitative.LastOrDefault(row =>
+                    row.DisplayNameEn.Contains(analyteQuery, StringComparison.OrdinalIgnoreCase)
+                    || row.NameText.Contains(analyteQuery, StringComparison.OrdinalIgnoreCase));
+                resolvedCode = fuzzy?.CodeValue;
             }
         }
         else
         {
-            resolvedLoinc = quantitative[^1].LoincCode;
+            resolvedCode = quantitative[^1].CodeValue;
         }
 
-        if (resolvedLoinc is null)
+        if (!LoincCode.TryParse(resolvedCode, out LoincCode? resolvedLoinc))
         {
             return (null, []);
         }
 
-        List<LabObservationRecord> filtered = quantitative
-            .Where(o => o.LoincCode == resolvedLoinc)
-            .OrderBy(static o => o.SpecimenCollectedAtUtc)
+        List<BiomarkerChartObservation> filtered = quantitative
+            .Where(row => string.Equals(row.CodeValue, resolvedLoinc.Value, StringComparison.Ordinal))
+            .OrderBy(static row => row.ObservedAtUtc)
             .ToList();
 
         return filtered.Count > 0 ? (resolvedLoinc, filtered) : (null, []);
     }
+
+    private static BiomarkerChartObservation ToChartObservation(ActiveSeriesObservationRecord row) =>
+        new(
+            row.CodeSystem,
+            row.CodeValue,
+            string.IsNullOrWhiteSpace(row.DisplayNameEn) ? row.NameText : row.DisplayNameEn,
+            row.NameText,
+            row.CanonicalValue,
+            row.CanonicalUnitUcum,
+            row.ObservedAtUtc,
+            row.MethodEquivalenceKey,
+            ParseComputedFlag(row.ComputedFlag) ?? LabAbnormalityClassification.Indeterminate,
+            row.CanonicalRefLow,
+            row.CanonicalRefHigh);
+
+    private static BiomarkerChartObservation ToChartObservation(LabObservationRecord row) =>
+        new(
+            row.LoincCode is null ? "local" : "loinc",
+            row.LoincCode?.Value ?? string.Empty,
+            row.CanonicalAnalyteNameEn ?? row.RawAnalyteName,
+            row.RawAnalyteName,
+            row.NumericValueCanonical,
+            row.CanonicalUcumUnit?.Value ?? "1",
+            row.SpecimenCollectedAtUtc,
+            row.AssayMethodology?.ToString() ?? string.Empty,
+            row.EvaluatedAbnormalFlag,
+            row.EffectiveReferenceRangeLow ?? row.LabReferenceRangeLow,
+            row.EffectiveReferenceRangeHigh ?? row.LabReferenceRangeHigh);
+
+    private sealed record BiomarkerChartObservation(
+        string CodeSystem,
+        string CodeValue,
+        string DisplayNameEn,
+        string NameText,
+        decimal? CanonicalValue,
+        string CanonicalUnitUcum,
+        DateTimeOffset ObservedAtUtc,
+        string MethodEquivalenceKey,
+        LabAbnormalityClassification Abnormality,
+        decimal? CanonicalRefLow,
+        decimal? CanonicalRefHigh);
+
+    private static LabAbnormalityClassification? ParseComputedFlag(string flag) =>
+        flag switch
+        {
+            "N" => LabAbnormalityClassification.Normal,
+            "L" => LabAbnormalityClassification.Low,
+            "LL" => LabAbnormalityClassification.CriticalPanicLow,
+            "H" => LabAbnormalityClassification.High,
+            "HH" => LabAbnormalityClassification.CriticalPanicHigh,
+            _ => null,
+        };
 
     private static string TrendChartButtonLabel(string locale) =>
         LanguageMirroringService.NormalizeLocale(locale) switch
@@ -1523,28 +1739,6 @@ internal sealed partial class BotUpdateDispatcher
             DocumentIdentityBranch.SameDobUnrecognizedNameVariant => "name_variant_same_dob",
             _ => "missing_header_identity",
         };
-
-    private static ExtractedClinicalPdfDocument CreateEmptyImageExtraction(string locale)
-    {
-        string bcp47 = LanguageMirroringService.NormalizeLocale(locale) switch
-        {
-            LanguageMirroringService.RussianLocale => "ru-RU",
-            LanguageMirroringService.CzechLocale => "cs-CZ",
-            _ => "en-US",
-        };
-
-        return new ExtractedClinicalPdfDocument(
-            ExtractedHeaderName: null,
-            ExtractedHeaderDateOfBirth: null,
-            WasBirthDateDerivedFromNationalId: false,
-            NationalIdentifierRedacted: false,
-            DetectedLanguageTag: bcp47,
-            SourceFacilityName: null,
-            SpecimenCollectedAtUtc: null,
-            RedactedLines: [],
-            RedactedFullText: string.Empty,
-            LabRows: []);
-    }
 
     private static bool TryDetectSupportedMimeType(ReadOnlySpan<byte> bytes, out string mimeType, out bool isPdf)
     {

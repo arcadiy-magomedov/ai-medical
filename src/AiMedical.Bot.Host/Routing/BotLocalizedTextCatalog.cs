@@ -72,19 +72,19 @@ internal static class BotLocalizedTextCatalog
                 "Отправьте медицинский документ (PDF или снимок лабораторного отчёта, выписки или заключения) либо задайте клинический вопрос в свободной форме. " +
                 "Дата рождения и базовый анамнез определяются автоматически из загруженных отчётов или уточняются в диалоге.\n\n" +
                 "Рекомендация по приватности Telegram: включите автоудаление сообщений (24 ч - 7 дней), отключите предпросмотр уведомлений на экране блокировки и автосохранение в галерею.\n\n" +
-                $"Команды: /whoami, /topics, /patients, /dependant add, /chart.\n\n{disclaimer}",
+                $"Задавайте вопросы и описывайте цели обычными сообщениями; если мне понадобится уточнение или подтверждение, я спрошу.\n\n{disclaimer}",
             LanguageMirroringService.CzechLocale =>
                 $"General Physician — {selfProfile.DisplayName} (vlákno #{threadText}).\n\n" +
                 "Nahrajte klinický dokument (PDF nebo snímek laboratorního nálezu či lékařské zprávy) nebo napište svůj dotaz. " +
                 "Datum narození a základní anamnéza se doplní automaticky z nahrané zprávy nebo přirozeně v rozhovoru.\n\n" +
                 "Doporučení pro soukromí v Telegramu: zapněte automatické mazání zpráv (24 h - 7 dní), vypněte náhledy oznámení na zamčené obrazovce a ukládání do galerie.\n\n" +
-                $"Příkazy: /whoami, /topics, /patients, /dependant add, /chart.\n\n{disclaimer}",
+                $"Pište své otázky a cíle běžnými zprávami; pokud budu potřebovat upřesnění nebo potvrzení, zeptám se.\n\n{disclaimer}",
             _ =>
                 $"General Physician — {selfProfile.DisplayName} (thread #{threadText}).\n\n" +
                 "Upload a clinical PDF or image (laboratory report, specialist note, or diagnostic summary) or ask a clinical question directly. " +
                 "Your date of birth and baseline history will be populated automatically from uploaded reports or noted naturally during conversation.\n\n" +
                 "Telegram privacy note: consider enabling a 24h-7d chat auto-delete timer, disabling lock-screen message previews, and turning off save-to-gallery.\n\n" +
-                $"Commands: /whoami, /topics, /patients, /dependant add, /chart.\n\n{disclaimer}",
+                $"Describe what you need in ordinary messages; I will ask if clarification or confirmation is needed.\n\n{disclaimer}",
         };
     }
 
@@ -101,9 +101,9 @@ internal static class BotLocalizedTextCatalog
         };
         string footer = normalized switch
         {
-            LanguageMirroringService.RussianLocale => "Откройте нужную тему выше для консультации или тренировок, либо напишите вопрос или загрузите документ прямо здесь. Команды: /topics, /patients, /dependant add.",
-            LanguageMirroringService.CzechLocale => "Otevřete vybrané vlákno výše pro konzultaci nebo trénink, případně napište dotaz či nahrajte zprávu přímo sem. Příkazy: /topics, /patients, /dependant add.",
-            _ => "Open either thread above for clinical consultation or strength coaching, or send clinical questions and documents directly here. Commands: /topics, /patients, /dependant add.",
+            LanguageMirroringService.RussianLocale => "Напишите вопрос, расскажите о тренировочной цели или загрузите документ прямо здесь. Если понадобится, я сам направлю запрос нужному специалисту.",
+            LanguageMirroringService.CzechLocale => "Napište dotaz, popište svůj tréninkový cíl nebo sem nahrajte dokument. Pokud bude třeba, předám požadavek správnému specialistovi.",
+            _ => "Ask a clinical question, describe a training goal, or upload a document here. I will route your request to the right specialist when needed.",
         };
 
         return FormatTopicDirectoryMessage(header, topics, footer);

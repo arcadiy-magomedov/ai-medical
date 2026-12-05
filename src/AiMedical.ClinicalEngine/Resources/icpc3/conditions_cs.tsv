@@ -1,0 +1,21 @@
+# Czech patient language -> ICPC-3 D component. Apache-2.0.
+surface	code	note
+hypertenze	KD73	
+vysoký krevní tlak	KD73	
+vysoky krevni tlak	KD73	
+diabetes mellitus	TD90	
+cukrovka	TD90	
+diabetes 2. typu	TD90	
+diabetes 1. typu	TD89	
+hypotyreóza	TD86	
+hypotyreoza	TD86	
+hypertyreóza	TD85	
+astma	RD93	
+celiakie	DD99	
+dna	TD92	
+anémie	BD80	
+anemie	BD80	
+chudokrevnost	BD80	
+dyslipidémie	TD93	
+hypercholesterolemie	TD93	
+obezita	TD82	

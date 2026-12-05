@@ -69,11 +69,41 @@ public static class StructuredResponseNormalizer
                 Defects = trainerVerdict.Defects ?? [],
                 RevisionDirectives = trainerVerdict.RevisionDirectives ?? [],
             },
+            ClinicalVisionIntakeResultDto vision => NormalizeVisionIntake(vision),
             _ => response,
         };
 
         return (TResponse)normalized;
     }
+
+    private static ClinicalVisionIntakeResultDto NormalizeVisionIntake(ClinicalVisionIntakeResultDto vision) =>
+        vision with
+        {
+            VisualObservationSummary = vision.VisualObservationSummary ?? string.Empty,
+            TableReadings = vision.TableReadings?
+                .Where(static r => r is not null)
+                .Select(static r => r with
+                {
+                    PanelHeadingText = r.PanelHeadingText ?? string.Empty,
+                    NameText = r.NameText ?? string.Empty,
+                    ValueText = r.ValueText ?? string.Empty,
+                    UnitText = r.UnitText ?? string.Empty,
+                    RefRangeText = r.RefRangeText ?? string.Empty,
+                    PrintedFlagText = r.PrintedFlagText ?? string.Empty,
+                })
+                .ToList() ?? [],
+            ProseFacts = vision.ProseFacts?
+                .Where(static f => f is not null)
+                .Select(static f => f with
+                {
+                    VerbatimQuote = f.VerbatimQuote ?? string.Empty,
+                    NameText = f.NameText ?? string.Empty,
+                    ValueText = f.ValueText ?? string.Empty,
+                    UnitText = f.UnitText ?? string.Empty,
+                    Polarity = string.IsNullOrWhiteSpace(f.Polarity) ? "present" : f.Polarity,
+                })
+                .ToList() ?? [],
+        };
 
     private static GroundedClinicalAdviceDto NormalizeClinicalAdvice(GroundedClinicalAdviceDto advice)
     {

@@ -1,6 +1,7 @@
 using AiMedical.Domain.Clinical;
 using AiMedical.Domain.Ports;
 using AiMedical.Domain.Primitives;
+using AiMedical.Domain.Steward;
 using AiMedical.Grounding.Security;
 using AiMedical.Harness.Abstractions;
 using AiMedical.Harness.Security;
@@ -46,4 +47,19 @@ public sealed record ClinicalScopedToolContext(
     /// Gets or initializes the optional real-time streaming progress sink.
     /// </summary>
     public ITurnProgressSink? ProgressSink { get; init; }
+
+    /// <summary>
+    /// Gets or initializes the data-gating flags hiding empty flat record tools when zero rows exist in a domain (<c>SPEC-11</c> Part B.1).
+    /// </summary>
+    public ClinicalDataDomainAvailability? AvailableDataDomains { get; init; }
+
+    /// <summary>
+    /// Gets or initializes the verified <c>Steward 2.0</c> clinical passport hydrated for the turn.
+    /// </summary>
+    public StewardClinicalPassportDto? StewardPassport { get; init; }
+
+    /// <summary>
+    /// Gets or initializes optional metadata-stripped images attached to the current multimodal clinical turn.
+    /// </summary>
+    public IReadOnlyList<AgentImageAttachment>? ImageAttachments { get; init; }
 }
