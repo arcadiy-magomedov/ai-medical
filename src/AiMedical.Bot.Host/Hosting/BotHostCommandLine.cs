@@ -87,6 +87,7 @@ internal static partial class BotHostCommandLine
         IReadOnlyDictionary<string, string?> env = environmentOverride ?? SnapshotProcessEnvironment();
         List<string> bindingErrors = [];
         (TelegramOptions tgOptions, LlmInferenceOptions infOptions) = BindCredentialsAndInferenceOptions(env, bindingErrors);
+        MiniAppOptions miniAppOptions = BindMiniAppOptions(env, bindingErrors);
         BotSecretRedactor redactor = new(
             tgOptions,
             infOptions,
@@ -95,12 +96,14 @@ internal static partial class BotHostCommandLine
                 GetEnv(env, "COPILOT_GITHUB_TOKEN"),
                 GetEnv(env, "GH_TOKEN"),
                 GetEnv(env, "GITHUB_TOKEN"),
-            ]);
+            ],
+            miniAppOptions);
 
         (RootCommand rootCommand, Func<int> readHostExitCode) = CreateRootCommand(
             env,
             tgOptions,
             infOptions,
+            miniAppOptions,
             bindingErrors,
             redactor,
             error,
@@ -116,6 +119,7 @@ internal static partial class BotHostCommandLine
         IReadOnlyDictionary<string, string?> env,
         TelegramOptions tgOptions,
         LlmInferenceOptions infOptions,
+        MiniAppOptions miniAppOptions,
         IReadOnlyList<string> bindingErrors,
         BotSecretRedactor redactor,
         TextWriter? error,
@@ -140,6 +144,7 @@ internal static partial class BotHostCommandLine
                 env,
                 tgOptions,
                 infOptions,
+                miniAppOptions,
                 bindingErrors,
                 redactor,
                 error,
@@ -214,6 +219,7 @@ internal static partial class BotHostCommandLine
         IReadOnlyDictionary<string, string?> env,
         TelegramOptions tgOptions,
         LlmInferenceOptions infOptions,
+        MiniAppOptions miniAppOptions,
         IReadOnlyList<string> credentialAndInferenceBindingErrors,
         BotSecretRedactor redactor,
         TextWriter? error,
@@ -223,26 +229,7 @@ internal static partial class BotHostCommandLine
     {
         List<string> validationErrors = [.. credentialAndInferenceBindingErrors];
         AiMedHostOptions hostOptions = BindHostOptions(cliDataRoot, env, validationErrors);
-        BotHostOptionsValidator validator = new();
-
-        ValidateOptionsResult tgCheck = validator.Validate(Options.DefaultName, tgOptions);
-        ValidateOptionsResult hostCheck = validator.Validate(Options.DefaultName, hostOptions);
-        ValidateOptionsResult infCheck = validator.Validate(Options.DefaultName, infOptions);
-
-        if (tgCheck.Failed && tgCheck.Failures is not null)
-        {
-            validationErrors.AddRange(tgCheck.Failures);
-        }
-
-        if (hostCheck.Failed && hostCheck.Failures is not null)
-        {
-            validationErrors.AddRange(hostCheck.Failures);
-        }
-
-        if (infCheck.Failed && infCheck.Failures is not null)
-        {
-            validationErrors.AddRange(infCheck.Failures);
-        }
+        ValidateAllStartupOptions(tgOptions, hostOptions, infOptions, miniAppOptions, validationErrors);
 
         if (validationErrors.Count > 0)
         {
@@ -262,11 +249,33 @@ internal static partial class BotHostCommandLine
             options.SingleLine = true;
             options.TimestampFormat = "yyyy-MM-ddTHH:mm:ssZ ";
         });
-        builder.Services.AddAiMedicalBotHost(tgOptions, hostOptions, infOptions, timeProvider);
+        builder.Services.AddAiMedicalBotHost(tgOptions, hostOptions, infOptions, timeProvider, miniAppOptions);
         configureOverrides?.Invoke(builder.Services);
         builder.Services.UseRedactingLoggerProviders();
 
         return await RunBuiltHostUntilShutdownAsync(builder.Build(), ct).ConfigureAwait(false);
+    }
+
+    private static void ValidateAllStartupOptions(
+        TelegramOptions tgOptions,
+        AiMedHostOptions hostOptions,
+        LlmInferenceOptions infOptions,
+        MiniAppOptions miniAppOptions,
+        List<string> validationErrors)
+    {
+        BotHostOptionsValidator validator = new();
+        AppendOptionFailures(validator.Validate(Options.DefaultName, tgOptions), validationErrors);
+        AppendOptionFailures(validator.Validate(Options.DefaultName, hostOptions), validationErrors);
+        AppendOptionFailures(validator.Validate(Options.DefaultName, infOptions), validationErrors);
+        AppendOptionFailures(validator.Validate(Options.DefaultName, miniAppOptions), validationErrors);
+    }
+
+    private static void AppendOptionFailures(ValidateOptionsResult result, List<string> target)
+    {
+        if (result.Failed && result.Failures is not null)
+        {
+            target.AddRange(result.Failures);
+        }
     }
 
     private static async Task<int> RunBuiltHostUntilShutdownAsync(IHost host, CancellationToken ct)
@@ -394,6 +403,47 @@ internal static partial class BotHostCommandLine
         TelegramOptions tg = BindTelegramOptions(env);
         LlmInferenceOptions inf = BindInferenceOptions(env, bindingErrors);
         return (tg, inf);
+    }
+
+    internal static MiniAppOptions BindMiniAppOptions(
+        IReadOnlyDictionary<string, string?> env,
+        ICollection<string>? bindingErrors = null)
+    {
+        ArgumentNullException.ThrowIfNull(env);
+        List<string> sink = [];
+        ICollection<string> errors = bindingErrors ?? sink;
+
+        bool enabled = TryParseStrictBoolean(GetEnv(env, "AIMED__MINIAPP__ENABLED"), "AIMED__MINIAPP__ENABLED", fallback: false, errors);
+        bool allowLoopback = TryParseStrictBoolean(GetEnv(env, "AIMED__MINIAPP__ALLOWLOOPBACKHTTP"), "AIMED__MINIAPP__ALLOWLOOPBACKHTTP", fallback: false, errors);
+        int ttlMinutes = ParseOptionalInt(GetEnv(env, "AIMED__MINIAPP__SESSIONTTLMINUTES"), "AIMED__MINIAPP__SESSIONTTLMINUTES", 1440, errors);
+        int pollWait = ParseOptionalInt(GetEnv(env, "AIMED__MINIAPP__POLLWAITSECONDS"), "AIMED__MINIAPP__POLLWAITSECONDS", 25, errors);
+
+        return new MiniAppOptions
+        {
+            Enabled = enabled,
+            PublicBaseUrl = NullIfBlank(GetEnv(env, "AIMED__MINIAPP__PUBLICBASEURL")),
+            RelayBaseUrl = NullIfBlank(GetEnv(env, "AIMED__MINIAPP__RELAYBASEURL")),
+            HostPublishToken = NullIfBlank(GetEnv(env, "AIMED__MINIAPP__HOSTPUBLISHTOKEN")),
+            SessionTtlMinutes = ttlMinutes,
+            PollWaitSeconds = pollWait,
+            AllowLoopbackHttp = allowLoopback,
+        };
+    }
+
+    private static int ParseOptionalInt(string? raw, string envVarName, int fallback, ICollection<string> errors)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return fallback;
+        }
+
+        if (int.TryParse(raw.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsed))
+        {
+            return parsed;
+        }
+
+        errors.Add($"{envVarName} specifies an invalid integer value.");
+        return fallback;
     }
 
     private static TelegramOptions BindTelegramOptions(IReadOnlyDictionary<string, string?> env) =>

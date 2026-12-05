@@ -1,5 +1,7 @@
 using AiMedical.Bot.Host.Configuration;
 using AiMedical.Bot.Host.Jobs;
+using AiMedical.Bot.Host.MiniApp.Reducers;
+using AiMedical.Bot.Host.MiniApp.Relay;
 using AiMedical.Bot.Host.Observability;
 using AiMedical.Bot.Host.Routing;
 using AiMedical.Bot.Host.Transport;
@@ -42,23 +44,27 @@ internal static class BotHostServiceCollectionExtensions
     /// <param name="hostOptions">Configured <see cref="AiMedHostOptions"/>.</param>
     /// <param name="inferenceOptions">Configured <see cref="LlmInferenceOptions"/>.</param>
     /// <param name="timeProvider">Optional deterministic <see cref="TimeProvider"/>.</param>
+    /// <param name="miniAppOptions">Optional Two-Phase E2EE <see cref="MiniAppOptions"/>.</param>
     /// <returns>The configured <see cref="IServiceCollection"/>.</returns>
     public static IServiceCollection AddAiMedicalBotHost(
         this IServiceCollection services,
         TelegramOptions telegramOptions,
         AiMedHostOptions hostOptions,
         LlmInferenceOptions inferenceOptions,
-        TimeProvider? timeProvider = null)
+        TimeProvider? timeProvider = null,
+        MiniAppOptions? miniAppOptions = null)
     {
         ArgumentNullException.ThrowIfNull(services);
         ArgumentNullException.ThrowIfNull(telegramOptions);
         ArgumentNullException.ThrowIfNull(hostOptions);
         ArgumentNullException.ThrowIfNull(inferenceOptions);
 
+        MiniAppOptions effectiveMiniApp = miniAppOptions ?? new MiniAppOptions();
         services.TryAddSingleton(timeProvider ?? TimeProvider.System);
         services.AddSingleton<IValidateOptions<TelegramOptions>, BotHostOptionsValidator>();
         services.AddSingleton<IValidateOptions<AiMedHostOptions>, BotHostOptionsValidator>();
         services.AddSingleton<IValidateOptions<LlmInferenceOptions>, BotHostOptionsValidator>();
+        services.AddSingleton<IValidateOptions<MiniAppOptions>, BotHostOptionsValidator>();
 
         services.AddSingleton<IOptionsFactory<TelegramOptions>>(sp =>
             new PreboundValidatedOptionsFactory<TelegramOptions>(telegramOptions, sp.GetServices<IValidateOptions<TelegramOptions>>()));
@@ -66,10 +72,13 @@ internal static class BotHostServiceCollectionExtensions
             new PreboundValidatedOptionsFactory<AiMedHostOptions>(hostOptions, sp.GetServices<IValidateOptions<AiMedHostOptions>>()));
         services.AddSingleton<IOptionsFactory<LlmInferenceOptions>>(sp =>
             new PreboundValidatedOptionsFactory<LlmInferenceOptions>(inferenceOptions, sp.GetServices<IValidateOptions<LlmInferenceOptions>>()));
+        services.AddSingleton<IOptionsFactory<MiniAppOptions>>(sp =>
+            new PreboundValidatedOptionsFactory<MiniAppOptions>(effectiveMiniApp, sp.GetServices<IValidateOptions<MiniAppOptions>>()));
 
         services.AddOptionsWithValidateOnStart<TelegramOptions>();
         services.AddOptionsWithValidateOnStart<AiMedHostOptions>();
         services.AddOptionsWithValidateOnStart<LlmInferenceOptions>();
+        services.AddOptionsWithValidateOnStart<MiniAppOptions>();
 
         services.AddLogging();
         BotSecretRedactor redactor = new(
@@ -81,13 +90,15 @@ internal static class BotHostServiceCollectionExtensions
                 Environment.GetEnvironmentVariable("COPILOT_GITHUB_TOKEN"),
                 Environment.GetEnvironmentVariable("GH_TOKEN"),
                 Environment.GetEnvironmentVariable("GITHUB_TOKEN"),
-            ]);
+            ],
+            effectiveMiniApp);
         services.TryAddSingleton(redactor);
         services.UseRedactingLoggerProviders();
 
         RegisterStorageServices(services, hostOptions);
         RegisterHarnessAndGroundingServices(services, hostOptions, inferenceOptions);
         RegisterTelegramTransportAndWorker(services);
+        RegisterMiniAppRelayServices(services);
 
         return services;
     }
@@ -189,6 +200,11 @@ internal static class BotHostServiceCollectionExtensions
                 sp.GetRequiredService<SqlCipherConnectionFactory>(),
                 sp.GetRequiredService<IControlPlaneRepository>(),
                 sp.GetRequiredService<TimeProvider>()));
+        services.TryAddSingleton<SqliteUiSessionRepository>(sp =>
+            new SqliteUiSessionRepository(
+                sp.GetRequiredService<SqlCipherConnectionFactory>(),
+                sp.GetRequiredService<IControlPlaneRepository>(),
+                sp.GetRequiredService<TimeProvider>()));
         services.TryAddSingleton<IEncryptedBlobStore, AesGcmEncryptedBlobStore>();
         services.TryAddSingleton<ILoincRxNormCatalog, EmbeddedLoincRxNormCatalog>();
         services.TryAddSingleton<IClinicalChartRenderer, InMemoryClinicalChartRenderer>();
@@ -285,6 +301,20 @@ internal static class BotHostServiceCollectionExtensions
         services.AddHostedService<DurableJobRecoveryService>();
     }
 
+    private static void RegisterMiniAppRelayServices(IServiceCollection services)
+    {
+        services.TryAddSingleton<RelayHttpClientHolder>(_ =>
+            new RelayHttpClientHolder(CreateHardenedOutboundHttpClient(TimeSpan.FromSeconds(60))));
+        services.TryAddSingleton<IMiniAppRelayClient>(sp =>
+            new HttpMiniAppRelayClient(
+                sp.GetRequiredService<RelayHttpClientHolder>().Client,
+                sp.GetRequiredService<IOptions<MiniAppOptions>>(),
+                sp.GetRequiredService<BotSecretRedactor>()));
+        services.TryAddSingleton<MiniAppSessionReducer>();
+        services.TryAddSingleton<RelayLongPollingBackgroundService>();
+        services.AddHostedService(sp => sp.GetRequiredService<RelayLongPollingBackgroundService>());
+    }
+
     internal static HttpClient CreateHardenedOutboundHttpClient(TimeSpan timeout)
     {
         SocketsHttpHandler? handler = new();
@@ -321,6 +351,13 @@ internal static class BotHostServiceCollectionExtensions
     }
 
     private sealed class GroundingHttpClientHolder(HttpClient client) : IDisposable
+    {
+        public HttpClient Client { get; } = client;
+
+        public void Dispose() => Client.Dispose();
+    }
+
+    private sealed class RelayHttpClientHolder(HttpClient client) : IDisposable
     {
         public HttpClient Client { get; } = client;
 

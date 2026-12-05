@@ -1,6 +1,8 @@
 using System.Diagnostics.CodeAnalysis;
 using System.Text.RegularExpressions;
+using AiMedical.Bot.Host.Configuration;
 using AiMedical.Bot.Host.Jobs;
+using AiMedical.Bot.Host.MiniApp.Relay;
 using AiMedical.Bot.Host.Observability;
 using AiMedical.Bot.Host.Transport;
 using AiMedical.Domain.Clinical;
@@ -21,6 +23,7 @@ using AiMedical.Storage.Repositories;
 using AiMedical.Storage.Security;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
 
 namespace AiMedical.Bot.Host.Routing;
 
@@ -53,6 +56,9 @@ internal sealed partial class BotUpdateDispatcher : IBotUpdateDispatcher, IDispo
     private readonly BotSessionStateStore _stateStore = new();
     private readonly DeterministicPdfExtractor _pdfExtractor;
     private readonly SqliteBackgroundJobRepository _jobRepository;
+    private readonly SqliteUiSessionRepository _uiSessionRepository;
+    private readonly RelayLongPollingBackgroundService? _miniAppRelayService;
+    private readonly MiniAppOptions _miniAppOptions;
 
     private ITelegramBotTransport ActiveTransport => _activeTransportOverride.Value ?? _transport;
 
@@ -73,6 +79,8 @@ internal sealed partial class BotUpdateDispatcher : IBotUpdateDispatcher, IDispo
     /// <param name="languageMirroring">Optional locale detector and mirroring service.</param>
     /// <param name="secretRedactor">Optional secret redactor.</param>
     /// <param name="logger">Optional PHI-safe logger.</param>
+    /// <param name="miniAppRelayService">Optional outbound Mini App relay worker.</param>
+    /// <param name="miniAppOptions">Optional Mini App configuration.</param>
     [SuppressMessage("Major Code Smell", "S107:Methods should not have too many parameters", Justification = "Composition-root dispatcher binding transport, repositories, orchestrators, and optional deterministic chart/ontology ports.")]
     public BotUpdateDispatcher(
         ITelegramBotTransport transport,
@@ -88,7 +96,9 @@ internal sealed partial class BotUpdateDispatcher : IBotUpdateDispatcher, IDispo
         ITrainingProgressionChartRenderer? trainerChartRenderer = null,
         LanguageMirroringService? languageMirroring = null,
         BotSecretRedactor? secretRedactor = null,
-        ILogger<BotUpdateDispatcher>? logger = null)
+        ILogger<BotUpdateDispatcher>? logger = null,
+        RelayLongPollingBackgroundService? miniAppRelayService = null,
+        IOptions<MiniAppOptions>? miniAppOptions = null)
     {
         ArgumentNullException.ThrowIfNull(transport);
         ArgumentNullException.ThrowIfNull(controlPlane);
@@ -116,6 +126,9 @@ internal sealed partial class BotUpdateDispatcher : IBotUpdateDispatcher, IDispo
         _draftCoordinator = new DraftGenerationCoordinator(_timeProvider);
         _pdfExtractor = new DeterministicPdfExtractor(_catalog, _timeProvider);
         _jobRepository = new SqliteBackgroundJobRepository(_connectionFactory, _controlPlane, _timeProvider);
+        _uiSessionRepository = new SqliteUiSessionRepository(_connectionFactory, _controlPlane, _timeProvider);
+        _miniAppRelayService = miniAppRelayService;
+        _miniAppOptions = miniAppOptions?.Value ?? new MiniAppOptions();
     }
 
     /// <inheritdoc />

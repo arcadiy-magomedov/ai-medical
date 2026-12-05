@@ -757,15 +757,28 @@ internal sealed class TelegramBotClientAdapter : ITelegramBotTransport
             List<InlineKeyboardButton> buttonRow = new(row.Count);
             foreach (BotInlineButton button in row)
             {
-                buttonRow.Add(button.IsUrlButton
-                    ? InlineKeyboardButton.WithUrl(button.Text, button.Url!)
-                    : InlineKeyboardButton.WithCallbackData(button.Text, button.CallbackData));
+                buttonRow.Add(MapSingleInlineButton(button));
             }
 
             mappedRows.Add(buttonRow);
         }
 
         return mappedRows.Count == 0 ? null : new InlineKeyboardMarkup(mappedRows);
+    }
+
+    private static InlineKeyboardButton MapSingleInlineButton(BotInlineButton button)
+    {
+        if (button.IsWebAppButton)
+        {
+            return InlineKeyboardButton.WithWebApp(button.Text, new WebAppInfo { Url = button.WebAppUrl! });
+        }
+
+        if (button.IsUrlButton)
+        {
+            return InlineKeyboardButton.WithUrl(button.Text, button.Url!);
+        }
+
+        return InlineKeyboardButton.WithCallbackData(button.Text, button.CallbackData);
     }
 
     private async Task<T> ExecuteRedactedAsync<T>(Func<CancellationToken, Task<T>> action, CancellationToken ct)

@@ -218,6 +218,161 @@ public sealed class SqliteExtractionStagingRepository
         CancellationToken ct) =>
         UpdateExtractionStatusAsync(userId, kdfSalt, patientId, extractionId, "rejected", ct);
 
+    /// <summary>
+    /// Validates composite ownership, revision fencing, and absence of hard-DOB document quarantine (<c>SPEC-13</c> <c>F14</c>),
+    /// then standardizes and commits the included edited table rows to <c>observations</c>.
+    /// </summary>
+    public async Task<(bool Accepted, string? RejectReason, int CommittedCount)> ConfirmEditedTableRowsAsync(
+        Guid userId,
+        ReadOnlyMemory<byte> kdfSalt,
+        IPatientClinicalScope clinicalScope,
+        Guid patientId,
+        Guid extractionId,
+        int expectedRevision,
+        IReadOnlyList<AiMedical.Domain.Ui.EditableTableRowDto> editedRows,
+        IStandardizationEngine standardizationEngine,
+        DateOnly fallbackDate,
+        CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(clinicalScope);
+        ArgumentNullException.ThrowIfNull(editedRows);
+        ArgumentNullException.ThrowIfNull(standardizationEngine);
+
+        (StagedExtractionDraftRecord? draft, int actualRevision, bool hasHardDobQuarantine) =
+            await LoadDraftWithRevisionAndQuarantineStateAsync(userId, kdfSalt, patientId, extractionId, ct).ConfigureAwait(false);
+        if (hasHardDobQuarantine)
+        {
+            return (false, "hard_dob_quarantine_unoverridable", 0);
+        }
+
+        if (draft is null || !string.Equals(draft.Status, "awaiting_user_confirmation", StringComparison.Ordinal))
+        {
+            return (false, "extraction_not_pending", 0);
+        }
+
+        if (actualRevision != expectedRevision)
+        {
+            return (false, "revision_mismatch", 0);
+        }
+
+        List<TableExtractedReadingDraft> updatedReadings = MapEditedRowsToReadings(editedRows, fallbackDate);
+        StagedExtractionDraftRecord mergedDraft = draft with { TableReadings = updatedReadings };
+        IReadOnlyDictionary<string, string> userAliases = await clinicalScope.GetUserCodingAliasesAsync(ct).ConfigureAwait(false);
+        DateTimeOffset nowUtc = _timeProvider.GetUtcNow();
+        List<WriteSeriesObservationRequest> writes = BuildWriteRequests(mergedDraft, standardizationEngine, userAliases, fallbackDate, nowUtc);
+        if (writes.Count > 0)
+        {
+            _ = await clinicalScope.AppendSeriesObservationsAsync(writes, ct).ConfigureAwait(false);
+        }
+
+        await UpdateExtractionStatusAsync(userId, kdfSalt, patientId, extractionId, "user_confirmed", ct).ConfigureAwait(false);
+        return (true, null, writes.Count);
+    }
+
+    private async Task<(StagedExtractionDraftRecord? Draft, int AttemptNumber, bool HasHardDobQuarantine)> LoadDraftWithRevisionAndQuarantineStateAsync(
+        Guid userId,
+        ReadOnlyMemory<byte> kdfSalt,
+        Guid patientId,
+        Guid extractionId,
+        CancellationToken ct)
+    {
+        string patId = VaultKeyManager.ValidateAndFormatUuidV7(patientId, nameof(patientId));
+        string extId = VaultKeyManager.ValidateAndFormatUuidV7(extractionId, nameof(extractionId));
+
+        SqliteConnection conn = await _connectionFactory.OpenMedicalVaultConnectionAsync(userId, kdfSalt, ct).ConfigureAwait(false);
+        await using (conn.ConfigureAwait(false))
+        {
+            bool hardDobQuarantined = await HasActiveHardDobQuarantineAsync(conn, patId, ct).ConfigureAwait(false);
+            (StagedExtractionDraftRecord? draft, int attempt) = await ReadDraftAndAttemptAsync(conn, patientId, extractionId, patId, extId, ct)
+                .ConfigureAwait(false);
+            return (draft, attempt, hardDobQuarantined);
+        }
+    }
+
+    private static async Task<bool> HasActiveHardDobQuarantineAsync(SqliteConnection conn, string patId, CancellationToken ct)
+    {
+        using SqliteCommand cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT 1
+            FROM document_intake_staging
+            WHERE uploaded_in_patient_id = $pat_id
+              AND resolution_state = 'awaiting_user'
+              AND mismatch_reason_code IN ('sibling_or_self_match', 'dob_mismatch_unknown_person')
+            LIMIT 1;
+            """;
+        cmd.Parameters.AddWithValue("$pat_id", patId);
+        object? val = await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false);
+        return val is not null and not DBNull;
+    }
+
+    private static async Task<(StagedExtractionDraftRecord? Draft, int Attempt)> ReadDraftAndAttemptAsync(
+        SqliteConnection conn,
+        Guid patientId,
+        Guid extractionId,
+        string patId,
+        string extId,
+        CancellationToken ct)
+    {
+        using SqliteCommand cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT source_document_id, extractor_tag, review_state, raw_draft_json, created_at_utc, attempt_number
+            FROM extractions
+            WHERE patient_id = $pat_id AND extraction_id = $ext_id;
+            """;
+        cmd.Parameters.AddWithValue("$pat_id", patId);
+        cmd.Parameters.AddWithValue("$ext_id", extId);
+        SqliteDataReader reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+        await using (reader.ConfigureAwait(false))
+        {
+            if (!await reader.ReadAsync(ct).ConfigureAwait(false))
+            {
+                return (null, 0);
+            }
+
+            Guid? docId = await reader.IsDBNullAsync(0, ct).ConfigureAwait(false) ? null : Guid.ParseExact(reader.GetString(0), "D");
+            string srcKind = reader.GetString(1);
+            string status = reader.GetString(2);
+            DraftEnvelope env = JsonSerializer.Deserialize<DraftEnvelope>(reader.GetString(3)) ?? new DraftEnvelope([], []);
+            DateTimeOffset created = SqliteValueCodec.ParseUtc(reader.GetString(4));
+            int attempt = reader.GetInt32(5);
+            var record = new StagedExtractionDraftRecord(
+                extractionId, patientId, docId, srcKind, status,
+                string.Equals(status, "awaiting_user_confirmation", StringComparison.Ordinal),
+                env.TableReadings, env.ProseFacts, created);
+            return (record, attempt);
+        }
+    }
+
+    private static List<TableExtractedReadingDraft> MapEditedRowsToReadings(
+        IReadOnlyList<AiMedical.Domain.Ui.EditableTableRowDto> editedRows,
+        DateOnly fallbackDate)
+    {
+        List<TableExtractedReadingDraft> list = [];
+        foreach (AiMedical.Domain.Ui.EditableTableRowDto row in editedRows)
+        {
+            if (!row.Included || string.IsNullOrWhiteSpace(row.NameText) || string.IsNullOrWhiteSpace(row.ValueText))
+            {
+                continue;
+            }
+
+            DateOnly rowDate = DateOnly.TryParseExact(row.LocalDateIso, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out DateOnly parsed)
+                ? parsed
+                : fallbackDate;
+            list.Add(new TableExtractedReadingDraft(
+                PageNumber: 1,
+                RowIndex: Math.Max(0, row.RowIndex),
+                PanelHeadingText: string.Empty,
+                NameText: row.NameText.Trim(),
+                ValueText: row.ValueText.Trim(),
+                UnitText: row.UnitText?.Trim() ?? string.Empty,
+                RefRangeText: row.RefRangeText?.Trim() ?? string.Empty,
+                PrintedFlagText: row.PrintedFlagText?.Trim() ?? string.Empty,
+                RowDate: rowDate));
+        }
+
+        return list;
+    }
+
     private static List<WriteSeriesObservationRequest> BuildWriteRequests(
         StagedExtractionDraftRecord draft,
         IStandardizationEngine engine,

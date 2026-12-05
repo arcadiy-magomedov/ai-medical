@@ -31,13 +31,20 @@ internal sealed partial class BotUpdateDispatcher
 
         string cardText = FormatHitlCardBody(activePatient.DisplayName, draft, locale);
         string extStr = draft.ExtractionId.ToString("D");
-        IReadOnlyList<IReadOnlyList<BotInlineButton>> rows =
+        List<IReadOnlyList<BotInlineButton>> rows =
         [
             [
                 new BotInlineButton(LocalizeHitlConfirmButton(locale), $"hitl:ok:{extStr}"),
                 new BotInlineButton(LocalizeHitlDiscardButton(locale), $"hitl:drop:{extStr}"),
             ],
         ];
+
+        BotInlineButton? tableMiniAppBtn = await TryProvisionHitlTableMiniAppButtonAsync(
+            account, activePatient, chatId, threadId, draft, locale, ct).ConfigureAwait(false);
+        if (tableMiniAppBtn is not null)
+        {
+            rows.Insert(0, [tableMiniAppBtn]);
+        }
 
         return await _transport.SendTextMessageAsync(chatId, threadId, cardText, inlineKeyboard: rows, protectContent: true, ct: ct)
             .ConfigureAwait(false);

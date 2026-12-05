@@ -76,6 +76,12 @@ internal sealed partial class BotUpdateDispatcher
 
         if (!string.IsNullOrWhiteSpace(trimmedText))
         {
+            if (await TryHandlePendingClinicalIntakeChatReplyAsync(
+                update, account, activePatient, activeRoute, detectedLocale, trimmedText, nowUtc, ct).ConfigureAwait(false))
+            {
+                return;
+            }
+
             Guid? persistedRouteId = update.DedicatedBotPersona is null && activeRoute.MessageThreadId > 0
                 ? activeRoute.RouteId
                 : null;
@@ -206,24 +212,8 @@ internal sealed partial class BotUpdateDispatcher
         string? attachedBlobMimeType = null)
     {
         CancellationToken turnCt = draft.TurnToken;
-        TopicPurpose purpose = SpecialistPersonaRegistry.GetByPersona(activePersona).Purpose;
-        DurableTurnEnvelope envelope = new(
-            SourceUpdateId: sourceUpdateId,
-            UserId: userId,
-            PatientId: activePatient.PatientId,
-            SenderUserId: senderUserId,
-            TelegramChatId: chatId,
-            MessageThreadId: threadId,
-            RouteId: routeId,
-            TopicPurpose: purpose,
-            ActivePersona: activePersona,
-            DetectedLocale: detectedLocale,
-            PromptText: trimmedText,
-            ForceTrainerOrchestrator: false,
-            ReceivedAtUtc: nowUtc,
-            AttachedBlobId: attachedBlob?.BlobId,
-            AttachedBlobSha256Hex: attachedBlob?.PlaintextSha256Hex,
-            AttachedBlobMimeType: attachedBlobMimeType);
+        DurableTurnEnvelope envelope = BuildClinicalDurableTurnEnvelope(
+            sourceUpdateId, userId, activePatient.PatientId, senderUserId, chatId, threadId, routeId, activePersona, detectedLocale, trimmedText, nowUtc, attachedBlob, attachedBlobMimeType);
 
         BackgroundJobRecord? claimedJob = await AcceptRelayAndClaimLiveTurnJobAsync(envelope, BackgroundJobKind.ClinicalConsultation, turnCt)
             .ConfigureAwait(false);
@@ -242,6 +232,12 @@ internal sealed partial class BotUpdateDispatcher
         ClinicalTurnResultDto turnResult = await _clinicalOrchestrator
             .ExecuteTurnAsync(clinicalScope, trimmedText, elicitationBridge, knownPatientNames, activePersona, consultationHub, draft, imageAttachments, turnCt)
             .ConfigureAwait(false);
+
+        if (turnResult.PendingIntakeForm is { } pendingIntake
+            && await TryParkAndDeliverClinicalIntakeMiniAppAsync(userId, activePatient, claimedJob, turnResult, pendingIntake, activePersona, detectedLocale, nowUtc, draft, turnCt).ConfigureAwait(false))
+        {
+            return;
+        }
 
         PatientProfile latestPatient = await clinicalScope.GetPatientProfileAsync(turnCt).ConfigureAwait(false);
         ExactClinicalAge latestAge = latestPatient.GetCurrentAge(_timeProvider);

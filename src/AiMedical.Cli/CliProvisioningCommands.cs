@@ -193,6 +193,11 @@ internal static class CliProvisioningCommands
         {
             await repository.PurgeRevokedAccountVaultAsync(userId, ct).ConfigureAwait(false);
         }
+        else
+        {
+            SqliteUiSessionRepository uiSessions = new(connectionFactory, repository, context.TimeProvider);
+            _ = await uiSessions.RevokeAllUserSessionsAsync(userId, nowUtc, ct).ConfigureAwait(false);
+        }
 
         WriteUserRevokeOutput(context, revoked, purgeVault, nowUtc);
         return (int)CliExitCode.Success;

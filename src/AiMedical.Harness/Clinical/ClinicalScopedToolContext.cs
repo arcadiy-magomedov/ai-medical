@@ -62,4 +62,19 @@ public sealed record ClinicalScopedToolContext(
     /// Gets or initializes optional metadata-stripped images attached to the current multimodal clinical turn.
     /// </summary>
     public IReadOnlyList<AgentImageAttachment>? ImageAttachments { get; init; }
+
+    /// <summary>
+    /// Gets or initializes the detected target locale (<c>en</c>, <c>ru</c>, <c>cs</c>) for localized <c>present_intake_form</c> surfaces.
+    /// </summary>
+    public string TargetLocale { get; init; } = "en";
+
+    /// <summary>
+    /// Gets or initializes the per-turn <see cref="IntakeFormTurnBudget"/> enforcing at most 1 <c>present_intake_form</c> call per turn.
+    /// </summary>
+    public IntakeFormTurnBudget IntakeBudget { get; init; } = new();
+
+    /// <summary>
+    /// Gets or initializes the optional <see cref="IMiniAppIntakeBridge"/> for Mini App session staging or synchronous intake resolution.
+    /// </summary>
+    public IMiniAppIntakeBridge? MiniAppIntakeBridge { get; init; }
 }

@@ -5,6 +5,7 @@ using AiMedical.ClinicalEngine;
 using AiMedical.Domain;
 using AiMedical.Grounding;
 using AiMedical.Harness;
+using AiMedical.MiniApp.Relay;
 using AiMedical.Storage;
 using NetArchTest.Rules;
 using Xunit;
@@ -170,15 +171,39 @@ public sealed class LayerDependencyTests
             $"AiMedical.Cli has forbidden dependencies: {string.Join(", ", result.FailingTypeNames ?? [])}");
     }
 
+    [Fact]
+    public void Relay_Should_Remain_Stateless_With_Zero_Vault_Bot_Or_Llm_Dependencies()
+    {
+        var result = Types.InAssembly(RelayAssemblyMarker.Assembly)
+            .ShouldNot()
+            .HaveDependencyOnAny(
+                "AiMedical.ClinicalEngine",
+                "AiMedical.Grounding",
+                "AiMedical.Storage",
+                "AiMedical.Harness",
+                "AiMedical.Bot.Host",
+                "AiMedical.Cli",
+                "Microsoft.Copilot",
+                "Microsoft.Data.Sqlite",
+                "SQLitePCL",
+                "Telegram.Bot")
+            .GetResult();
+
+        Assert.True(
+            result.IsSuccessful,
+            $"AiMedical.MiniApp.Relay has forbidden dependencies: {string.Join(", ", result.FailingTypeNames ?? [])}");
+    }
+
     public static TheoryData<string, string[]> ForbiddenProjectReferences => new()
     {
-        { "AiMedical.Domain", ["AiMedical.ClinicalEngine", "AiMedical.Grounding", "AiMedical.Storage", "AiMedical.Harness", "AiMedical.Bot.Host", "AiMedical.Cli", "Microsoft.Copilot", "Azure.Core", "Azure.Identity", "Microsoft.Data.Sqlite", "System.CommandLine", "Telegram.Bot"] },
-        { "AiMedical.ClinicalEngine", ["AiMedical.Grounding", "AiMedical.Storage", "AiMedical.Harness", "AiMedical.Bot.Host", "AiMedical.Cli", "Microsoft.Copilot", "Microsoft.Extensions.AI", "OpenAI", "Azure.AI", "Azure.Core", "Azure.Identity", "Microsoft.Data.Sqlite", "System.CommandLine", "Telegram.Bot"] },
-        { "AiMedical.Grounding", ["AiMedical.ClinicalEngine", "AiMedical.Storage", "AiMedical.Harness", "AiMedical.Bot.Host", "AiMedical.Cli", "Microsoft.Copilot", "Azure.Core", "Azure.Identity", "Microsoft.Data.Sqlite", "System.CommandLine", "Telegram.Bot"] },
-        { "AiMedical.Storage", ["AiMedical.ClinicalEngine", "AiMedical.Grounding", "AiMedical.Harness", "AiMedical.Bot.Host", "AiMedical.Cli", "Microsoft.Copilot", "Azure.Core", "Azure.Identity", "System.CommandLine", "Telegram.Bot"] },
-        { "AiMedical.Harness", ["AiMedical.Storage", "AiMedical.Bot.Host", "AiMedical.Cli", "Microsoft.Data.Sqlite", "System.CommandLine", "Telegram.Bot"] },
-        { "AiMedical.Bot.Host", ["AiMedical.Cli"] },
-        { "AiMedical.Cli", ["AiMedical.Bot.Host", "AiMedical.Harness", "AiMedical.Grounding", "Microsoft.Copilot", "Telegram.Bot"] },
+        { "AiMedical.Domain", ["AiMedical.ClinicalEngine", "AiMedical.Grounding", "AiMedical.Storage", "AiMedical.Harness", "AiMedical.Bot.Host", "AiMedical.MiniApp.Relay", "AiMedical.Cli", "Microsoft.Copilot", "Azure.Core", "Azure.Identity", "Microsoft.Data.Sqlite", "System.CommandLine", "Telegram.Bot"] },
+        { "AiMedical.ClinicalEngine", ["AiMedical.Grounding", "AiMedical.Storage", "AiMedical.Harness", "AiMedical.Bot.Host", "AiMedical.MiniApp.Relay", "AiMedical.Cli", "Microsoft.Copilot", "Microsoft.Extensions.AI", "OpenAI", "Azure.AI", "Azure.Core", "Azure.Identity", "Microsoft.Data.Sqlite", "System.CommandLine", "Telegram.Bot"] },
+        { "AiMedical.Grounding", ["AiMedical.ClinicalEngine", "AiMedical.Storage", "AiMedical.Harness", "AiMedical.Bot.Host", "AiMedical.MiniApp.Relay", "AiMedical.Cli", "Microsoft.Copilot", "Azure.Core", "Azure.Identity", "Microsoft.Data.Sqlite", "System.CommandLine", "Telegram.Bot"] },
+        { "AiMedical.Storage", ["AiMedical.ClinicalEngine", "AiMedical.Grounding", "AiMedical.Harness", "AiMedical.Bot.Host", "AiMedical.MiniApp.Relay", "AiMedical.Cli", "Microsoft.Copilot", "Azure.Core", "Azure.Identity", "System.CommandLine", "Telegram.Bot"] },
+        { "AiMedical.Harness", ["AiMedical.Storage", "AiMedical.Bot.Host", "AiMedical.MiniApp.Relay", "AiMedical.Cli", "Microsoft.Data.Sqlite", "System.CommandLine", "Telegram.Bot"] },
+        { "AiMedical.Bot.Host", ["AiMedical.Cli", "AiMedical.MiniApp.Relay"] },
+        { "AiMedical.MiniApp.Relay", ["AiMedical.ClinicalEngine", "AiMedical.Grounding", "AiMedical.Storage", "AiMedical.Harness", "AiMedical.Bot.Host", "AiMedical.Cli", "Microsoft.Copilot", "Microsoft.Data.Sqlite", "SQLitePCLRaw", "Telegram.Bot"] },
+        { "AiMedical.Cli", ["AiMedical.Bot.Host", "AiMedical.MiniApp.Relay", "AiMedical.Harness", "AiMedical.Grounding", "Microsoft.Copilot", "Telegram.Bot"] },
     };
 
     [Theory]

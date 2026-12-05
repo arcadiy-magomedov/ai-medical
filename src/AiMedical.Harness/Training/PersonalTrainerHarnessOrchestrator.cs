@@ -5,6 +5,7 @@ using AiMedical.Domain.Clinical;
 using AiMedical.Domain.Ports;
 using AiMedical.Domain.Primitives;
 using AiMedical.Domain.Training;
+using AiMedical.Domain.Ui;
 using AiMedical.Grounding.Security;
 using AiMedical.Harness.Abstractions;
 using AiMedical.Harness.Localization;
@@ -88,13 +89,27 @@ public sealed partial class PersonalTrainerHarnessOrchestrator : IPersonalTraine
         ExecuteTurnAsync(scope, userMessage, elicitationBridge, knownPatientNames, consultationBroker: null, progressSink: null, ct);
 
     /// <inheritdoc />
-    public async Task<PersonalTrainerTurnResultDto> ExecuteTurnAsync(
+    public Task<PersonalTrainerTurnResultDto> ExecuteTurnAsync(
         ITrainerPatientScope scope,
         string userMessage,
         IElicitationBridge? elicitationBridge,
         IReadOnlyCollection<string>? knownPatientNames,
         ISpecialistConsultationBroker? consultationBroker,
         ITurnProgressSink? progressSink = null,
+        CancellationToken ct = default) =>
+        ExecuteTurnAsync(scope, userMessage, elicitationBridge, knownPatientNames, consultationBroker, progressSink, miniAppIntakeBridge: null, resolvedIntakeSubmission: null, ct);
+
+    /// <inheritdoc />
+    [System.Diagnostics.CodeAnalysis.SuppressMessage("Major Code Smell", "S107:Methods should not have too many parameters", Justification = "Explicit consultation broker, progress sink, and SPEC-13 Mini App intake parameters.")]
+    public async Task<PersonalTrainerTurnResultDto> ExecuteTurnAsync(
+        ITrainerPatientScope scope,
+        string userMessage,
+        IElicitationBridge? elicitationBridge,
+        IReadOnlyCollection<string>? knownPatientNames,
+        ISpecialistConsultationBroker? consultationBroker,
+        ITurnProgressSink? progressSink,
+        IMiniAppIntakeBridge? miniAppIntakeBridge,
+        PatientIntakeSubmissionRecord? resolvedIntakeSubmission = null,
         CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(scope);
@@ -104,11 +119,12 @@ public sealed partial class PersonalTrainerHarnessOrchestrator : IPersonalTraine
         ExactClinicalAge currentAge = ExactClinicalAge.FromBirthDate(scope.ExecutionScope.DateOfBirth, nowUtc);
         string detectedLocale = _languageMirroring.DetectUserTurnLocale(userMessage, scope.ExecutionScope.DetectedTurnLanguage);
         IReadOnlySet<string> blocklist = ResolvePatientNameBlocklist(knownPatientNames);
-        string scrubbedMessage = _piiScrubber.Scrub(userMessage, blocklist);
+        string scrubbedMessage = FormatTrainerScrubbedPrompt(userMessage, resolvedIntakeSubmission, blocklist);
 
         await ReportTrainerStageAsync(progressSink, detectedLocale, "diary", ct).ConfigureAwait(false);
 
-        ExertionalRedFlagDetectionResult redFlags = ExertionalRedFlagDetector.Detect(userMessage);
+        string redFlagInput = resolvedIntakeSubmission is null ? userMessage : scrubbedMessage;
+        ExertionalRedFlagDetectionResult redFlags = ExertionalRedFlagDetector.Detect(redFlagInput);
         if (redFlags.IsTriggered)
         {
             LogExertionalRedFlagStop(_logger, redFlags.TriggerCodes.Count, detectedLocale);
@@ -116,33 +132,20 @@ public sealed partial class PersonalTrainerHarnessOrchestrator : IPersonalTraine
         }
 
         TrainerScopedToolContext toolContext = await CreateInitializedToolContextAsync(
-            scope,
-            detectedLocale,
-            blocklist,
-            consultationBroker,
-            progressSink,
-            ct).ConfigureAwait(false);
+            scope, detectedLocale, blocklist, consultationBroker, progressSink, miniAppIntakeBridge, ct).ConfigureAwait(false);
 
         await ReportTrainerStageAsync(progressSink, detectedLocale, "coaching", ct).ConfigureAwait(false);
         PersonalTrainerAgentDraftDto initialDraft = SanitizeTrainerDraftEmojis(await RunCoachTurnAsync(
-            toolContext,
-            currentAge,
-            detectedLocale,
-            scrubbedMessage,
-            revisionDirectives: null,
-            elicitationBridge,
-            ct).ConfigureAwait(false));
+            toolContext, currentAge, detectedLocale, scrubbedMessage, revisionDirectives: null, elicitationBridge, ct).ConfigureAwait(false));
+
+        if (toolContext.IntakeBudget.CapturedRequest is { } pendingIntake && toolContext.IntakeBudget.SynchronousSubmission is null)
+        {
+            return BuildParkedTrainerIntakeResult(pendingIntake, currentAge, detectedLocale, redFlags);
+        }
 
         await ReportTrainerStageAsync(progressSink, detectedLocale, "verify", ct).ConfigureAwait(false);
         return await VerifyPersistOrFallbackAsync(
-            initialDraft,
-            toolContext,
-            currentAge,
-            detectedLocale,
-            scrubbedMessage,
-            redFlags,
-            elicitationBridge,
-            ct).ConfigureAwait(false);
+            initialDraft, toolContext, currentAge, detectedLocale, scrubbedMessage, redFlags, elicitationBridge, ct).ConfigureAwait(false);
     }
 
     /// <inheritdoc />
@@ -399,12 +402,14 @@ public sealed partial class PersonalTrainerHarnessOrchestrator : IPersonalTraine
         return _transport.ExecuteStructuredTurnAsync<PersonalTrainerAgentDraftDto>(req, ct);
     }
 
+    [System.Diagnostics.CodeAnalysis.SuppressMessage("Major Code Smell", "S107:Methods should not have too many parameters", Justification = "Internal trainer context factory forwarding SPEC-13 Mini App bridge.")]
     private async Task<TrainerScopedToolContext> CreateInitializedToolContextAsync(
         ITrainerPatientScope scope,
         string detectedLocale,
         IReadOnlySet<string> blocklist,
         ISpecialistConsultationBroker? consultationBroker,
         ITurnProgressSink? progressSink,
+        IMiniAppIntakeBridge? miniAppIntakeBridge,
         CancellationToken ct)
     {
         var ledger = new TrainerTurnLedger();
@@ -426,6 +431,7 @@ public sealed partial class PersonalTrainerHarnessOrchestrator : IPersonalTraine
         {
             ConsultationBroker = consultationBroker,
             ProgressSink = progressSink,
+            MiniAppIntakeBridge = miniAppIntakeBridge,
         };
 
         if (PrehydratePrerequisites)
@@ -434,6 +440,49 @@ public sealed partial class PersonalTrainerHarnessOrchestrator : IPersonalTraine
         }
 
         return toolContext;
+    }
+
+    private string FormatTrainerScrubbedPrompt(
+        string userMessage,
+        PatientIntakeSubmissionRecord? submission,
+        IReadOnlySet<string> blocklist)
+    {
+        string scrubbed = _piiScrubber.Scrub(userMessage, blocklist);
+        if (submission is null)
+        {
+            return scrubbed;
+        }
+
+        string scrubbedJson = _piiScrubber.ScrubJsonPreservingStructure(submission.ValidatedAnswersJson, blocklist);
+        return $"{scrubbed}\n[TrainerIntakeSubmission {submission.ProvenanceId}]: {scrubbedJson}";
+    }
+
+    private static PersonalTrainerTurnResultDto BuildParkedTrainerIntakeResult(
+        IntakeFormRequestDto pendingIntake,
+        ExactClinicalAge currentAge,
+        string locale,
+        ExertionalRedFlagDetectionResult redFlags)
+    {
+        string norm = LanguageMirroringService.NormalizeLocale(locale);
+        string msg = norm switch
+        {
+            LanguageMirroringService.RussianLocale => "Уточните, пожалуйста, график и доступный инвентарь по кнопке ниже (или ответьте обычным сообщением).",
+            LanguageMirroringService.CzechLocale => "Upřesněte prosím tréninkový rozvrh a dostupné vybavení pomocí tlačítka níže (nebo odpovězte zprávou).",
+            _ => "Please confirm your schedule and available equipment using the button below (or reply in chat).",
+        };
+        var verdict = new TrainerSafetyVerdictDto(VerdictDecision.Allow, true, true, true, true, true, true, true, [], []);
+        return new PersonalTrainerTurnResultDto(
+            norm,
+            msg,
+            VerifiedRoutineProposal: null,
+            SavedRoutine: null,
+            LoggedWorkout: null,
+            verdict,
+            redFlags,
+            SafetyDisclaimers.GetPersonalTrainerDisclaimer(norm, currentAge.IsPediatric),
+            UsedDeterministicSafeFallback: false,
+            VerifierRevisionAttempts: 0,
+            PendingIntakeForm: pendingIntake);
     }
 
     private static async Task HydrateTrainerPrerequisitesAsync(

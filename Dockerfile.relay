@@ -1,0 +1,36 @@
+# Hardened, zero-persistence, non-root container for AiMedical.MiniApp.Relay (ADR-013 / SPEC-13).
+# Contains ZERO SQLCipher vaults, ZERO bot tokens, and ZERO inference SDKs.
+
+FROM mcr.microsoft.com/dotnet/sdk:10.0 AS build
+WORKDIR /src
+
+COPY Directory.Build.props Directory.Build.targets Directory.Packages.props BannedSymbols.Common.txt BannedSymbols.Library.txt global.json ./
+COPY src/AiMedical.Domain/AiMedical.Domain.csproj src/AiMedical.Domain/
+COPY src/AiMedical.MiniApp.Relay/AiMedical.MiniApp.Relay.csproj src/AiMedical.MiniApp.Relay/
+
+RUN dotnet restore src/AiMedical.MiniApp.Relay/AiMedical.MiniApp.Relay.csproj
+
+COPY src/AiMedical.Domain/ src/AiMedical.Domain/
+COPY src/AiMedical.MiniApp.Relay/ src/AiMedical.MiniApp.Relay/
+
+RUN dotnet publish src/AiMedical.MiniApp.Relay/AiMedical.MiniApp.Relay.csproj \
+    -c Release \
+    --no-restore \
+    -o /out/publish \
+    -p:UseAppHost=false
+
+COPY web/miniapp/ /out/publish/wwwroot/
+
+FROM mcr.microsoft.com/dotnet/aspnet:10.0 AS runtime
+WORKDIR /app
+
+ENV ASPNETCORE_URLS=http://+:8080 \
+    DOTNET_EnableDiagnostics=0 \
+    RELAY__STATICWEBROOT=/app/wwwroot
+
+COPY --from=build /out/publish/ ./
+
+USER $APP_UID
+EXPOSE 8080
+
+ENTRYPOINT ["dotnet", "AiMedical.MiniApp.Relay.dll"]

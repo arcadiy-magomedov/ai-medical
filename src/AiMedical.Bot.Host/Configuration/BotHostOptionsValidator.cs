@@ -11,7 +11,8 @@ namespace AiMedical.Bot.Host.Configuration;
 internal sealed partial class BotHostOptionsValidator :
     IValidateOptions<TelegramOptions>,
     IValidateOptions<AiMedHostOptions>,
-    IValidateOptions<LlmInferenceOptions>
+    IValidateOptions<LlmInferenceOptions>,
+    IValidateOptions<MiniAppOptions>
 {
     /// <inheritdoc />
     public ValidateOptionsResult Validate(string? name, TelegramOptions options)
@@ -85,6 +86,67 @@ internal sealed partial class BotHostOptionsValidator :
             ? validation.Errors
             : ["LlmInferenceOptions failed ADR-008/ADR-010 validation."];
         return ValidateOptionsResult.Fail(failures);
+    }
+
+    /// <inheritdoc />
+    public ValidateOptionsResult Validate(string? name, MiniAppOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        if (!options.Enabled)
+        {
+            return ValidateOptionsResult.Success;
+        }
+
+        List<string> failures = [];
+        if (!IsValidHttpsUri(options.PublicBaseUrl))
+        {
+            failures.Add("AIMED__MINIAPP__PUBLICBASEURL must be a valid absolute https:// URI when AIMED__MINIAPP__ENABLED is true.");
+        }
+
+        if (!IsValidRelayUri(options.EffectiveRelayBaseUrl, options.AllowLoopbackHttp))
+        {
+            failures.Add("AIMED__MINIAPP__RELAYBASEURL must be a valid https:// URI (or loopback http:// when AIMED__MINIAPP__ALLOWLOOPBACKHTTP=true).");
+        }
+
+        if (string.IsNullOrWhiteSpace(options.HostPublishToken) || options.HostPublishToken.Trim().Length < 24)
+        {
+            failures.Add("AIMED__MINIAPP__HOSTPUBLISHTOKEN must be at least 24 characters when AIMED__MINIAPP__ENABLED is true.");
+        }
+
+        if (options.SessionTtlMinutes is < 5 or > 10080)
+        {
+            failures.Add("AIMED__MINIAPP__SESSIONTTLMINUTES must be between 5 and 10080 minutes.");
+        }
+
+        if (options.PollWaitSeconds is < 1 or > 50)
+        {
+            failures.Add("AIMED__MINIAPP__POLLWAITSECONDS must be between 1 and 50 seconds.");
+        }
+
+        return failures.Count == 0
+            ? ValidateOptionsResult.Success
+            : ValidateOptionsResult.Fail(failures);
+    }
+
+    private static bool IsValidHttpsUri(string? raw) =>
+        !string.IsNullOrWhiteSpace(raw)
+        && Uri.TryCreate(raw.Trim(), UriKind.Absolute, out Uri? uri)
+        && string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase)
+        && string.IsNullOrEmpty(uri.UserInfo)
+        && string.IsNullOrEmpty(uri.Fragment);
+
+    private static bool IsValidRelayUri(string? raw, bool allowLoopbackHttp)
+    {
+        if (IsValidHttpsUri(raw))
+        {
+            return true;
+        }
+
+        return allowLoopbackHttp
+            && !string.IsNullOrWhiteSpace(raw)
+            && Uri.TryCreate(raw.Trim(), UriKind.Absolute, out Uri? uri)
+            && string.Equals(uri.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase)
+            && uri.IsLoopback;
     }
 
     [GeneratedRegex(@"^\d{6,12}:[A-Za-z0-9_-]{30,64}$", RegexOptions.CultureInvariant, matchTimeoutMilliseconds: 1000)]

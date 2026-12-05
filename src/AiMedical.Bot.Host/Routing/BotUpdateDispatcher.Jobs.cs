@@ -251,6 +251,9 @@ internal sealed partial class BotUpdateDispatcher
                     ? [new AiMedical.Harness.Abstractions.AgentImageAttachment("clinical-image", envelope.AttachedBlobMimeType, recoveredImageBytes)]
                     : null;
 
+            (AiMedical.Domain.Ui.PatientIntakeSubmissionRecord? resumedIntake, ClinicalTriagePlanDto? resumedTriage) =
+                await TryLoadCheckpointedIntakeResumeStateAsync(account.UserId, patient.PatientId, claimed, ct).ConfigureAwait(false);
+
             ClinicalTurnResultDto clinResult = await _clinicalOrchestrator
                 .ExecuteTurnAsync(
                     clinicalScope,
@@ -261,6 +264,9 @@ internal sealed partial class BotUpdateDispatcher
                     consultationBroker: null,
                     progressSink: null,
                     recoveredAttachments,
+                    miniAppIntakeBridge: null,
+                    resolvedIntakeSubmission: resumedIntake,
+                    checkpointedTriagePlan: resumedTriage,
                     ct)
                 .ConfigureAwait(false);
             PatientProfile latestPatient = await clinicalScope.GetPatientProfileAsync(ct).ConfigureAwait(false);
@@ -430,13 +436,21 @@ internal sealed partial class BotUpdateDispatcher
             await draft.StreamVerifiedPreviewAsync(payload.FormattedMarkdown, ct).ConfigureAwait(false);
         }
 
+        IReadOnlyList<IReadOnlyList<AiMedical.Bot.Host.Transport.BotInlineButton>>? outboxKeyboard = BuildOptionalOutboxWebAppKeyboard(payload);
         int sentMessageId = await ActiveTransport.SendRichMessageAsync(
             stagedJob.TelegramChatId,
             stagedJob.MessageThreadId,
             payload.FormattedMarkdown,
-            inlineKeyboard: null,
+            inlineKeyboard: outboxKeyboard,
             protectContent: payload.ProtectContent,
             ct: ct).ConfigureAwait(false);
+
+        if (payload.AttachedUiSessionId is Guid attachedUiSessionId)
+        {
+            await _uiSessionRepository
+                .AttachTelegramMessageIdAsync(userId, attachedUiSessionId, sentMessageId, ct)
+                .ConfigureAwait(false);
+        }
 
         if (payload.RequestedChartLoincCodes.Count > 0)
         {

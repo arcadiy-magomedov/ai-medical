@@ -1,4 +1,5 @@
 using AiMedical.Domain.Training;
+using AiMedical.Domain.Ui;
 using AiMedical.Harness.Abstractions;
 
 namespace AiMedical.Harness.Training;
@@ -46,6 +47,31 @@ public interface IPersonalTrainerHarnessOrchestrator
         IReadOnlyCollection<string>? knownPatientNames,
         ISpecialistConsultationBroker? consultationBroker,
         ITurnProgressSink? progressSink = null,
+        CancellationToken ct = default) =>
+        ExecuteTurnAsync(
+            scope,
+            userMessage,
+            elicitationBridge,
+            knownPatientNames,
+            consultationBroker,
+            progressSink,
+            miniAppIntakeBridge: null,
+            resolvedIntakeSubmission: null,
+            ct);
+
+    /// <summary>
+    /// Executes or resumes a Personal Trainer turn with optional <see cref="IMiniAppIntakeBridge"/> and post-intake submission (<c>SPEC-13</c>).
+    /// </summary>
+    [System.Diagnostics.CodeAnalysis.SuppressMessage("Major Code Smell", "S107:Methods should not have too many parameters", Justification = "Explicit consultation broker, progress sink, and SPEC-13 Mini App intake parameters.")]
+    Task<PersonalTrainerTurnResultDto> ExecuteTurnAsync(
+        ITrainerPatientScope scope,
+        string userMessage,
+        IElicitationBridge? elicitationBridge,
+        IReadOnlyCollection<string>? knownPatientNames,
+        ISpecialistConsultationBroker? consultationBroker,
+        ITurnProgressSink? progressSink,
+        IMiniAppIntakeBridge? miniAppIntakeBridge,
+        PatientIntakeSubmissionRecord? resolvedIntakeSubmission = null,
         CancellationToken ct = default);
 
     /// <summary>

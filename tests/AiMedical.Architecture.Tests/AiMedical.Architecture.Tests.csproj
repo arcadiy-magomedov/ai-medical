@@ -23,6 +23,7 @@
     <ProjectReference Include="..\..\src\AiMedical.Domain\AiMedical.Domain.csproj" />
     <ProjectReference Include="..\..\src\AiMedical.Grounding\AiMedical.Grounding.csproj" />
     <ProjectReference Include="..\..\src\AiMedical.Harness\AiMedical.Harness.csproj" />
+    <ProjectReference Include="..\..\src\AiMedical.MiniApp.Relay\AiMedical.MiniApp.Relay.csproj" />
     <ProjectReference Include="..\..\src\AiMedical.Storage\AiMedical.Storage.csproj" />
   </ItemGroup>
 </Project>
