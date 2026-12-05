@@ -67,7 +67,8 @@ public static class IntakeSubmissionValidator
         List<string> errors)
     {
         Dictionary<string, IntakeFieldSpecDto> specsById = formGroup?.Fields
-            .ToDictionary(static f => f.FieldId, StringComparer.Ordinal) ?? [];
+            .ToDictionary(static f => f.FieldId, StringComparer.Ordinal)
+            ?? new Dictionary<string, IntakeFieldSpecDto>(StringComparer.Ordinal);
 
         Dictionary<string, RawIntakeFieldAnswerDto> submittedById = new(StringComparer.Ordinal);
         foreach (RawIntakeFieldAnswerDto raw in rawAnswers)
@@ -301,7 +302,8 @@ public static class IntakeSubmissionValidator
             return null;
         }
 
-        HashSet<string> allowed = spec.Options?.Select(static o => o.OptionId).ToHashSet(StringComparer.Ordinal) ?? [];
+        HashSet<string> allowed = spec.Options?.Select(static o => o.OptionId).ToHashSet(StringComparer.Ordinal)
+            ?? new HashSet<string>(StringComparer.Ordinal);
         List<string> distinct = [];
         foreach (string id in selected)
         {
