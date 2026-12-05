@@ -6,6 +6,7 @@ using AiMedical.Domain.Clinical;
 using AiMedical.Domain.Ports;
 using AiMedical.Domain.Primitives;
 using AiMedical.Harness.Abstractions;
+using AiMedical.Harness.Observability;
 using AiMedical.Harness.Security;
 using Microsoft.Extensions.AI;
 
@@ -31,7 +32,7 @@ public static partial class ClinicalScopedToolFactory
     {
         ArgumentNullException.ThrowIfNull(context);
 
-        return role switch
+        IReadOnlyList<AIFunction> rawTools = role switch
         {
             AgentRoleKind.ClinicalTriageRouter => [.. CreateTriageVaultReadTools(context), .. CreateDataGatedFlatQueryTools(context), .. CreateTriageSpecialtyTools(context), CreateUpdatePatientDemographicsTool(context)],
             AgentRoleKind.ClinicalLabAnalyst => [.. CreateVaultReadTools(context), .. CreateDataGatedFlatQueryTools(context), .. CreateCalculatorTools(context), .. CreateDomainSpecialtyCalculatorTools(context), CreateComputeSeriesComparisonTool(context), CreateCodeExecSandboxTool(context)],
@@ -43,6 +44,8 @@ public static partial class ClinicalScopedToolFactory
             AgentRoleKind.ClinicalSynthesis => CreateSynthesisTools(context),
             _ => [],
         };
+
+        return TelemetryDelegatingAIFunction.WrapAll(rawTools, context.TimeProvider);
     }
 
     private static List<AIFunction> CreateSynthesisTools(ClinicalScopedToolContext ctx)
@@ -147,7 +150,7 @@ public static partial class ClinicalScopedToolFactory
         AIFunctionFactory.Create(
             async (int maxResults, CancellationToken ct) =>
             {
-                int boundedMax = Math.Clamp(maxResults <= 0 ? 10 : maxResults, 1, 25);
+                int boundedMax = Math.Clamp(maxResults <= 0 ? 25 : maxResults, 1, 100);
                 IReadOnlyList<ClinicalDocumentRecord> docs = await ctx.Scope
                     .GetClinicalDocumentsAsync(boundedMax, ct)
                     .ConfigureAwait(false);

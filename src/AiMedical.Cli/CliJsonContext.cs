@@ -11,4 +11,5 @@ namespace AiMedical.Cli;
 [JsonSerializable(typeof(CliWireContracts.DoctorJsonResponseDto))]
 [JsonSerializable(typeof(CliWireContracts.VocabularyVerifyJsonResponseDto))]
 [JsonSerializable(typeof(CliWireContracts.RecodeJsonResponseDto))]
+[JsonSerializable(typeof(CliWireContracts.TelemetrySummaryJsonResponseDto))]
 internal sealed partial class CliJsonContext : JsonSerializerContext;

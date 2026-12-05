@@ -5,6 +5,7 @@ using AiMedical.Bot.Host.Transport;
 using AiMedical.Domain.Clinical;
 using AiMedical.Domain.ControlPlane;
 using AiMedical.Domain.Ingestion;
+using AiMedical.Domain.Observability;
 using AiMedical.Domain.Ports;
 using AiMedical.Domain.Primitives;
 using AiMedical.Harness.Abstractions;
@@ -37,10 +38,12 @@ internal sealed partial class BotUpdateDispatcher
         byte[] rawBytes,
         string detectedLocale,
         DateTimeOffset nowUtc,
+        long ingestStartTs,
         CancellationToken ct)
     {
         if (!PreEgressVisionPrivacyGate.TryStripMetadataInMemory(rawBytes, out byte[] sanitizedBytes, out string cleanMimeType))
         {
+            RecordUploadCompletion("unsupported_mime", "application/octet-stream", "not_evaluated", 0, ingestStartTs);
             await SendUnsupportedAttachmentReplyAsync(update.ChatId, update.MessageThreadId, detectedLocale, ct).ConfigureAwait(false);
             return;
         }
@@ -52,6 +55,7 @@ internal sealed partial class BotUpdateDispatcher
             if (string.IsNullOrWhiteSpace(captionText)
                 && await IsDuplicateDocumentAsync(clinicalScope, sha256Hex, update.ChatId, update.MessageThreadId, activePatient.DisplayName, detectedLocale, ct).ConfigureAwait(false))
             {
+                RecordUploadCompletion("duplicate_skipped", cleanMimeType, "duplicate", 0, ingestStartTs);
                 return;
             }
 
@@ -77,11 +81,12 @@ internal sealed partial class BotUpdateDispatcher
             if (IsDocumentOrDeviceExtraction(intake))
             {
                 await CommitOrQuarantineVisionDocumentAsync(
-                    update, senderUserId, account, activePatient, savedBlob, cleanMimeType, safeDisplayName, intake, [imageAttachment], detectedLocale, nowUtc, ct)
+                    update, senderUserId, account, activePatient, savedBlob, cleanMimeType, safeDisplayName, intake, [imageAttachment], detectedLocale, nowUtc, "clinical_image_document", ingestStartTs, ct)
                     .ConfigureAwait(false);
                 return;
             }
 
+            RecordUploadCompletion("clinical_image_finding", cleanMimeType, "physical_finding", 1, ingestStartTs);
             await CommitVisualFindingAndRunConsultationAsync(
                 update, senderUserId, account, activePatient, savedBlob, cleanMimeType, safeDisplayName, intake, imageAttachment, detectedLocale, nowUtc, ct)
                 .ConfigureAwait(false);
@@ -105,6 +110,7 @@ internal sealed partial class BotUpdateDispatcher
         ExtractedClinicalPdfDocument textExtracted,
         string detectedLocale,
         DateTimeOffset nowUtc,
+        long ingestStartTs,
         CancellationToken ct)
     {
         if (textExtracted.LabRows.Count > 0
@@ -125,6 +131,7 @@ internal sealed partial class BotUpdateDispatcher
                 return false;
             }
 
+            RecordUploadCompletion("unreadable_scan", "application/pdf", "not_evaluated", 0, ingestStartTs);
             await SendUnreadableScanReplyAsync(update.ChatId, update.MessageThreadId, detectedLocale, ct).ConfigureAwait(false);
             return true;
         }
@@ -144,7 +151,7 @@ internal sealed partial class BotUpdateDispatcher
             string safeFilename = string.IsNullOrWhiteSpace(attachment.FileName) ? "scanned-document.pdf" : attachment.FileName.Trim();
 
             await CommitOrQuarantineVisionDocumentAsync(
-                update, senderUserId, account, activePatient, savedBlob, "application/pdf", safeFilename, intake, attachments, detectedLocale, nowUtc, ct)
+                update, senderUserId, account, activePatient, savedBlob, "application/pdf", safeFilename, intake, attachments, detectedLocale, nowUtc, "scanned_pdf_vision", ingestStartTs, ct)
                 .ConfigureAwait(false);
             return true;
         }
@@ -262,6 +269,8 @@ internal sealed partial class BotUpdateDispatcher
         IReadOnlyList<AgentImageAttachment> attachments,
         string detectedLocale,
         DateTimeOffset nowUtc,
+        string ingestionRoute,
+        long ingestStartTs,
         CancellationToken ct)
     {
         ExtractedClinicalPdfDocument syntheticExtracted = ToExtractedDocumentMetadata(intake, detectedLocale, nowUtc);
@@ -272,8 +281,11 @@ internal sealed partial class BotUpdateDispatcher
                 .ConfigureAwait(false);
             DocumentIdentityCheckResult idCheck = PdfPatientIdentityEvaluator.Evaluate(
                 activePatient, household, syntheticExtracted.ExtractedHeaderName, syntheticExtracted.ExtractedHeaderDateOfBirth);
+            string branchTag = FormatIdentityGuardBranchTag(idCheck.Branch);
+            AiMedicalTelemetry.RecordIdentityGuardBranch(branchTag);
             if (!idCheck.CanCommitDirectlyToActivePatient)
             {
+                RecordUploadCompletion("quarantined", mimeType, branchTag, 0, ingestStartTs);
                 await QuarantineUploadAndPromptResolutionAsync(
                     update, senderUserId, account, activePatient, household, savedBlob, mimeType, safeFilename, syntheticExtracted, idCheck, detectedLocale, nowUtc, ct)
                     .ConfigureAwait(false);
@@ -284,12 +296,14 @@ internal sealed partial class BotUpdateDispatcher
         Guid documentId = UuidV7.NewUuidV7(nowUtc);
         List<TableExtractedReadingDraft> readings = MapVisionTableReadings(intake.TableReadings);
         List<ProseExtractedFactDraft> facts = MapVisionProseFacts(intake.ProseFacts);
+        int totalExtracted = readings.Count + facts.Count;
         ClinicalDocumentRecord docRecord = BuildVerifiedDocumentRecord(
-            documentId, activePatient.PatientId, savedBlob, mimeType, safeFilename, syntheticExtracted, readings.Count + facts.Count, DocumentIdentityMatchMode.ExactMatch, nowUtc);
+            documentId, activePatient.PatientId, savedBlob, mimeType, safeFilename, syntheticExtracted, totalExtracted, DocumentIdentityMatchMode.ExactMatch, nowUtc);
 
         await _medicalVault.CommitVerifiedDocumentWithObservationsAsync(account.UserId, docRecord, [], ct).ConfigureAwait(false);
         await AppendDocumentVerifiedAuditAsync(account.UserId, update.ChatId, update.MessageThreadId, activePatient.PatientId, DocumentIdentityMatchMode.ExactMatch, nowUtc, ct)
             .ConfigureAwait(false);
+        RecordUploadCompletion(ingestionRoute, mimeType, "verified_match", totalExtracted, ingestStartTs);
 
         await StageVisionDraftOrSendSummaryAsync(account, activePatient, update.ChatId, update.MessageThreadId, documentId, syntheticExtracted, readings, facts, detectedLocale, nowUtc, ct)
             .ConfigureAwait(false);

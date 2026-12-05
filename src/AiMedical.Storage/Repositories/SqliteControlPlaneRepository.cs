@@ -12,7 +12,7 @@ namespace AiMedical.Storage.Repositories;
 /// enforcing constant-time 32-byte SHA-256 invite verification, atomic single-use redemption, silent group-leaked token burning,
 /// purpose-isolated topic routing, update deduplication, and append-only security auditing.
 /// </summary>
-public sealed class SqliteControlPlaneRepository : IControlPlaneRepository
+public sealed partial class SqliteControlPlaneRepository : IControlPlaneRepository
 {
     private const string IncrementRevisionSql = """
         UPDATE control_state

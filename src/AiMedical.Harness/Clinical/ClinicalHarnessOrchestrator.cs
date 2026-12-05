@@ -4,6 +4,8 @@ using System.Text.Json;
 using AiMedical.ClinicalEngine.Calculators;
 using AiMedical.ClinicalEngine.ReferenceRanges;
 using AiMedical.Domain.Clinical;
+using AiMedical.Domain.ControlPlane;
+using AiMedical.Domain.Observability;
 using AiMedical.Domain.Ports;
 using AiMedical.Domain.Primitives;
 using AiMedical.Domain.Standardization;
@@ -11,6 +13,7 @@ using AiMedical.Domain.Steward;
 using AiMedical.Grounding.Security;
 using AiMedical.Harness.Abstractions;
 using AiMedical.Harness.Localization;
+using AiMedical.Harness.Observability;
 using AiMedical.Harness.Security;
 using AiMedical.Harness.Steward;
 using Microsoft.Extensions.Logging;
@@ -66,10 +69,15 @@ public sealed partial class ClinicalHarnessOrchestrator : IClinicalHarnessOrches
         _phiFirewall = phiFirewall ?? new OutboundPhiQueryFirewall();
         _piiScrubber = piiScrubber ?? new LlmPromptPiiScrubber();
         _languageMirroring = languageMirroring ?? new LanguageMirroringService();
-        _entailmentGate = new ClinicalEntailmentGate(_transport, _languageMirroring, _piiScrubber);
-        _ontologyCatalog = ontologyCatalog;
         _logger = logger ?? NullLogger<ClinicalHarnessOrchestrator>.Instance;
+        _entailmentGate = new ClinicalEntailmentGate(_transport, _languageMirroring, _piiScrubber, _timeProvider, _logger);
+        _ontologyCatalog = ontologyCatalog;
     }
+
+    /// <summary>
+    /// Gets or initializes an optional control-plane repository used to persist non-PHI telemetry events when invoked outside a host dispatch scope.
+    /// </summary>
+    public IControlPlaneRepository? ControlPlane { get; init; }
 
     /// <inheritdoc />
     public Task<ClinicalTurnResultDto> ExecuteTurnAsync(
@@ -126,46 +134,51 @@ public sealed partial class ClinicalHarnessOrchestrator : IClinicalHarnessOrches
         ArgumentNullException.ThrowIfNull(scope);
         ArgumentNullException.ThrowIfNull(userMessage);
 
-        DateTimeOffset nowUtc = _timeProvider.GetUtcNow();
-        PatientProfile profile = await scope.GetPatientProfileAsync(ct).ConfigureAwait(false);
-        IReadOnlyList<ClinicalDocumentRecord> docs = await scope.GetClinicalDocumentsAsync(25, ct).ConfigureAwait(false);
-        ExactClinicalAge currentAge = profile.GetCurrentAge(_timeProvider);
-        string detectedLocale = _languageMirroring.DetectUserTurnLocale(userMessage, scope.ExecutionScope.DetectedTurnLanguage);
-
-        await ReportClinicalStageAsync(progressSink, detectedLocale, activePersona, "baseline", ct).ConfigureAwait(false);
-        IReadOnlySet<string> knownNames = ResolveTurnKnownPatientNames(profile, docs, knownPatientNames);
-        string scrubbedMessage = _piiScrubber.Scrub(userMessage, knownNames);
-
-        var ledger = new ClinicalTurnLedger();
-        (ClinicalDataDomainAvailability dataAvailability, StewardClinicalPassportDto stewardPassport) =
-            await HydrateDeterministicTurnBaselineAsync(scope, activePersona, profile, docs, currentAge, nowUtc, userMessage, ledger, _piiScrubber, knownNames, ct).ConfigureAwait(false);
-        CopilotSessionBinding sessionBinding = await EnsureSessionBindingCurrentAsync(scope, activePersona, currentAge, detectedLocale, nowUtc, ct).ConfigureAwait(false);
-        ledger.RecordActiveCopilotSessionId(sessionBinding.CopilotSessionId);
-
-        ClinicalRedFlagDetectionResult redFlags = ClinicalRedFlagDetector.Detect(
-            userMessage, currentAge, ledger.ObservationsById.Values.ToList(), profile.DateOfBirth);
-        RegisterRedFlagProvenance(redFlags, ledger);
-
-        if (redFlags.HasAcuteSymptomRedFlag)
+        TelemetryPersistenceScope telemetryScope = AiMedicalTelemetry.BeginPersistenceScope(ControlPlane, _timeProvider);
+        await using (telemetryScope.ConfigureAwait(false))
         {
-            LogEmergencyShortCircuit(_logger, redFlags.TriggerCodes.Count, detectedLocale);
-            return BuildEmergencyShortCircuitResult(redFlags, ledger, currentAge, detectedLocale);
+            DateTimeOffset nowUtc = _timeProvider.GetUtcNow();
+            PatientProfile profile = await scope.GetPatientProfileAsync(ct).ConfigureAwait(false);
+            ExactClinicalAge currentAge = profile.GetCurrentAge(_timeProvider);
+            string detectedLocale = _languageMirroring.DetectUserTurnLocale(userMessage, scope.ExecutionScope.DetectedTurnLanguage);
+
+            await ReportClinicalStageAsync(progressSink, detectedLocale, activePersona, "baseline", ct).ConfigureAwait(false);
+
+            var ledger = new ClinicalTurnLedger();
+            (ClinicalDataDomainAvailability dataAvailability, StewardClinicalPassportDto stewardPassport, IReadOnlySet<string> knownNames) =
+                await HydrateDeterministicTurnBaselineAsync(scope, activePersona, profile, currentAge, nowUtc, userMessage, ledger, _piiScrubber, knownPatientNames, ct).ConfigureAwait(false);
+            string scrubbedMessage = _piiScrubber.Scrub(userMessage, knownNames);
+            CopilotSessionBinding sessionBinding = await EnsureSessionBindingCurrentAsync(scope, activePersona, currentAge, detectedLocale, nowUtc, ct).ConfigureAwait(false);
+            ledger.RecordActiveCopilotSessionId(sessionBinding.CopilotSessionId);
+
+            ClinicalRedFlagDetectionResult redFlags = ClinicalRedFlagDetector.Detect(
+                userMessage, currentAge, ledger.ObservationsById.Values.ToList(), profile.DateOfBirth);
+            RegisterRedFlagProvenance(redFlags, ledger);
+
+            if (redFlags.HasAcuteSymptomRedFlag)
+            {
+                LogEmergencyShortCircuit(_logger, redFlags.TriggerCodes.Count, detectedLocale);
+                AiMedicalTelemetry.RecordClaimGroundingRatio(1.0);
+                AiMedicalTelemetry.RecordClinicalGateVerdict("emergency", "allow", AiMedicalTelemetry.OutcomeEmergencyShortCircuit);
+                LogClinicalGateVerdict(_logger, "emergency", "allow", AiMedicalTelemetry.OutcomeEmergencyShortCircuit, 1.0, "NONE");
+                return BuildEmergencyShortCircuitResult(redFlags, ledger, currentAge, detectedLocale);
+            }
+
+            var toolContext = new ClinicalScopedToolContext(
+                scope, ledger, _evidenceProvider, _phiFirewall, _piiScrubber, knownNames, _timeProvider)
+            {
+                OntologyCatalog = _ontologyCatalog,
+                ActivePersona = activePersona,
+                ConsultationBroker = consultationBroker,
+                ProgressSink = progressSink,
+                AvailableDataDomains = dataAvailability,
+                StewardPassport = stewardPassport,
+                ImageAttachments = imageAttachments,
+            };
+
+            return await RunMarcPipelineAsync(
+                toolContext, profile, currentAge, detectedLocale, scrubbedMessage, redFlags, elicitationBridge, ct).ConfigureAwait(false);
         }
-
-        var toolContext = new ClinicalScopedToolContext(
-            scope, ledger, _evidenceProvider, _phiFirewall, _piiScrubber, knownNames, _timeProvider)
-        {
-            OntologyCatalog = _ontologyCatalog,
-            ActivePersona = activePersona,
-            ConsultationBroker = consultationBroker,
-            ProgressSink = progressSink,
-            AvailableDataDomains = dataAvailability,
-            StewardPassport = stewardPassport,
-            ImageAttachments = imageAttachments,
-        };
-
-        return await RunMarcPipelineAsync(
-            toolContext, profile, currentAge, detectedLocale, scrubbedMessage, redFlags, elicitationBridge, ct).ConfigureAwait(false);
     }
 
     private IReadOnlySet<string> ResolveTurnKnownPatientNames(
@@ -235,7 +248,9 @@ public sealed partial class ClinicalHarnessOrchestrator : IClinicalHarnessOrches
         string enrichedPrompt,
         CancellationToken ct)
     {
-        bool hasVaultLabsOrDocs = ctx.Ledger.ObservationsById.Count > 0 || ctx.Ledger.DocumentsById.Count > 0;
+        bool hasVaultLabsOrDocs = ctx.Ledger.ObservationsById.Count > 0
+            || ctx.Ledger.ActiveSeriesObservationsById.Count > 0
+            || ctx.Ledger.DocumentsById.Count > 0;
         Task<LabAnalystReportDto> labTask = hasVaultLabsOrDocs
             ? RunLabAnalystStageAsync(ctx, currentAge, detectedLocale, enrichedPrompt, ct)
             : Task.FromResult(new LabAnalystReportDto([], [], [], [], []));
@@ -265,64 +280,117 @@ public sealed partial class ClinicalHarnessOrchestrator : IClinicalHarnessOrches
         EntailmentVerdictDto verdict = await _entailmentGate
             .VerifyAsync(initialCandidate, ctx.Ledger, currentAge, detectedLocale, redFlags, enrichedPrompt, ct, ctx.KnownPatientNames)
             .ConfigureAwait(false);
+        IReadOnlyList<string> initialDefects = RecordClinicalDefects(verdict);
 
         if (verdict.IsApproved)
         {
+            RecordClinicalGateOutcome("initial", "allow", AiMedicalTelemetry.OutcomeApprovedFirstPass, initialCandidate, verdict, initialDefects);
             return new ClinicalTurnResultDto(initialCandidate, verdict, redFlags, specialists, false, 0);
         }
 
         LogRevisionTriggered(_logger, verdict.RevisionDirectives.Count);
         GroundedClinicalAdviceDto rawRevised = await RunSynthesisStageAsync(
-            ctx,
-            activeProfile,
-            currentAge,
-            detectedLocale,
-            enrichedPrompt,
-            redFlags,
-            labReport,
-            opinions,
-            verdict.RevisionDirectives,
-            ct).ConfigureAwait(false);
+            ctx, activeProfile, currentAge, detectedLocale, enrichedPrompt, redFlags, labReport, opinions, verdict.RevisionDirectives, ct)
+            .ConfigureAwait(false);
         GroundedClinicalAdviceDto revised = SanitizeClinicalAdviceEmojis(MergeRecordedReferrals(rawRevised, ctx));
 
         EntailmentVerdictDto revisedVerdict = await _entailmentGate
             .VerifyAsync(revised, ctx.Ledger, currentAge, detectedLocale, redFlags, enrichedPrompt, ct, ctx.KnownPatientNames)
             .ConfigureAwait(false);
+        IReadOnlyList<string> revisedDefects = RecordClinicalDefects(revisedVerdict);
 
         if (revisedVerdict.IsApproved)
         {
+            RecordClinicalGateOutcome("revision", "allow", AiMedicalTelemetry.OutcomeApprovedAfterRevision, revised, revisedVerdict, initialDefects);
             return new ClinicalTurnResultDto(revised, revisedVerdict, redFlags, specialists, false, 1);
         }
 
         LogDeterministicFallback(_logger, revisedVerdict.RevisionDirectives.Count);
+        IReadOnlyList<string> allDefects = [.. initialDefects.Concat(revisedDefects).Distinct(StringComparer.Ordinal)];
+        RecordClinicalGateOutcome("revision", "block", AiMedicalTelemetry.OutcomeDeterministicFallback, revised, revisedVerdict, allDefects);
         GroundedClinicalAdviceDto safeFallback = BuildDeterministicSafeFallbackAdvice(ctx.Ledger, currentAge, detectedLocale, redFlags);
         return new ClinicalTurnResultDto(safeFallback, revisedVerdict, redFlags, specialists, true, 1);
     }
 
+    private static List<string> RecordClinicalDefects(EntailmentVerdictDto verdict)
+    {
+        List<string> codes = verdict.RevisionDirectives
+            .Select(static d => d.DefectCode)
+            .Concat(verdict.ClaimVerdicts.Where(static c => c.Verdict != EntailmentOutcome.Entailed).Select(static c => c.DefectCode ?? "UNENTAILED_CLAIM"))
+            .Where(static c => !string.IsNullOrWhiteSpace(c))
+            .Distinct(StringComparer.Ordinal)
+            .ToList();
+
+        foreach (string code in codes)
+        {
+            AiMedicalTelemetry.RecordClinicalGateDefect(code);
+        }
+
+        return codes;
+    }
+
+    private void RecordClinicalGateOutcome(
+        string stage,
+        string decision,
+        string finalOutcome,
+        GroundedClinicalAdviceDto candidate,
+        EntailmentVerdictDto verdict,
+        IReadOnlyList<string> defectCodes)
+    {
+        double ratio = ComputeClaimGroundingRatio(candidate, verdict);
+        AiMedicalTelemetry.RecordClaimGroundingRatio(ratio);
+        AiMedicalTelemetry.RecordClinicalGateVerdict(stage, decision, finalOutcome);
+        if (_logger.IsEnabled(LogLevel.Information))
+        {
+            string defectSummary = defectCodes.Count == 0 ? "NONE" : string.Join(',', defectCodes);
+            LogClinicalGateVerdict(_logger, stage, decision, finalOutcome, ratio, defectSummary);
+        }
+    }
+
+    private static double ComputeClaimGroundingRatio(
+        GroundedClinicalAdviceDto candidate,
+        EntailmentVerdictDto verdict)
+    {
+        if (candidate.Claims.Count == 0)
+        {
+            return 0.0;
+        }
+
+        HashSet<Guid> entailedIds = verdict.ClaimVerdicts
+            .Where(static c => c.Verdict == EntailmentOutcome.Entailed)
+            .Select(static c => c.ClaimId)
+            .ToHashSet();
+
+        int groundedAndEntailed = candidate.Claims.Count(c => c.HasGroundingBinding && entailedIds.Contains(c.ClaimId));
+        return (double)groundedAndEntailed / candidate.Claims.Count;
+    }
+
     [System.Diagnostics.CodeAnalysis.SuppressMessage("Major Code Smell", "S107:Methods should not have too many parameters", Justification = "Internal deterministic baseline & specialty dossier hydration.")]
-    private static async Task<(ClinicalDataDomainAvailability Availability, StewardClinicalPassportDto Passport)> HydrateDeterministicTurnBaselineAsync(
+    private async Task<(ClinicalDataDomainAvailability Availability, StewardClinicalPassportDto Passport, IReadOnlySet<string> KnownNames)> HydrateDeterministicTurnBaselineAsync(
         IPatientClinicalScope scope,
         SpecialistPersonaKind activePersona,
         PatientProfile profile,
-        IReadOnlyList<ClinicalDocumentRecord> docs,
         ExactClinicalAge currentAge,
         DateTimeOffset nowUtc,
         string rawUserMessage,
         ClinicalTurnLedger ledger,
         LlmPromptPiiScrubber piiScrubber,
-        IReadOnlySet<string> knownNames,
+        IReadOnlyCollection<string>? knownPatientNames,
         CancellationToken ct)
     {
         ledger.RecordPatientProfile(profile);
 
+        Task<IReadOnlyList<ClinicalDocumentRecord>> docsTask = scope.GetClinicalDocumentsAsync(100, ct);
         Task<IReadOnlyList<LabObservationRecord>> labsTask = scope.GetLabObservationsAsync(null, null, null, 100, ct);
         Task<IReadOnlyList<MedicationRegimenRecord>> medsTask = scope.GetMedicationsAsync(false, nowUtc, ct);
         Task<IReadOnlyList<AnthropometricEntry>> anthroTask = scope.GetAnthropometricsAsync(null, null, 20, ct);
         Task<IReadOnlyList<SymptomEpisodeRecord>> symptomsTask = scope.GetSymptomEpisodesAsync(true, 20, ct);
-        Task<IReadOnlyList<ActiveSeriesObservationRecord>> v3SeriesTask = scope.QueryActiveSeriesObservationsAsync(null, null, null, 5, ct);
+        Task<IReadOnlyList<ActiveSeriesObservationRecord>> v3SeriesTask = scope.QueryActiveSeriesObservationsAsync(null, null, null, int.MaxValue, ct);
         Task<IReadOnlyList<TimelineEventRecord>> v3EventsTask = scope.QueryTimelineEventsAsync(null, null, null, 5, ct);
-        await Task.WhenAll(labsTask, medsTask, anthroTask, symptomsTask, v3SeriesTask, v3EventsTask).ConfigureAwait(false);
+        await Task.WhenAll(docsTask, labsTask, medsTask, anthroTask, symptomsTask, v3SeriesTask, v3EventsTask).ConfigureAwait(false);
 
+        IReadOnlyList<ClinicalDocumentRecord> docs = await docsTask.ConfigureAwait(false);
+        IReadOnlySet<string> knownNames = ResolveTurnKnownPatientNames(profile, docs, knownPatientNames);
         IReadOnlyList<LabObservationRecord> labs = await labsTask.ConfigureAwait(false);
         IReadOnlyList<MedicationRegimenRecord> meds = await medsTask.ConfigureAwait(false);
         IReadOnlyList<AnthropometricEntry> anthro = await anthroTask.ConfigureAwait(false);
@@ -331,7 +399,8 @@ public sealed partial class ClinicalHarnessOrchestrator : IClinicalHarnessOrches
         IReadOnlyList<TimelineEventRecord> v3Events = await v3EventsTask.ConfigureAwait(false);
 
         ledger.RecordObservations(labs);
-        ledger.RecordDocuments(docs.Take(10));
+        ledger.RecordActiveSeriesObservations(v3Series);
+        ledger.RecordDocuments(docs);
         ledger.RecordMedications(meds);
         ledger.RecordAnthropometrics(anthro);
         ledger.RecordSymptoms(symptoms);
@@ -352,7 +421,7 @@ public sealed partial class ClinicalHarnessOrchestrator : IClinicalHarnessOrches
             HasMedications: meds.Count > 0,
             HasTimelineEvents: v3Events.Count > 0,
             HasClinicalDocuments: docs.Count > 0);
-        return (avail, passport);
+        return (avail, passport, knownNames);
     }
 
     private static void PrecomputeBaselineCalculations(
@@ -514,7 +583,9 @@ public sealed partial class ClinicalHarnessOrchestrator : IClinicalHarnessOrches
             ProgressSink: ctx.ProgressSink,
             ImageAttachments: ctx.ImageAttachments);
 
-        return await _transport.ExecuteStructuredTurnAsync<ClinicalTriagePlanDto>(req, ct).ConfigureAwait(false);
+        return await AgentTurnTelemetryExecutor
+            .ExecuteStageAsync<ClinicalTriagePlanDto>(_transport, req, _timeProvider, _logger, ct)
+            .ConfigureAwait(false);
     }
 
     private async Task<string> MaybeCollectClarificationAsync(
@@ -585,7 +656,9 @@ public sealed partial class ClinicalHarnessOrchestrator : IClinicalHarnessOrches
             KnownPatientNames: ctx.KnownPatientNames,
             ProgressSink: ctx.ProgressSink);
 
-        return await _transport.ExecuteStructuredTurnAsync<LabAnalystReportDto>(req, ct).ConfigureAwait(false);
+        return await AgentTurnTelemetryExecutor
+            .ExecuteStageAsync<LabAnalystReportDto>(_transport, req, _timeProvider, _logger, ct)
+            .ConfigureAwait(false);
     }
 
     private static List<ClinicalSpecialistKind> ResolveSpecialists(
@@ -739,7 +812,7 @@ public sealed partial class ClinicalHarnessOrchestrator : IClinicalHarnessOrches
             KnownPatientNames: ctx.KnownPatientNames,
             ImageAttachments: ctx.ImageAttachments);
 
-        return _transport.ExecuteStructuredTurnAsync<SpecialistOpinionDto>(req, ct);
+        return AgentTurnTelemetryExecutor.ExecuteStageAsync<SpecialistOpinionDto>(_transport, req, _timeProvider, _logger, ct);
     }
 
     private static (AgentRoleKind Role, string Instructions) GetSpecialistRoleAndInstructions(ClinicalSpecialistKind kind) =>
@@ -804,7 +877,7 @@ public sealed partial class ClinicalHarnessOrchestrator : IClinicalHarnessOrches
             SystemInstructions:
                 $"You are MARC Stage 4 Clinical Synthesis Communicator. Output 100% in locale '{locale}'. " +
                 personaFraming +
-                "Every ClinicalClaimDto MUST cite valid in-turn LabObservationIds, CalculationProvenanceIds (including 'doc-<uuid>' IDs when grounding claims in VerifiedClinicalDocuments text), and/or EvidenceChunkIds from the ledger. " +
+                "Every ClinicalClaimDto MUST cite valid in-turn LabObservationIds (including v3 observation UUIDs), CalculationProvenanceIds (including 'obs:<uuid>' and 'doc-<uuid>' / 'doc:<uuid>' IDs when grounding claims in v3 observations or VerifiedClinicalDocuments text), and/or EvidenceChunkIds from the ledger. " +
                 visionSynthesisRule +
                 "Address contradicted user misconceptions non-sycophantically via PremiseEvaluation. " +
                 "Never mention slash commands or multi-step wizards. " +
@@ -818,7 +891,7 @@ public sealed partial class ClinicalHarnessOrchestrator : IClinicalHarnessOrches
             ProgressSink: ctx.ProgressSink,
             ImageAttachments: ctx.ImageAttachments);
 
-        return _transport.ExecuteStructuredTurnAsync<GroundedClinicalAdviceDto>(req, ct);
+        return AgentTurnTelemetryExecutor.ExecuteStageAsync<GroundedClinicalAdviceDto>(_transport, req, _timeProvider, _logger, ct);
     }
 
     private static string BuildDemographicGuidance(bool isDemographicsConfirmed) =>
@@ -864,16 +937,8 @@ public sealed partial class ClinicalHarnessOrchestrator : IClinicalHarnessOrches
 
         sb.AppendLine("AvailableLabObservationIds: " + string.Join(", ", ledger.ObservationsById.Values.Select(o =>
             FormatObservationLedgerSummary(o, piiScrubber, knownPatientNames))));
-
-        if (ledger.DocumentsById.Count > 0)
-        {
-            sb.AppendLine("VerifiedClinicalDocuments (cite 'doc-<uuid>' in CalculationProvenanceIds when referencing narrative text):");
-            foreach (ClinicalDocumentRecord doc in ledger.DocumentsById.Values
-                .OrderByDescending(static d => d.SpecimenOrExamAtUtc ?? d.ReportedAtUtc ?? d.IngestedAtUtc))
-            {
-                sb.AppendLine(FormatDocumentLedgerSummary(doc, piiScrubber, knownPatientNames));
-            }
-        }
+        AppendActiveSeriesLedgerSection(sb, ledger, piiScrubber, knownPatientNames);
+        AppendVerifiedDocumentsLedgerSection(sb, ledger, piiScrubber, knownPatientNames);
 
         if (ledger.MedicationsById.Count > 0)
         {
@@ -891,6 +956,48 @@ public sealed partial class ClinicalHarnessOrchestrator : IClinicalHarnessOrches
             string.Create(CultureInfo.InvariantCulture, $"{kv.Key} = {piiScrubber.Scrub(kv.Value, knownPatientNames)}"))));
         AppendAvailableEvidenceChunksSection(sb, ledger, piiScrubber, knownPatientNames);
         return sb.ToString();
+    }
+
+    private static void AppendActiveSeriesLedgerSection(
+        StringBuilder sb,
+        ClinicalTurnLedger ledger,
+        LlmPromptPiiScrubber piiScrubber,
+        IReadOnlySet<string> knownPatientNames)
+    {
+        if (ledger.ActiveSeriesObservationsById.Count == 0)
+        {
+            return;
+        }
+
+        IEnumerable<string> v3Summaries = ledger.ActiveSeriesObservationsById.Values
+            .OrderByDescending(static o => o.LocalDate)
+            .ThenBy(static o => o.ObservationId)
+            .Take(100)
+            .Select(o => FormatActiveSeriesLedgerSummary(o, piiScrubber, knownPatientNames));
+        sb.AppendLine("AvailableActiveSeriesObservations: " + string.Join(", ", v3Summaries));
+    }
+
+    private static void AppendVerifiedDocumentsLedgerSection(
+        StringBuilder sb,
+        ClinicalTurnLedger ledger,
+        LlmPromptPiiScrubber piiScrubber,
+        IReadOnlySet<string> knownPatientNames)
+    {
+        if (ledger.DocumentsById.Count == 0)
+        {
+            return;
+        }
+
+        int perDocCap = ledger.DocumentsById.Count <= 12
+            ? ClinicalTurnLedger.MaxDocumentExcerptChars
+            : Math.Max(400, 32000 / ledger.DocumentsById.Count);
+        sb.AppendLine("VerifiedClinicalDocuments (cite 'doc-<uuid>' in CalculationProvenanceIds when referencing narrative text):");
+        foreach (ClinicalDocumentRecord doc in ledger.DocumentsById.Values
+            .OrderByDescending(static d => d.SpecimenOrExamAtUtc ?? d.ReportedAtUtc ?? d.IngestedAtUtc)
+            .ThenBy(static d => d.DocumentId))
+        {
+            sb.AppendLine(FormatDocumentLedgerSummary(doc, piiScrubber, knownPatientNames, perDocCap));
+        }
     }
 
     private static void AppendAvailableEvidenceChunksSection(
@@ -925,7 +1032,8 @@ public sealed partial class ClinicalHarnessOrchestrator : IClinicalHarnessOrches
     private static string FormatDocumentLedgerSummary(
         ClinicalDocumentRecord document,
         LlmPromptPiiScrubber piiScrubber,
-        IReadOnlySet<string> knownPatientNames)
+        IReadOnlySet<string> knownPatientNames,
+        int maxExcerptChars = ClinicalTurnLedger.MaxDocumentExcerptChars)
     {
         IReadOnlySet<string> docNames = string.IsNullOrWhiteSpace(document.ExtractedHeaderName)
             ? knownPatientNames
@@ -939,11 +1047,30 @@ public sealed partial class ClinicalHarnessOrchestrator : IClinicalHarnessOrches
             document.ExtractedRedactedText,
             piiScrubber,
             docNames,
+            maxChars: maxExcerptChars,
             extractedHeaderDob: document.ExtractedHeaderDob);
 
         return string.IsNullOrEmpty(excerpt)
             ? string.Create(CultureInfo.InvariantCulture, $"- {provId} [Kind={document.DocumentKind}, Lang={document.LanguageTag}, Date={effectiveAt:yyyy-MM-dd}, Facility={facility}]")
             : string.Create(CultureInfo.InvariantCulture, $"- {provId} [Kind={document.DocumentKind}, Lang={document.LanguageTag}, Date={effectiveAt:yyyy-MM-dd}, Facility={facility}]: {excerpt}");
+    }
+
+    private static string FormatActiveSeriesLedgerSummary(
+        ActiveSeriesObservationRecord obs,
+        LlmPromptPiiScrubber piiScrubber,
+        IReadOnlySet<string> knownPatientNames)
+    {
+        string rid = ClinicalTurnLedger.FormatObservationRid(obs.ObservationId);
+        string label = !string.IsNullOrWhiteSpace(obs.DisplayNameEn)
+            ? piiScrubber.Scrub(obs.DisplayNameEn, knownPatientNames)
+            : piiScrubber.Scrub(obs.NameText, knownPatientNames);
+        string val = obs.CanonicalValue.HasValue
+            ? FormatInvariant(obs.CanonicalValue)
+            : piiScrubber.Scrub(obs.ValueText, knownPatientNames);
+        string unit = !string.IsNullOrWhiteSpace(obs.CanonicalUnitUcum) ? obs.CanonicalUnitUcum : obs.UnitText;
+        return string.Create(
+            CultureInfo.InvariantCulture,
+            $"{rid}[{label}={obs.Comparator}{val} {unit} ({obs.LocalDate:yyyy-MM-dd})]");
     }
 
     private static GroundedClinicalAdviceDto SanitizeClinicalAdviceEmojis(GroundedClinicalAdviceDto advice)
@@ -1136,17 +1263,20 @@ public sealed partial class ClinicalHarnessOrchestrator : IClinicalHarnessOrches
     {
         DateTimeOffset nowUtc = _timeProvider.GetUtcNow();
         Guid claimId = UuidV7.NewUuidV7(nowUtc);
-        List<Guid> obsIds = ledger.ObservationsById.Keys.Take(5).ToList();
+        List<Guid> obsIds = ledger.ObservationsById.Count > 0
+            ? ledger.ObservationsById.Keys.Take(5).ToList()
+            : ledger.ActiveSeriesObservationsById.Keys.Take(5).ToList();
         List<string> calcIds = ledger.CalculationsByProvenanceId.Keys.Take(3).ToList();
+        int obsCount = Math.Max(ledger.ObservationsById.Count, ledger.ActiveSeriesObservationsById.Count);
 
         string safeText = locale switch
         {
             LanguageMirroringService.RussianLocale =>
-                string.Create(CultureInfo.InvariantCulture, $"Автоматическая проверка достоверности ограничила свободную интерпретацию: проверено {ledger.ObservationsById.Count} лабораторных записей и {ledger.CalculationsByProvenanceId.Count} детерминированных расчётов. Пожалуйста, обсудите эти показатели напрямую с лечащим врачом."),
+                string.Create(CultureInfo.InvariantCulture, $"Автоматическая проверка достоверности ограничила свободную интерпретацию: проверено {obsCount} лабораторных записей и {ledger.CalculationsByProvenanceId.Count} детерминированных расчётов. Пожалуйста, обсудите эти показатели напрямую с лечащим врачом."),
             LanguageMirroringService.CzechLocale =>
-                string.Create(CultureInfo.InvariantCulture, $"Bezpečnostní kontrola omezila volnou interpretaci: bylo ověřeno {ledger.ObservationsById.Count} laboratorních záznamů a {ledger.CalculationsByProvenanceId.Count} deterministických výpočtů. Proberte prosím tyto výsledky přímo s ošetřujícím lékařem."),
+                string.Create(CultureInfo.InvariantCulture, $"Bezpečnostní kontrola omezila volnou interpretaci: bylo ověřeno {obsCount} laboratorních záznamů a {ledger.CalculationsByProvenanceId.Count} deterministických výpočtů. Proberte prosím tyto výsledky přímo s ošetřujícím lékařem."),
             _ =>
-                string.Create(CultureInfo.InvariantCulture, $"Automated clinical safety verification restricted narrative synthesis: {ledger.ObservationsById.Count} verified laboratory records and {ledger.CalculationsByProvenanceId.Count} deterministic calculations are on file. Please review these results directly with a licensed clinician."),
+                string.Create(CultureInfo.InvariantCulture, $"Automated clinical safety verification restricted narrative synthesis: {obsCount} verified laboratory records and {ledger.CalculationsByProvenanceId.Count} deterministic calculations are on file. Please review these results directly with a licensed clinician."),
         };
 
         var fallbackClaim = new ClinicalClaimDto(
@@ -1177,4 +1307,13 @@ public sealed partial class ClinicalHarnessOrchestrator : IClinicalHarnessOrches
 
     [LoggerMessage(EventId = 4203, Level = LogLevel.Warning, Message = "ClinicalEntailmentGate blocked revised synthesis ({DirectiveCount} directives); emitting deterministic safe grounded fallback.")]
     private static partial void LogDeterministicFallback(ILogger logger, int directiveCount);
+
+    [LoggerMessage(EventId = 4204, Level = LogLevel.Information, Message = "ClinicalEntailmentGate verdict at stage '{Stage}': decision='{Decision}', finalOutcome='{FinalOutcome}', groundingRatio={GroundingRatio:0.000}, defects={DefectCodes}.")]
+    private static partial void LogClinicalGateVerdict(
+        ILogger logger,
+        string stage,
+        string decision,
+        string finalOutcome,
+        double groundingRatio,
+        string defectCodes);
 }

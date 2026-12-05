@@ -285,4 +285,34 @@ public interface IControlPlaneRepository
         InboundInboxRelayStatus newStatus,
         DateTimeOffset updatedAtUtc,
         CancellationToken ct);
+
+    /// <summary>
+    /// Appends a single PHI-free operational or quality telemetry event to <c>control.db.telemetry_events</c>.
+    /// </summary>
+    /// <param name="telemetryEvent">Non-PHI telemetry event payload.</param>
+    /// <param name="ct">Cancellation token.</param>
+    /// <returns>The assigned <c>telemetry_id</c>.</returns>
+    Task<long> AppendTelemetryEventAsync(
+        NewTelemetryEvent telemetryEvent,
+        CancellationToken ct = default);
+
+    /// <summary>
+    /// Atomically appends a batch of PHI-free telemetry events to <c>control.db.telemetry_events</c> in a single transaction.
+    /// </summary>
+    /// <param name="telemetryEvents">Batch of non-PHI telemetry events.</param>
+    /// <param name="ct">Cancellation token.</param>
+    /// <returns>A task representing the asynchronous batch insert.</returns>
+    Task AppendTelemetryEventsBatchAsync(
+        IReadOnlyList<NewTelemetryEvent> telemetryEvents,
+        CancellationToken ct = default);
+
+    /// <summary>
+    /// Queries PHI-free telemetry events recorded at or after <paramref name="sinceUtc"/> ordered chronologically.
+    /// </summary>
+    /// <param name="sinceUtc">Inclusive UTC lower bound.</param>
+    /// <param name="ct">Cancellation token.</param>
+    /// <returns>Matching <see cref="TelemetryEventRecord"/> rows.</returns>
+    Task<IReadOnlyList<TelemetryEventRecord>> ListTelemetryEventsSinceAsync(
+        DateTimeOffset sinceUtc,
+        CancellationToken ct = default);
 }
