@@ -14,12 +14,13 @@ public static class ControlPlaneSchemaMigrator
     /// <summary>
     /// Current control-plane schema migration version.
     /// </summary>
-    public const int CurrentVersion = 4;
+    public const int CurrentVersion = 5;
 
     private const string MigrationNameV1 = "0001_control_plane_strict_baseline";
     private const string MigrationNameV2 = "0002_managed_specialist_bots";
     private const string MigrationNameV3 = "0003_inbound_update_inbox";
     private const string MigrationNameV4 = "0004_specialist_referral_audit_events";
+    private const string MigrationNameV5 = "0005_telemetry_events";
 
     private const string BootstrapSchemaMigrationsSql = """
         CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -397,6 +398,23 @@ public static class ControlPlaneSchemaMigrator
         END;
         """;
 
+    private const string MigrationV5Sql = """
+        CREATE TABLE IF NOT EXISTS telemetry_events (
+            telemetry_id    INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+            occurred_at_utc TEXT    NOT NULL,
+            metric_name     TEXT    NOT NULL CHECK (length(trim(metric_name)) > 0),
+            event_category  TEXT    NOT NULL CHECK (event_category IN ('operational', 'quality')),
+            outcome         TEXT    NOT NULL DEFAULT '',
+            duration_ms     REAL    CHECK (duration_ms IS NULL OR duration_ms >= 0.0),
+            numeric_value   REAL,
+            tags_json       TEXT    NOT NULL DEFAULT '{}'
+                            CHECK (json_valid(tags_json) AND json_type(tags_json) = 'object')
+        ) STRICT;
+
+        CREATE INDEX IF NOT EXISTS ix_telemetry_events_time
+            ON telemetry_events(occurred_at_utc DESC, metric_name);
+        """;
+
     /// <summary>
     /// Opens <c>{DataRoot}/control.db</c> via <paramref name="connectionFactory"/> and applies all pending <c>STRICT</c> schema migrations idempotently.
     /// </summary>
@@ -444,6 +462,7 @@ public static class ControlPlaneSchemaMigrator
         await ApplyMigrationIfNeededAsync(connection, 2, MigrationNameV2, timeProvider, ct).ConfigureAwait(false);
         await ApplyMigrationIfNeededAsync(connection, 3, MigrationNameV3, timeProvider, ct).ConfigureAwait(false);
         await ApplyMigrationIfNeededAsync(connection, 4, MigrationNameV4, timeProvider, ct).ConfigureAwait(false);
+        await ApplyMigrationIfNeededAsync(connection, 5, MigrationNameV5, timeProvider, ct).ConfigureAwait(false);
     }
 
     private static async Task ApplyMigrationIfNeededAsync(
@@ -479,9 +498,13 @@ public static class ControlPlaneSchemaMigrator
                 {
                     ddlCmd.CommandText = MigrationV3Sql;
                 }
-                else
+                else if (version == 4)
                 {
                     ddlCmd.CommandText = MigrationV4Sql;
+                }
+                else
+                {
+                    ddlCmd.CommandText = MigrationV5Sql;
                 }
 
                 await ddlCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
@@ -512,6 +535,7 @@ public static class ControlPlaneSchemaMigrator
             2 => MigrationV2Sql,
             3 => MigrationV3Sql,
             4 => MigrationV4Sql,
+            5 => MigrationV5Sql,
             _ => throw new ArgumentOutOfRangeException(nameof(version), version, "Unsupported control-plane migration version."),
         };
 

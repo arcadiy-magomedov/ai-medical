@@ -2,12 +2,15 @@ using System.Globalization;
 using System.Text;
 using System.Text.Json;
 using AiMedical.Domain.Clinical;
+using AiMedical.Domain.ControlPlane;
+using AiMedical.Domain.Observability;
 using AiMedical.Domain.Ports;
 using AiMedical.Domain.Primitives;
 using AiMedical.Domain.Training;
 using AiMedical.Grounding.Security;
 using AiMedical.Harness.Abstractions;
 using AiMedical.Harness.Localization;
+using AiMedical.Harness.Observability;
 using AiMedical.Harness.Security;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -62,10 +65,15 @@ public sealed partial class PersonalTrainerHarnessOrchestrator : IPersonalTraine
         _phiFirewall = phiFirewall ?? new OutboundPhiQueryFirewall();
         _piiScrubber = piiScrubber ?? new LlmPromptPiiScrubber();
         _languageMirroring = languageMirroring ?? new LanguageMirroringService();
-        _safetyGate = new PersonalTrainerSafetyGate(_transport, _languageMirroring, _piiScrubber);
         _logger = logger ?? NullLogger<PersonalTrainerHarnessOrchestrator>.Instance;
+        _safetyGate = new PersonalTrainerSafetyGate(_transport, _languageMirroring, _piiScrubber, _timeProvider, _logger);
         KnownPatientNames = knownPatientNames;
     }
+
+    /// <summary>
+    /// Gets or initializes an optional control-plane repository used to persist non-PHI telemetry events when invoked outside a host dispatch scope.
+    /// </summary>
+    public IControlPlaneRepository? ControlPlane { get; init; }
 
     /// <summary>
     /// Gets or initializes optional patient display/legal names and aliases scrubbed from trainer prompts and blocklisted in evidence queries.
@@ -100,49 +108,55 @@ public sealed partial class PersonalTrainerHarnessOrchestrator : IPersonalTraine
         ArgumentNullException.ThrowIfNull(scope);
         ArgumentNullException.ThrowIfNull(userMessage);
 
-        DateTimeOffset nowUtc = _timeProvider.GetUtcNow();
-        ExactClinicalAge currentAge = ExactClinicalAge.FromBirthDate(scope.ExecutionScope.DateOfBirth, nowUtc);
-        string detectedLocale = _languageMirroring.DetectUserTurnLocale(userMessage, scope.ExecutionScope.DetectedTurnLanguage);
-        IReadOnlySet<string> blocklist = ResolvePatientNameBlocklist(knownPatientNames);
-        string scrubbedMessage = _piiScrubber.Scrub(userMessage, blocklist);
-
-        await ReportTrainerStageAsync(progressSink, detectedLocale, "diary", ct).ConfigureAwait(false);
-
-        ExertionalRedFlagDetectionResult redFlags = ExertionalRedFlagDetector.Detect(userMessage);
-        if (redFlags.IsTriggered)
+        TelemetryPersistenceScope telemetryScope = AiMedicalTelemetry.BeginPersistenceScope(ControlPlane, _timeProvider);
+        await using (telemetryScope.ConfigureAwait(false))
         {
-            LogExertionalRedFlagStop(_logger, redFlags.TriggerCodes.Count, detectedLocale);
-            return await BuildExertionalRedFlagStopResultAsync(scope, currentAge, detectedLocale, nowUtc, redFlags, ct).ConfigureAwait(false);
+            DateTimeOffset nowUtc = _timeProvider.GetUtcNow();
+            ExactClinicalAge currentAge = ExactClinicalAge.FromBirthDate(scope.ExecutionScope.DateOfBirth, nowUtc);
+            string detectedLocale = _languageMirroring.DetectUserTurnLocale(userMessage, scope.ExecutionScope.DetectedTurnLanguage);
+            IReadOnlySet<string> blocklist = ResolvePatientNameBlocklist(knownPatientNames);
+            string scrubbedMessage = _piiScrubber.Scrub(userMessage, blocklist);
+
+            await ReportTrainerStageAsync(progressSink, detectedLocale, "diary", ct).ConfigureAwait(false);
+
+            ExertionalRedFlagDetectionResult redFlags = ExertionalRedFlagDetector.Detect(userMessage);
+            if (redFlags.IsTriggered)
+            {
+                LogExertionalRedFlagStop(_logger, redFlags.TriggerCodes.Count, detectedLocale);
+                AiMedicalTelemetry.RecordTrainerGateVerdict("emergency", "allow", AiMedicalTelemetry.OutcomeEmergencyShortCircuit);
+                LogTrainerGateVerdict(_logger, "emergency", "allow", AiMedicalTelemetry.OutcomeEmergencyShortCircuit, "NONE");
+                return await BuildExertionalRedFlagStopResultAsync(scope, currentAge, detectedLocale, nowUtc, redFlags, ct).ConfigureAwait(false);
+            }
+
+            TrainerScopedToolContext toolContext = await CreateInitializedToolContextAsync(
+                scope,
+                detectedLocale,
+                blocklist,
+                consultationBroker,
+                progressSink,
+                ct).ConfigureAwait(false);
+
+            await ReportTrainerStageAsync(progressSink, detectedLocale, "coaching", ct).ConfigureAwait(false);
+            PersonalTrainerAgentDraftDto initialDraft = SanitizeTrainerDraftEmojis(await RunCoachTurnAsync(
+                toolContext,
+                currentAge,
+                detectedLocale,
+                scrubbedMessage,
+                revisionDirectives: null,
+                elicitationBridge,
+                ct).ConfigureAwait(false));
+
+            await ReportTrainerStageAsync(progressSink, detectedLocale, "verify", ct).ConfigureAwait(false);
+            return await VerifyPersistOrFallbackAsync(
+                initialDraft,
+                toolContext,
+                currentAge,
+                detectedLocale,
+                scrubbedMessage,
+                redFlags,
+                elicitationBridge,
+                ct).ConfigureAwait(false);
         }
-
-        TrainerScopedToolContext toolContext = await CreateInitializedToolContextAsync(
-            scope,
-            detectedLocale,
-            blocklist,
-            consultationBroker,
-            progressSink,
-            ct).ConfigureAwait(false);
-
-        await ReportTrainerStageAsync(progressSink, detectedLocale, "coaching", ct).ConfigureAwait(false);
-        PersonalTrainerAgentDraftDto initialDraft = SanitizeTrainerDraftEmojis(await RunCoachTurnAsync(
-            toolContext,
-            currentAge,
-            detectedLocale,
-            scrubbedMessage,
-            revisionDirectives: null,
-            elicitationBridge,
-            ct).ConfigureAwait(false));
-
-        await ReportTrainerStageAsync(progressSink, detectedLocale, "verify", ct).ConfigureAwait(false);
-        return await VerifyPersistOrFallbackAsync(
-            initialDraft,
-            toolContext,
-            currentAge,
-            detectedLocale,
-            scrubbedMessage,
-            redFlags,
-            elicitationBridge,
-            ct).ConfigureAwait(false);
     }
 
     /// <inheritdoc />
@@ -252,35 +266,62 @@ public sealed partial class PersonalTrainerHarnessOrchestrator : IPersonalTraine
         TrainerSafetyVerdictDto verdict = await _safetyGate
             .VerifyAsync(initialDraft, ctx.Ledger, currentAge, locale, redFlags, scrubbedMessage, ct, blocklist)
             .ConfigureAwait(false);
+        List<string> initialDefects = RecordTrainerDefects(verdict);
 
         if (verdict.IsApproved)
         {
+            RecordTrainerGateOutcome("initial", "allow", AiMedicalTelemetry.OutcomeApprovedFirstPass, initialDefects);
             TrainingRoutineSavedDto? saved = await MaybeSaveApprovedRoutineAsync(initialDraft.ProposedRoutine, ctx, ct).ConfigureAwait(false);
             return BuildResultFromApprovedDraft(initialDraft, saved, ctx.Ledger, verdict, redFlags, locale, 0);
         }
 
         LogTrainerRevisionTriggered(_logger, verdict.Defects.Count);
         PersonalTrainerAgentDraftDto revisedDraft = SanitizeTrainerDraftEmojis(await RunCoachTurnAsync(
-            ctx,
-            currentAge,
-            locale,
-            scrubbedMessage,
-            verdict.RevisionDirectives,
-            elicitationBridge,
-            ct).ConfigureAwait(false));
+            ctx, currentAge, locale, scrubbedMessage, verdict.RevisionDirectives, elicitationBridge, ct).ConfigureAwait(false));
 
         TrainerSafetyVerdictDto revisedVerdict = await _safetyGate
             .VerifyAsync(revisedDraft, ctx.Ledger, currentAge, locale, redFlags, scrubbedMessage, ct, blocklist)
             .ConfigureAwait(false);
+        List<string> revisedDefects = RecordTrainerDefects(revisedVerdict);
 
         if (revisedVerdict.IsApproved)
         {
+            RecordTrainerGateOutcome("revision", "allow", AiMedicalTelemetry.OutcomeApprovedAfterRevision, initialDefects);
             TrainingRoutineSavedDto? saved = await MaybeSaveApprovedRoutineAsync(revisedDraft.ProposedRoutine, ctx, ct).ConfigureAwait(false);
             return BuildResultFromApprovedDraft(revisedDraft, saved, ctx.Ledger, revisedVerdict, redFlags, locale, 1);
         }
 
         LogTrainerSafeFallback(_logger, revisedVerdict.Defects.Count);
+        IReadOnlyList<string> combinedDefects = [.. initialDefects.Concat(revisedDefects).Distinct(StringComparer.Ordinal)];
+        RecordTrainerGateOutcome("revision", "block", AiMedicalTelemetry.OutcomeDeterministicFallback, combinedDefects);
         return BuildSafeTrainerFallbackResult(ctx.Ledger, currentAge, locale, revisedVerdict, redFlags);
+    }
+
+    private static List<string> RecordTrainerDefects(TrainerSafetyVerdictDto verdict)
+    {
+        List<string> codes = verdict.Defects
+            .Select(static d => d.DefectCode)
+            .Concat(verdict.RevisionDirectives.Select(static d => d.DefectCode))
+            .Where(static c => !string.IsNullOrWhiteSpace(c))
+            .Distinct(StringComparer.Ordinal)
+            .ToList();
+
+        foreach (string code in codes)
+        {
+            AiMedicalTelemetry.RecordTrainerGateDefect(code);
+        }
+
+        return codes;
+    }
+
+    private void RecordTrainerGateOutcome(string stage, string decision, string finalOutcome, IReadOnlyList<string> defectCodes)
+    {
+        AiMedicalTelemetry.RecordTrainerGateVerdict(stage, decision, finalOutcome);
+        if (_logger.IsEnabled(LogLevel.Information))
+        {
+            string defectSummary = defectCodes.Count == 0 ? "NONE" : string.Join(',', defectCodes);
+            LogTrainerGateVerdict(_logger, stage, decision, finalOutcome, defectSummary);
+        }
     }
 
     private static async Task<TrainingRoutineSavedDto?> MaybeSaveApprovedRoutineAsync(
@@ -396,7 +437,7 @@ public sealed partial class PersonalTrainerHarnessOrchestrator : IPersonalTraine
             KnownPatientNames: blocklist,
             ProgressSink: ctx.ProgressSink);
 
-        return _transport.ExecuteStructuredTurnAsync<PersonalTrainerAgentDraftDto>(req, ct);
+        return AgentTurnTelemetryExecutor.ExecuteStageAsync<PersonalTrainerAgentDraftDto>(_transport, req, _timeProvider, _logger, ct);
     }
 
     private async Task<TrainerScopedToolContext> CreateInitializedToolContextAsync(
@@ -621,4 +662,12 @@ public sealed partial class PersonalTrainerHarnessOrchestrator : IPersonalTraine
 
     [LoggerMessage(EventId = 4303, Level = LogLevel.Warning, Message = "PersonalTrainerSafetyGate blocked revised routine draft ({DefectCount} defects); suppressing SaveTrainingRoutineAsync.")]
     private static partial void LogTrainerSafeFallback(ILogger logger, int defectCount);
+
+    [LoggerMessage(EventId = 4304, Level = LogLevel.Information, Message = "PersonalTrainerSafetyGate verdict at stage '{Stage}': decision='{Decision}', finalOutcome='{FinalOutcome}', defects={DefectCodes}.")]
+    private static partial void LogTrainerGateVerdict(
+        ILogger logger,
+        string stage,
+        string decision,
+        string finalOutcome,
+        string defectCodes);
 }

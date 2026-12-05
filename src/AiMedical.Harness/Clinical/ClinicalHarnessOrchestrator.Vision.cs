@@ -1,8 +1,10 @@
 using System.Globalization;
 using AiMedical.Domain.Clinical;
+using AiMedical.Domain.Observability;
 using AiMedical.Domain.Primitives;
 using AiMedical.Harness.Abstractions;
 using AiMedical.Harness.Localization;
+using AiMedical.Harness.Observability;
 using AiMedical.Harness.Security;
 
 namespace AiMedical.Harness.Clinical;
@@ -65,11 +67,15 @@ public sealed partial class ClinicalHarnessOrchestrator
             ProgressSink: progressSink,
             ImageAttachments: imageAttachments);
 
-        ClinicalVisionIntakeResultDto raw = await _transport
-            .ExecuteStructuredTurnAsync<ClinicalVisionIntakeResultDto>(request, ct)
-            .ConfigureAwait(false);
+        TelemetryPersistenceScope telemetryScope = AiMedicalTelemetry.BeginPersistenceScope(ControlPlane, _timeProvider);
+        await using (telemetryScope.ConfigureAwait(false))
+        {
+            ClinicalVisionIntakeResultDto raw = await AgentTurnTelemetryExecutor
+                .ExecuteStageAsync<ClinicalVisionIntakeResultDto>(_transport, request, _timeProvider, _logger, ct)
+                .ConfigureAwait(false);
 
-        return SanitizeVisionIntakeResult(raw, knownNames);
+            return SanitizeVisionIntakeResult(raw, knownNames);
+        }
     }
 
     private ClinicalVisionIntakeResultDto SanitizeVisionIntakeResult(

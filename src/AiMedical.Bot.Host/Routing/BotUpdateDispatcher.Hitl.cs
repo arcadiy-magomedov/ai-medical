@@ -6,6 +6,7 @@ using AiMedical.ClinicalEngine.Terminology;
 using AiMedical.Domain.Clinical;
 using AiMedical.Domain.ControlPlane;
 using AiMedical.Domain.Ingestion;
+using AiMedical.Domain.Observability;
 using AiMedical.Harness.Localization;
 using AiMedical.Storage.Ingestion;
 using AiMedical.Storage.Repositories;
@@ -28,6 +29,7 @@ internal sealed partial class BotUpdateDispatcher
     {
         SqliteExtractionStagingRepository repo = new(_connectionFactory, _timeProvider);
         await repo.StageDraftAsync(account.UserId, account.VaultKdfSalt, draft, ct).ConfigureAwait(false);
+        AiMedicalTelemetry.RecordHitlExtraction("staged");
 
         string cardText = FormatHitlCardBody(activePatient.DisplayName, draft, locale);
         string extStr = draft.ExtractionId.ToString("D");
@@ -98,6 +100,7 @@ internal sealed partial class BotUpdateDispatcher
         if (discard)
         {
             await repo.DiscardDraftAsync(account.UserId, account.VaultKdfSalt, patient.PatientId, extractionId, ct).ConfigureAwait(false);
+            AiMedicalTelemetry.RecordHitlExtraction("discarded");
             _ = await _transport.SendTextMessageAsync(
                 update.ChatId,
                 update.MessageThreadId,
@@ -118,6 +121,7 @@ internal sealed partial class BotUpdateDispatcher
             engine,
             DateOnly.FromDateTime(nowUtc.UtcDateTime),
             ct).ConfigureAwait(false);
+        AiMedicalTelemetry.RecordHitlExtraction("confirmed");
         _ = await _transport.SendTextMessageAsync(
             update.ChatId,
             update.MessageThreadId,

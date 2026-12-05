@@ -174,8 +174,36 @@ internal static class CliApplication
         rootCommand.Subcommands.Add(BuildDoctorCommand(CreateContext));
         rootCommand.Subcommands.Add(BuildVocabularyCommand(CreateContext));
         rootCommand.Subcommands.Add(BuildRecodeCommand(CreateContext));
+        rootCommand.Subcommands.Add(BuildTelemetryCommand(CreateContext));
 
         return (rootCommand, jsonOption);
+    }
+
+    private static Command BuildTelemetryCommand(Func<ParseResult, CliInvocationContext> contextFactory)
+    {
+        Command telemetryCommand = new("telemetry", "Inspect strictly PHI-free operational and clinical quality telemetry from control.db.");
+        telemetryCommand.SetAction((Action<ParseResult>)(static _ => throw new CliCommandException(
+            CliExitCode.InvalidUsage,
+            "Missing subcommand for 'telemetry' (expected 'summary').")));
+
+        Option<int> hoursOption = new("--hours")
+        {
+            Description = "Lookback window in hours (1..8760, default 24)",
+            HelpName = "int",
+            DefaultValueFactory = static _ => 24,
+        };
+
+        Command summaryCmd = new(
+            "summary",
+            "Summarize p50/p95 latencies, ingestion routes, first-pass approval, revision recovery, fallback rates, defect codes, and tool reliability");
+        summaryCmd.Options.Add(hoursOption);
+        summaryCmd.SetAction((parseResult, ct) =>
+            CliTelemetryCommands.ExecuteTelemetrySummaryAsync(
+                parseResult.GetValue(hoursOption),
+                contextFactory(parseResult),
+                ct));
+        telemetryCommand.Subcommands.Add(summaryCmd);
+        return telemetryCommand;
     }
 
     private static Command BuildVocabularyCommand(Func<ParseResult, CliInvocationContext> contextFactory)

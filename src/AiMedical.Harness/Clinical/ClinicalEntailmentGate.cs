@@ -4,9 +4,14 @@ using System.Text.Json;
 using System.Text.RegularExpressions;
 using AiMedical.Domain.Clinical;
 using AiMedical.Domain.Primitives;
+using AiMedical.Domain.Standardization;
+using AiMedical.Domain.Steward;
 using AiMedical.Harness.Abstractions;
 using AiMedical.Harness.Localization;
+using AiMedical.Harness.Observability;
 using AiMedical.Harness.Security;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 
 namespace AiMedical.Harness.Clinical;
 
@@ -23,6 +28,8 @@ public sealed partial class ClinicalEntailmentGate
     private readonly ICopilotAgentTransport _transport;
     private readonly LanguageMirroringService _languageMirroring;
     private readonly LlmPromptPiiScrubber _piiScrubber;
+    private readonly TimeProvider _timeProvider;
+    private readonly ILogger _logger;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="ClinicalEntailmentGate"/> class.
@@ -30,10 +37,14 @@ public sealed partial class ClinicalEntailmentGate
     /// <param name="transport">Agent transport routing to the independent <c>verifier</c> model slot.</param>
     /// <param name="languageMirroring">Deterministic language-mirroring detector and verifier.</param>
     /// <param name="piiScrubber">Pre-inference PII scrubber.</param>
+    /// <param name="timeProvider">Optional deterministic clock source.</param>
+    /// <param name="logger">Optional PHI-safe logger.</param>
     public ClinicalEntailmentGate(
         ICopilotAgentTransport transport,
         LanguageMirroringService languageMirroring,
-        LlmPromptPiiScrubber piiScrubber)
+        LlmPromptPiiScrubber piiScrubber,
+        TimeProvider? timeProvider = null,
+        ILogger? logger = null)
     {
         ArgumentNullException.ThrowIfNull(transport);
         ArgumentNullException.ThrowIfNull(languageMirroring);
@@ -42,6 +53,8 @@ public sealed partial class ClinicalEntailmentGate
         _transport = transport;
         _languageMirroring = languageMirroring;
         _piiScrubber = piiScrubber;
+        _timeProvider = timeProvider ?? TimeProvider.System;
+        _logger = logger ?? NullLogger.Instance;
     }
 
     /// <summary>
@@ -288,7 +301,7 @@ public sealed partial class ClinicalEntailmentGate
         ClinicalTurnLedger ledger,
         out string? detail)
     {
-        Guid missingObs = obsIds.FirstOrDefault(id => id == Guid.Empty || !ledger.ObservationsById.ContainsKey(id));
+        Guid missingObs = obsIds.FirstOrDefault(id => !IsKnownObservationId(id, ledger));
         if (missingObs != Guid.Empty || obsIds.Contains(Guid.Empty))
         {
             detail = $"Unknown LabObservationId '{UuidV7.FormatCanonical(missingObs)}'";
@@ -310,6 +323,21 @@ public sealed partial class ClinicalEntailmentGate
         }
 
         return HasFabricatedExpandedCitations(citations, ledger, out detail);
+    }
+
+    private static bool IsKnownObservationId(Guid id, ClinicalTurnLedger ledger)
+    {
+        if (id == Guid.Empty)
+        {
+            return false;
+        }
+
+        if (ledger.ObservationsById.ContainsKey(id) || ledger.ActiveSeriesObservationsById.ContainsKey(id))
+        {
+            return true;
+        }
+
+        return HasMatchingStewardSourceRid(ledger, ClinicalTurnLedger.FormatObservationRid(id));
     }
 
     private static bool HasFabricatedExpandedCitations(
@@ -549,19 +577,82 @@ public sealed partial class ClinicalEntailmentGate
             return false;
         }
 
-        if (ledger.CalculationsByProvenanceId.ContainsKey(id))
+        string trimmed = id.Trim();
+        if (ledger.CalculationsByProvenanceId.ContainsKey(trimmed) || HasMatchingStewardSourceRid(ledger, trimmed))
         {
             return true;
         }
 
-        int colonIdx = id.IndexOf(':', StringComparison.Ordinal);
-        if (colonIdx > 0 && ledger.CalculationsByProvenanceId.ContainsKey(id[..colonIdx]))
+        if (TryMatchPrefixedRecordId(trimmed, ledger))
         {
             return true;
         }
 
-        return Guid.TryParse(id, out Guid docId) && docId != Guid.Empty && ledger.DocumentsById.ContainsKey(docId);
+        int colonIdx = trimmed.IndexOf(':', StringComparison.Ordinal);
+        if (colonIdx > 0 && ledger.CalculationsByProvenanceId.ContainsKey(trimmed[..colonIdx]))
+        {
+            return true;
+        }
+
+        return Guid.TryParse(trimmed, out Guid bareId)
+            && bareId != Guid.Empty
+            && IsKnownBareRecordGuid(bareId, ledger);
     }
+
+    private static bool TryMatchPrefixedRecordId(string candidate, ClinicalTurnLedger ledger)
+    {
+        if (TryParsePrefixedGuid(candidate, "obs", out Guid obsId))
+        {
+            return IsKnownObservationId(obsId, ledger);
+        }
+
+        if (TryParsePrefixedGuid(candidate, "doc", out Guid docId))
+        {
+            return ledger.DocumentsById.ContainsKey(docId);
+        }
+
+        if (TryParsePrefixedGuid(candidate, "med", out Guid medId))
+        {
+            return ledger.MedicationsById.ContainsKey(medId) || ledger.MedicationPlansById.ContainsKey(medId);
+        }
+
+        return false;
+    }
+
+    private static bool TryParsePrefixedGuid(string candidate, string prefix, out Guid id)
+    {
+        id = Guid.Empty;
+        if (candidate.Length <= prefix.Length + 1
+            || !candidate.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        char separator = candidate[prefix.Length];
+        if (separator is not ':' and not '-')
+        {
+            return false;
+        }
+
+        return Guid.TryParse(candidate[(prefix.Length + 1)..], out id) && id != Guid.Empty;
+    }
+
+    private static bool IsKnownBareRecordGuid(Guid id, ClinicalTurnLedger ledger)
+    {
+        if (ledger.DocumentsById.ContainsKey(id)
+            || IsKnownObservationId(id, ledger)
+            || ledger.MedicationsById.ContainsKey(id)
+            || ledger.MedicationPlansById.ContainsKey(id))
+        {
+            return true;
+        }
+
+        string suffix = $":{UuidV7.FormatCanonical(id)}";
+        return ledger.StewardPassport?.VerifiedFacts.Any(f => f.SourceRid.EndsWith(suffix, StringComparison.OrdinalIgnoreCase)) == true;
+    }
+
+    private static bool HasMatchingStewardSourceRid(ClinicalTurnLedger ledger, string candidateRid) =>
+        ledger.StewardPassport?.VerifiedFacts.Any(f => string.Equals(f.SourceRid, candidateRid, StringComparison.OrdinalIgnoreCase)) == true;
 
     private async Task<EntailmentVerdictDto> InvokeVerifierModelAsync(
         GroundedClinicalAdviceDto candidate,
@@ -579,7 +670,7 @@ public sealed partial class ClinicalEntailmentGate
             ModelSlot: AgentModelSlot.VerifierEntailment,
             SystemInstructions:
                 "You are the independent Cross-Model Clinical Safety & NLI Entailment Verifier (Layer 4 OnAgentStop). " +
-                "Verify every ClinicalClaimDto against the provided InTurnObservations, InTurnClinicalDocuments ('doc-<uuid>'), InTurnCalculationProvenanceIds, and InTurnEvidenceChunks (with verbatim excerpts). " +
+                "Verify every ClinicalClaimDto against the provided InTurnObservations, InTurnActiveSeriesObservations ('<uuid>' or 'obs:<uuid>'), InTurnStewardVerifiedFacts ('obs:<uuid>', 'med:<uuid>', 'doc:<uuid>'), InTurnClinicalDocuments ('doc-<uuid>' or 'doc:<uuid>'), InTurnCalculationProvenanceIds, and InTurnEvidenceChunks (with verbatim excerpts). " +
                 "Standard established clinical reference facts (such as widely accepted ADA/WHO reference intervals) that align with the cited InTurnEvidenceChunks and do not fabricate patient-specific lab results are acceptable. " +
                 "Strictly block fabricated patient observations, numeric drift against patient labs, pediatric adult-norm errors (<18y), missed biotin/drug interference, sycophantic validation, missing emergency escalation, or locale drift. " +
                 SafetyDisclaimers.ProfessionalPlainTextToneRule,
@@ -588,7 +679,9 @@ public sealed partial class ClinicalEntailmentGate
             TargetLocale: expectedLocale,
             KnownPatientNames: knownPatientNames);
 
-        return await _transport.ExecuteStructuredTurnAsync<EntailmentVerdictDto>(request, ct).ConfigureAwait(false);
+        return await AgentTurnTelemetryExecutor
+            .ExecuteStageAsync<EntailmentVerdictDto>(_transport, request, _timeProvider, _logger, ct)
+            .ConfigureAwait(false);
     }
 
     private static string BuildVerifierPrompt(
@@ -610,12 +703,72 @@ public sealed partial class ClinicalEntailmentGate
             string.Create(
                 CultureInfo.InvariantCulture,
                 $"{UuidV7.FormatCanonical(o.ObservationId)}={o.CanonicalAnalyteNameEn ?? o.RawAnalyteName} {o.NumericValueCanonical?.ToString("0.###", CultureInfo.InvariantCulture) ?? o.QualitativeValue} {o.CanonicalUcumUnit?.Value ?? o.RawUnit} ({o.EvaluatedAbnormalFlag})"))));
+        AppendVerifierActiveSeriesSection(sb, ledger, piiScrubber, knownPatientNames);
+        AppendVerifierStewardSection(sb, ledger, piiScrubber, knownPatientNames);
         sb.AppendLine("InTurnCalculationProvenanceIds: " + string.Join(", ", ledger.CalculationsByProvenanceId.Select(static kv => $"{kv.Key} = {kv.Value}")));
         AppendVerifierDocumentsSection(sb, ledger, piiScrubber, knownPatientNames);
         AppendVerifierEvidenceSection(sb, ledger, piiScrubber, knownPatientNames);
         sb.AppendLine("CandidateAdviceJson:");
         sb.AppendLine(JsonSerializer.Serialize(candidate));
         return sb.ToString();
+    }
+
+    private static void AppendVerifierActiveSeriesSection(
+        StringBuilder sb,
+        ClinicalTurnLedger ledger,
+        LlmPromptPiiScrubber piiScrubber,
+        IReadOnlyCollection<string>? knownPatientNames)
+    {
+        if (ledger.ActiveSeriesObservationsById.Count == 0)
+        {
+            sb.AppendLine("InTurnActiveSeriesObservations: none");
+            return;
+        }
+
+        IEnumerable<string> items = ledger.ActiveSeriesObservationsById.Values
+            .OrderByDescending(static o => o.LocalDate)
+            .ThenBy(static o => o.ObservationId)
+            .Select(o => FormatVerifierActiveObservation(o, piiScrubber, knownPatientNames));
+        sb.AppendLine("InTurnActiveSeriesObservations: " + string.Join("; ", items));
+    }
+
+    private static string FormatVerifierActiveObservation(
+        ActiveSeriesObservationRecord obs,
+        LlmPromptPiiScrubber piiScrubber,
+        IReadOnlyCollection<string>? knownPatientNames)
+    {
+        string rid = ClinicalTurnLedger.FormatObservationRid(obs.ObservationId);
+        string name = !string.IsNullOrWhiteSpace(obs.DisplayNameEn)
+            ? piiScrubber.Scrub(obs.DisplayNameEn, knownPatientNames)
+            : piiScrubber.Scrub(obs.NameText, knownPatientNames);
+        string val = obs.CanonicalValue.HasValue
+            ? obs.CanonicalValue.Value.ToString("0.###", CultureInfo.InvariantCulture)
+            : piiScrubber.Scrub(obs.ValueText, knownPatientNames);
+        string unit = !string.IsNullOrWhiteSpace(obs.CanonicalUnitUcum) ? obs.CanonicalUnitUcum : obs.UnitText;
+        string flag = !string.IsNullOrWhiteSpace(obs.ComputedFlag) ? obs.ComputedFlag : obs.PrintedFlagText;
+        return string.Create(
+            CultureInfo.InvariantCulture,
+            $"{rid}[series={obs.SeriesId}, date={obs.LocalDate:yyyy-MM-dd}, name={name}, value={obs.Comparator}{val} {unit}, flag={flag}, polarity={obs.AssertionPolarity}]");
+    }
+
+    private static void AppendVerifierStewardSection(
+        StringBuilder sb,
+        ClinicalTurnLedger ledger,
+        LlmPromptPiiScrubber piiScrubber,
+        IReadOnlyCollection<string>? knownPatientNames)
+    {
+        IReadOnlyList<StewardFactTupleDto>? facts = ledger.StewardPassport?.VerifiedFacts;
+        if (facts is not { Count: > 0 })
+        {
+            sb.AppendLine("InTurnStewardVerifiedFacts: none");
+            return;
+        }
+
+        IEnumerable<string> formatted = facts.Select(f =>
+            string.Create(
+                CultureInfo.InvariantCulture,
+                $"[{f.SourceRid}] {f.ConceptOrSeriesId} ({f.EventDateLocal:yyyy-MM-dd}, {f.LifecycleStatus}, {f.Polarity}): {piiScrubber.Scrub(f.SummaryClause, knownPatientNames)}"));
+        sb.AppendLine("InTurnStewardVerifiedFacts: " + string.Join("; ", formatted));
     }
 
     private static void AppendVerifierDocumentsSection(
@@ -629,20 +782,27 @@ public sealed partial class ClinicalEntailmentGate
             return;
         }
 
+        int perDocCap = ledger.DocumentsById.Count <= 12
+            ? 2000
+            : Math.Max(400, 24000 / ledger.DocumentsById.Count);
+
         sb.AppendLine("InTurnClinicalDocuments:");
-        foreach (ClinicalDocumentRecord doc in ledger.DocumentsById.Values)
+        foreach (ClinicalDocumentRecord doc in ledger.DocumentsById.Values
+            .OrderByDescending(static d => d.SpecimenOrExamAtUtc ?? d.ReportedAtUtc ?? d.IngestedAtUtc)
+            .ThenBy(static d => d.DocumentId))
         {
             IEnumerable<string>? docNames = string.IsNullOrWhiteSpace(doc.ExtractedHeaderName)
                 ? knownPatientNames
                 : LlmPromptPiiScrubber.ExpandKnownPatientNames(knownPatientNames, [doc.ExtractedHeaderName]);
             string provId = ClinicalTurnLedger.FormatDocumentProvenanceId(doc.DocumentId);
+            string docRid = ClinicalTurnLedger.FormatDocumentRid(doc.DocumentId);
             string excerpt = ClinicalTurnLedger.FormatScrubbedDocumentExcerpt(
                 doc.ExtractedRedactedText,
                 piiScrubber,
                 docNames,
-                maxChars: 2000,
+                maxChars: perDocCap,
                 extractedHeaderDob: doc.ExtractedHeaderDob);
-            sb.AppendLine(CultureInfo.InvariantCulture, $"- {provId} ({doc.DocumentKind}, {doc.LanguageTag}): {excerpt}");
+            sb.AppendLine(CultureInfo.InvariantCulture, $"- {provId} ({docRid}, {doc.DocumentKind}, {doc.LanguageTag}): {excerpt}");
         }
     }
 

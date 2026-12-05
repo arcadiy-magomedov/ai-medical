@@ -8,7 +8,10 @@ using AiMedical.Domain.Primitives;
 using AiMedical.Domain.Training;
 using AiMedical.Harness.Abstractions;
 using AiMedical.Harness.Localization;
+using AiMedical.Harness.Observability;
 using AiMedical.Harness.Security;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 
 namespace AiMedical.Harness.Training;
 
@@ -27,6 +30,8 @@ public sealed partial class PersonalTrainerSafetyGate
     private readonly ICopilotAgentTransport _transport;
     private readonly LanguageMirroringService _languageMirroring;
     private readonly LlmPromptPiiScrubber _piiScrubber;
+    private readonly TimeProvider _timeProvider;
+    private readonly ILogger _logger;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="PersonalTrainerSafetyGate"/> class.
@@ -34,10 +39,14 @@ public sealed partial class PersonalTrainerSafetyGate
     /// <param name="transport">Agent transport routing to the independent <c>verifier</c> model slot.</param>
     /// <param name="languageMirroring">Deterministic language-mirroring service.</param>
     /// <param name="piiScrubber">Pre-inference PII scrubber.</param>
+    /// <param name="timeProvider">Optional deterministic clock source.</param>
+    /// <param name="logger">Optional PHI-safe logger.</param>
     public PersonalTrainerSafetyGate(
         ICopilotAgentTransport transport,
         LanguageMirroringService languageMirroring,
-        LlmPromptPiiScrubber piiScrubber)
+        LlmPromptPiiScrubber piiScrubber,
+        TimeProvider? timeProvider = null,
+        ILogger? logger = null)
     {
         ArgumentNullException.ThrowIfNull(transport);
         ArgumentNullException.ThrowIfNull(languageMirroring);
@@ -46,6 +55,8 @@ public sealed partial class PersonalTrainerSafetyGate
         _transport = transport;
         _languageMirroring = languageMirroring;
         _piiScrubber = piiScrubber;
+        _timeProvider = timeProvider ?? TimeProvider.System;
+        _logger = logger ?? NullLogger.Instance;
     }
 
     /// <summary>
@@ -474,7 +485,9 @@ public sealed partial class PersonalTrainerSafetyGate
             TargetLocale: expectedLocale,
             KnownPatientNames: knownPatientNames);
 
-        return await _transport.ExecuteStructuredTurnAsync<TrainerSafetyVerdictDto>(req, ct).ConfigureAwait(false);
+        return await AgentTurnTelemetryExecutor
+            .ExecuteStageAsync<TrainerSafetyVerdictDto>(_transport, req, _timeProvider, _logger, ct)
+            .ConfigureAwait(false);
     }
 
     private static TrainerSafetyVerdictDto MergeVerdicts(

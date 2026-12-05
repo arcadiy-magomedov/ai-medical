@@ -43,6 +43,7 @@ internal static class TestDoubles
 
     internal sealed class DisposableHostGraph : IDisposable
     {
+        [SuppressMessage("Major Code Smell", "S107:Methods should not have too many parameters", Justification = "Test host graph composition helper.")]
         public DisposableHostGraph(
             VaultKeyManager keyManager,
             SqlCipherConnectionFactory connectionFactory,
@@ -51,7 +52,8 @@ internal static class TestDoubles
             StaticBiomedicalEvidenceProvider? evidenceProvider = null,
             ScriptedCopilotAgentTransport? agentTransport = null,
             BotSecretRedactor? secretRedactor = null,
-            ILogger<BotUpdateDispatcher>? logger = null)
+            ILogger<BotUpdateDispatcher>? logger = null,
+            ILoggerFactory? loggerFactory = null)
         {
             Transport = transport ?? new FakeTelegramBotTransport();
             ControlRepo = new SqliteControlPlaneRepository(connectionFactory);
@@ -60,8 +62,23 @@ internal static class TestDoubles
             EvidenceProvider = evidenceProvider ?? new StaticBiomedicalEvidenceProvider(timeProvider);
             AgentTransport = agentTransport ?? ScriptedCopilotAgentTransport.CreateDefaultGroundedTransport(EvidenceProvider, timeProvider);
 
-            var clinicalOrchestrator = new ClinicalHarnessOrchestrator(AgentTransport, EvidenceProvider, timeProvider);
-            var trainerOrchestrator = new PersonalTrainerHarnessOrchestrator(AgentTransport, EvidenceProvider, timeProvider);
+            var clinicalOrchestrator = new ClinicalHarnessOrchestrator(
+                AgentTransport,
+                EvidenceProvider,
+                timeProvider,
+                logger: loggerFactory?.CreateLogger<ClinicalHarnessOrchestrator>())
+            {
+                ControlPlane = ControlRepo,
+            };
+            var trainerOrchestrator = new PersonalTrainerHarnessOrchestrator(
+                AgentTransport,
+                EvidenceProvider,
+                timeProvider,
+                logger: loggerFactory?.CreateLogger<PersonalTrainerHarnessOrchestrator>())
+            {
+                PrehydratePrerequisites = true,
+                ControlPlane = ControlRepo,
+            };
 
             Dispatcher = new BotUpdateDispatcher(
                 Transport,
@@ -73,7 +90,7 @@ internal static class TestDoubles
                 trainerOrchestrator,
                 timeProvider,
                 secretRedactor: secretRedactor,
-                logger: logger);
+                logger: logger ?? loggerFactory?.CreateLogger<BotUpdateDispatcher>());
         }
 
         public FakeTelegramBotTransport Transport { get; }

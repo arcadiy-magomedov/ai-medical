@@ -5,6 +5,7 @@ using AiMedical.ClinicalEngine.Calculators;
 using AiMedical.ClinicalEngine.ReferenceRanges;
 using AiMedical.Domain.Clinical;
 using AiMedical.Domain.Primitives;
+using AiMedical.Domain.Standardization;
 using AiMedical.Domain.Steward;
 using AiMedical.Harness.Security;
 
@@ -24,10 +25,12 @@ public sealed class ClinicalTurnLedger
 
     private readonly Lock _profileLock = new();
     private readonly ConcurrentDictionary<Guid, LabObservationRecord> _observations = new();
+    private readonly ConcurrentDictionary<Guid, ActiveSeriesObservationRecord> _activeSeriesObservations = new();
     private readonly ConcurrentDictionary<Guid, ClinicalDocumentRecord> _documents = new();
     private readonly ConcurrentDictionary<string, string> _calculations = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<Guid, EvidenceChunk> _evidenceChunks = new();
     private readonly ConcurrentDictionary<Guid, MedicationRegimenRecord> _medications = new();
+    private readonly ConcurrentDictionary<Guid, MedicationPlanRecord> _medicationPlans = new();
     private readonly ConcurrentDictionary<Guid, AnthropometricEntry> _anthropometrics = new();
     private readonly ConcurrentDictionary<Guid, SymptomEpisodeRecord> _symptoms = new();
     private readonly ConcurrentBag<LabInterferenceAlert> _interferenceAlerts = [];
@@ -154,6 +157,11 @@ public sealed class ClinicalTurnLedger
     public IReadOnlyDictionary<Guid, LabObservationRecord> ObservationsById => _observations;
 
     /// <summary>
+    /// Gets all active Schema v3 series observations loaded during the turn keyed by <see cref="ActiveSeriesObservationRecord.ObservationId"/>.
+    /// </summary>
+    public IReadOnlyDictionary<Guid, ActiveSeriesObservationRecord> ActiveSeriesObservationsById => _activeSeriesObservations;
+
+    /// <summary>
     /// Gets all verified clinical documents loaded during the turn keyed by <see cref="ClinicalDocumentRecord.DocumentId"/>.
     /// </summary>
     public IReadOnlyDictionary<Guid, ClinicalDocumentRecord> DocumentsById => _documents;
@@ -172,6 +180,11 @@ public sealed class ClinicalTurnLedger
     /// Gets all medication and supplement regimens loaded during the turn keyed by <see cref="MedicationRegimenRecord.RegimenId"/>.
     /// </summary>
     public IReadOnlyDictionary<Guid, MedicationRegimenRecord> MedicationsById => _medications;
+
+    /// <summary>
+    /// Gets all Schema v3 medication plans loaded during the turn keyed by <see cref="MedicationPlanRecord.PlanId"/>.
+    /// </summary>
+    public IReadOnlyDictionary<Guid, MedicationPlanRecord> MedicationPlansById => _medicationPlans;
 
     /// <summary>
     /// Gets all anthropometric measurements loaded during the turn keyed by <see cref="AnthropometricEntry.MeasurementId"/>.
@@ -200,6 +213,22 @@ public sealed class ClinicalTurnLedger
     /// <returns>The canonical <c>doc-&lt;uuid&gt;</c> provenance string.</returns>
     public static string FormatDocumentProvenanceId(Guid documentId) =>
         $"doc-{UuidV7.FormatCanonical(documentId)}";
+
+    /// <summary>
+    /// Formats the Schema v3 citation RID for an <see cref="ActiveSeriesObservationRecord"/> (<c>obs:&lt;uuid&gt;</c>).
+    /// </summary>
+    /// <param name="observationId">Observation UUIDv7 identifier.</param>
+    /// <returns>The canonical <c>obs:&lt;uuid&gt;</c> RID string.</returns>
+    public static string FormatObservationRid(Guid observationId) =>
+        $"obs:{UuidV7.FormatCanonical(observationId)}";
+
+    /// <summary>
+    /// Formats the Schema v3 citation RID for a <see cref="ClinicalDocumentRecord"/> (<c>doc:&lt;uuid&gt;</c>).
+    /// </summary>
+    /// <param name="documentId">Document UUIDv7 identifier.</param>
+    /// <returns>The canonical <c>doc:&lt;uuid&gt;</c> RID string.</returns>
+    public static string FormatDocumentRid(Guid documentId) =>
+        $"doc:{UuidV7.FormatCanonical(documentId)}";
 
     /// <summary>
     /// Scrubs and caps a clinical document's <see cref="ClinicalDocumentRecord.ExtractedRedactedText"/> for safe prompt inclusion.
@@ -311,6 +340,32 @@ public sealed class ClinicalTurnLedger
         foreach (LabObservationRecord record in records)
         {
             _observations[record.ObservationId] = record;
+        }
+    }
+
+    /// <summary>
+    /// Registers one or more Schema v3 <see cref="ActiveSeriesObservationRecord"/> entries in the turn ledger.
+    /// </summary>
+    /// <param name="records">Active series observations retrieved from <c>v_active_observations</c> for the pinned patient.</param>
+    public void RecordActiveSeriesObservations(IEnumerable<ActiveSeriesObservationRecord> records)
+    {
+        ArgumentNullException.ThrowIfNull(records);
+        foreach (ActiveSeriesObservationRecord record in records)
+        {
+            _activeSeriesObservations[record.ObservationId] = record;
+        }
+    }
+
+    /// <summary>
+    /// Registers Schema v3 <see cref="MedicationPlanRecord"/> entries in the turn ledger.
+    /// </summary>
+    /// <param name="plans">Medication plans retrieved for the pinned patient.</param>
+    public void RecordMedicationPlans(IEnumerable<MedicationPlanRecord> plans)
+    {
+        ArgumentNullException.ThrowIfNull(plans);
+        foreach (MedicationPlanRecord plan in plans)
+        {
+            _medicationPlans[plan.PlanId] = plan;
         }
     }
 
