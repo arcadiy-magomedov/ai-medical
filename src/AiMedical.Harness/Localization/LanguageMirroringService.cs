@@ -76,6 +76,11 @@ public sealed partial class LanguageMirroringService
         "MMOL", "UMOL", "PMOL", "NMOL", "MG", "UG", "MCG", "NG", "PG", "KG", "LB",
         "DL", "ML", "UL", "KAT", "UKAT", "IU", "UIU", "MIU", "MEQ", "BPM", "MMHG",
         "MIN", "SEC", "CM", "PATIENT", "REDACTED", "ID", "CONTACT", "D3", "B12", "B6",
+        "ADIME", "NCP", "PES", "MNT", "RDN", "REE", "TEE", "PAL", "FFM", "LBM", "ABW", "IBW",
+        "CGM", "AGP", "TIR", "TBR", "TAR", "GMI", "EAG", "UACR", "IFCC", "NGSP", "CV",
+        "SGLT2", "SGLT2I", "GLP1", "GLP1RA", "ACEI", "ARB", "MRA", "MAOI", "MAOIS", "CYP3A4",
+        "FODMAP", "SCOFF", "KDIGO", "ADA", "ISSN", "ESPEN", "EFSA", "AHA", "NIH", "ODS", "GLIM",
+        "KCAL", "KCL", "PO4", "TSAT", "STFR", "RAE", "CKD", "DKA", "HHS", "T1D", "T2D",
     }.ToFrozenSet(StringComparer.OrdinalIgnoreCase);
 
     private readonly string _defaultFallbackLocale;
@@ -277,6 +282,15 @@ public sealed partial class LanguageMirroringService
                 yield return ($"RequestedCharts[{i}].TitleLocalized", chart.TitleLocalized);
                 yield return ($"RequestedCharts[{i}].XAxisLabelLocalized", chart.XAxisLabelLocalized);
                 yield return ($"RequestedCharts[{i}].YAxisLabelLocalized", chart.YAxisLabelLocalized);
+            }
+        }
+
+        if (advice.SpecialistReferrals is not null)
+        {
+            for (int i = 0; i < advice.SpecialistReferrals.Count; i++)
+            {
+                SpecialistReferralDto referral = advice.SpecialistReferrals[i];
+                yield return ($"SpecialistReferrals[{i}].ReferralReasonLocalized", referral.ReferralReasonLocalized);
             }
         }
     }

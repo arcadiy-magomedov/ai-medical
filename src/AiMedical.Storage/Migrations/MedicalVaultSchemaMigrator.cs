@@ -14,17 +14,64 @@ namespace AiMedical.Storage.Migrations;
 public static class MedicalVaultSchemaMigrator
 {
     /// <summary>
-    /// Current medical vault schema migration version (<c>SPEC-09</c>, <c>SPEC-11</c>, <c>SPEC-12</c>).
+    /// Current medical vault schema migration version (<c>SPEC-09</c>, <c>SPEC-11</c>, <c>SPEC-12</c>, <c>SPEC-14</c>).
     /// </summary>
-    public const int CurrentVersion = 3;
+    public const int CurrentVersion = 4;
 
     private const int BaselineVersion = 1;
     private const int MigrationV2Version = 2;
     private const int MigrationV3Version = 3;
+    private const int MigrationV4Version = 4;
     private const string MigrationNameV1 = "0001_medical_vault_and_trainer_strict_baseline";
     private const string MigrationNameV2 = "0002_conversational_demographics_and_doc_text";
     private const string MigrationNameV3 = "0003_sota_v2_series_steward_and_jobs";
+    private const string MigrationNameV4 = "0004_specialist_session_purposes";
     private const string GroundingCacheMigrationNameV1 = "0001_grounding_cache_strict_baseline";
+
+    private const string MigrationV4Sql = """
+        DROP TABLE IF EXISTS copilot_sessions_v4;
+
+        CREATE TABLE copilot_sessions_v4 (
+            session_binding_id          TEXT NOT NULL PRIMARY KEY
+                                        CHECK (length(session_binding_id) = 36 AND session_binding_id = lower(session_binding_id)),
+            patient_id                  TEXT NOT NULL,
+            session_purpose             TEXT NOT NULL DEFAULT 'clinical'
+                                        CHECK (session_purpose IN ('clinical', 'personal_trainer', 'nutritionist', 'diabetologist')),
+            copilot_session_id          TEXT NOT NULL UNIQUE
+                                        CHECK (length(trim(copilot_session_id)) > 0),
+            previous_copilot_session_id TEXT
+                                        CHECK (previous_copilot_session_id IS NULL OR length(trim(previous_copilot_session_id)) > 0),
+            session_state               TEXT NOT NULL DEFAULT 'active'
+                                        CHECK (session_state IN ('active', 'closed')),
+            clinical_mode_snapshot      TEXT NOT NULL
+                                        CHECK (clinical_mode_snapshot IN ('pediatric', 'adult')),
+            last_user_language_tag      TEXT NOT NULL DEFAULT 'en',
+            created_at_utc              TEXT NOT NULL,
+            last_turn_at_utc            TEXT NOT NULL,
+            rotated_at_utc              TEXT,
+            closed_at_utc               TEXT,
+            UNIQUE (patient_id, session_purpose),
+            CHECK (
+                (session_state = 'active' AND closed_at_utc IS NULL)
+                OR (session_state = 'closed' AND closed_at_utc IS NOT NULL)
+            ),
+            FOREIGN KEY (patient_id) REFERENCES patients(patient_id) ON DELETE CASCADE
+        ) STRICT;
+
+        INSERT INTO copilot_sessions_v4 (
+            session_binding_id, patient_id, session_purpose, copilot_session_id,
+            previous_copilot_session_id, session_state, clinical_mode_snapshot,
+            last_user_language_tag, created_at_utc, last_turn_at_utc, rotated_at_utc, closed_at_utc
+        )
+        SELECT
+            session_binding_id, patient_id, session_purpose, copilot_session_id,
+            previous_copilot_session_id, session_state, clinical_mode_snapshot,
+            last_user_language_tag, created_at_utc, last_turn_at_utc, rotated_at_utc, closed_at_utc
+        FROM copilot_sessions;
+
+        DROP TABLE copilot_sessions;
+        ALTER TABLE copilot_sessions_v4 RENAME TO copilot_sessions;
+        """;
 
     private const string MigrationV2Sql = """
         ALTER TABLE clinical_documents ADD COLUMN extracted_redacted_text TEXT;
@@ -801,6 +848,7 @@ public static class MedicalVaultSchemaMigrator
 
         await ApplyMigrationV2InternalAsync(connection, timeProvider, ct).ConfigureAwait(false);
         await ApplyMigrationV3InternalAsync(connection, timeProvider, ct).ConfigureAwait(false);
+        await ApplyMigrationV4InternalAsync(connection, timeProvider, ct).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -940,6 +988,46 @@ public static class MedicalVaultSchemaMigrator
                     """;
                 recordCmd.Parameters.AddWithValue("$version", MigrationV3Version);
                 recordCmd.Parameters.AddWithValue("$name", MigrationNameV3);
+                recordCmd.Parameters.AddWithValue("$checksum", expectedChecksum);
+                recordCmd.Parameters.AddWithValue("$applied_at", SqliteValueCodec.FormatUtc(timeProvider.GetUtcNow()));
+                await recordCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            }
+
+            await transaction.CommitAsync(ct).ConfigureAwait(false);
+        }
+    }
+
+    private static async Task ApplyMigrationV4InternalAsync(
+        SqliteConnection connection,
+        TimeProvider timeProvider,
+        CancellationToken ct)
+    {
+        string expectedChecksum = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(MigrationV4Sql)));
+        if (await IsMigrationVersionAlreadyAppliedAsync(connection, MigrationV4Version, MigrationNameV4, expectedChecksum, ct).ConfigureAwait(false))
+        {
+            return;
+        }
+
+        System.Data.Common.DbTransaction transaction = await connection.BeginTransactionAsync(ct).ConfigureAwait(false);
+        await using (transaction.ConfigureAwait(false))
+        {
+            SqliteTransaction sqliteTx = (SqliteTransaction)transaction;
+            using (SqliteCommand ddlCmd = connection.CreateCommand())
+            {
+                ddlCmd.Transaction = sqliteTx;
+                ddlCmd.CommandText = MigrationV4Sql;
+                await ddlCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            }
+
+            using (SqliteCommand recordCmd = connection.CreateCommand())
+            {
+                recordCmd.Transaction = sqliteTx;
+                recordCmd.CommandText = """
+                    INSERT INTO schema_migrations (version, name, checksum_sha256, applied_at_utc)
+                    VALUES ($version, $name, $checksum, $applied_at);
+                    """;
+                recordCmd.Parameters.AddWithValue("$version", MigrationV4Version);
+                recordCmd.Parameters.AddWithValue("$name", MigrationNameV4);
                 recordCmd.Parameters.AddWithValue("$checksum", expectedChecksum);
                 recordCmd.Parameters.AddWithValue("$applied_at", SqliteValueCodec.FormatUtc(timeProvider.GetUtcNow()));
                 await recordCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);

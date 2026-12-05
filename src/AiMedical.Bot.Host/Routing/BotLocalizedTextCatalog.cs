@@ -178,6 +178,123 @@ internal static class BotLocalizedTextCatalog
             ? "Personal Trainer"
             : $"Personal Trainer — {displayName.Trim()}";
 
+    public static string FormatNutritionistTopicTitle(string displayName, string locale = LanguageMirroringService.EnglishLocale)
+    {
+        string prefix = LanguageMirroringService.NormalizeLocale(locale) switch
+        {
+            LanguageMirroringService.RussianLocale => "Нутрициолог",
+            LanguageMirroringService.CzechLocale => "Nutriční specialista",
+            _ => "Nutritionist",
+        };
+        return string.IsNullOrWhiteSpace(displayName)
+            ? prefix
+            : $"{prefix} — {displayName.Trim()}";
+    }
+
+    public static string FormatDiabetologistTopicTitle(string displayName, string locale = LanguageMirroringService.EnglishLocale)
+    {
+        string prefix = LanguageMirroringService.NormalizeLocale(locale) switch
+        {
+            LanguageMirroringService.RussianLocale => "Диабетолог",
+            LanguageMirroringService.CzechLocale => "Diabetolog",
+            _ => "Diabetologist",
+        };
+        return string.IsNullOrWhiteSpace(displayName)
+            ? prefix
+            : $"{prefix} — {displayName.Trim()}";
+    }
+
+    public static string FormatUninstalledSpecialtyDisplayName(string requestedSpecialtyCode, string locale)
+    {
+        string normLocale = LanguageMirroringService.NormalizeLocale(locale);
+        string code = AiMedical.Harness.Abstractions.SpecialistPersonaPromptCatalog.NormalizeRequestedSpecialtyCode(requestedSpecialtyCode);
+        return (normLocale, code) switch
+        {
+            (LanguageMirroringService.RussianLocale, "cardiologist") => "Кардиолог (Cardiologist)",
+            (LanguageMirroringService.RussianLocale, "nephrologist") => "Нефролог (Nephrologist)",
+            (LanguageMirroringService.RussianLocale, "gastroenterologist") => "Гастроэнтеролог (Gastroenterologist)",
+            (LanguageMirroringService.RussianLocale, "dermatologist") => "Дерматолог (Dermatologist)",
+            (LanguageMirroringService.RussianLocale, "hematologist") => "Гематолог (Hematologist)",
+            (LanguageMirroringService.RussianLocale, "endocrinologist") => "Эндокринолог (Endocrinologist)",
+            (LanguageMirroringService.RussianLocale, "neurologist") => "Невролог (Neurologist)",
+            (LanguageMirroringService.RussianLocale, "rheumatologist") => "Ревматолог (Rheumatologist)",
+            (LanguageMirroringService.RussianLocale, "pulmonologist") => "Пульмонолог (Pulmonologist)",
+            (LanguageMirroringService.CzechLocale, "cardiologist") => "Kardiolog (Cardiologist)",
+            (LanguageMirroringService.CzechLocale, "nephrologist") => "Nefrolog (Nephrologist)",
+            (LanguageMirroringService.CzechLocale, "gastroenterologist") => "Gastroenterolog (Gastroenterologist)",
+            (LanguageMirroringService.CzechLocale, "dermatologist") => "Dermatolog (Dermatologist)",
+            (LanguageMirroringService.CzechLocale, "hematologist") => "Hematolog (Hematologist)",
+            (LanguageMirroringService.CzechLocale, "endocrinologist") => "Endokrinolog (Endocrinologist)",
+            (LanguageMirroringService.CzechLocale, "neurologist") => "Neurolog (Neurologist)",
+            (LanguageMirroringService.CzechLocale, "rheumatologist") => "Revmatolog (Rheumatologist)",
+            (LanguageMirroringService.CzechLocale, "pulmonologist") => "Pneumolog (Pulmonologist)",
+            (_, "cardiologist") => "Cardiologist",
+            (_, "nephrologist") => "Nephrologist",
+            (_, "gastroenterologist") => "Gastroenterologist",
+            (_, "dermatologist") => "Dermatologist",
+            (_, "hematologist") => "Hematologist",
+            (_, "endocrinologist") => "Endocrinologist",
+            (_, "neurologist") => "Neurologist",
+            (_, "rheumatologist") => "Rheumatologist",
+            (_, "pulmonologist") => "Pulmonologist",
+            _ => FormatFallbackSpecialtyLabel(code),
+        };
+    }
+
+    private static string FormatFallbackSpecialtyLabel(string code)
+    {
+        if (string.IsNullOrWhiteSpace(code))
+        {
+            return "Specialist";
+        }
+
+        string[] parts = code.Split('_', StringSplitOptions.RemoveEmptyEntries);
+        return string.Join(" ", parts.Select(static p => char.ToUpperInvariant(p[0]) + p[1..]));
+    }
+
+    public static string FormatSpecialistTopicPointerReply(string topicTitle, int threadId, string locale)
+    {
+        string num = threadId.ToString(CultureInfo.InvariantCulture);
+        return LanguageMirroringService.NormalizeLocale(locale) switch
+        {
+            LanguageMirroringService.RussianLocale => $"Профильная тема специалиста активна: \"{topicTitle}\" (#{num}).",
+            LanguageMirroringService.CzechLocale => $"Vlákno specialisty je aktivní: \"{topicTitle}\" (#{num}).",
+            _ => $"Dedicated specialist thread ready: \"{topicTitle}\" (#{num}).",
+        };
+    }
+
+    public static string FormatSpecialistReferralHandoffMarkdown(
+        SpecialistPersonaKind targetPersona,
+        PatientProfile patient,
+        SpecialistReferralDto referral,
+        string locale)
+    {
+        string normalized = LanguageMirroringService.NormalizeLocale(locale);
+        string targetTitle = AiMedical.Harness.Abstractions.SpecialistPersonaPromptCatalog.GetDisplayTitle(targetPersona, normalized);
+        string refsLine = referral.CitedProvenanceOrObservationIds.Count > 0
+            ? string.Join(", ", referral.CitedProvenanceOrObservationIds.Take(6))
+            : "-";
+
+        return normalized switch
+        {
+            LanguageMirroringService.RussianLocale =>
+                $"### Направление от Терапевта -> {targetTitle} ({patient.DisplayName})\n\n" +
+                $"- **Причина направления:** {referral.ReferralReasonLocalized}\n" +
+                $"- **Клиническая сводка передачи:** {referral.ClinicalHandoffSummary}\n" +
+                $"- **Связанные записи:** `{refsLine}`",
+            LanguageMirroringService.CzechLocale =>
+                $"### Předání od Praktického lékaře -> {targetTitle} ({patient.DisplayName})\n\n" +
+                $"- **Důvod předání:** {referral.ReferralReasonLocalized}\n" +
+                $"- **Klinické shrnutí:** {referral.ClinicalHandoffSummary}\n" +
+                $"- **Podkladové záznamy:** `{refsLine}`",
+            _ =>
+                $"### General Physician Referral Handoff -> {targetTitle} ({patient.DisplayName})\n\n" +
+                $"- **Referral Reason:** {referral.ReferralReasonLocalized}\n" +
+                $"- **Clinical Handoff Summary:** {referral.ClinicalHandoffSummary}\n" +
+                $"- **Grounded Record IDs:** `{refsLine}`",
+        };
+    }
+
     public static string UnmappedTopicBlockedMessage(string locale) =>
         LanguageMirroringService.NormalizeLocale(locale) switch
         {

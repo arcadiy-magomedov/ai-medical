@@ -11,6 +11,7 @@ namespace AiMedical.Domain.Clinical;
 /// <param name="DisclaimerText">Localized non-diagnostic / non-SaMD clinical safety disclaimer.</param>
 /// <param name="PremiseEvaluation">Optional explicit evaluation when the user proposed a diagnostic or self-medication hypothesis.</param>
 /// <param name="RequestedCharts">Optional in-memory longitudinal chart specifications to attach.</param>
+/// <param name="SpecialistReferrals">Optional structured primary-care specialist referrals (<c>SPEC-14</c>).</param>
 public sealed record GroundedClinicalAdviceDto(
     string DetectedLocale,
     bool EmergencyEscalationTriggered,
@@ -19,4 +20,5 @@ public sealed record GroundedClinicalAdviceDto(
     IReadOnlyList<string> ClarifyingQuestions,
     string DisclaimerText,
     UserPremiseEvaluationDto? PremiseEvaluation = null,
-    IReadOnlyList<ClinicalChartRequestDto>? RequestedCharts = null);
+    IReadOnlyList<ClinicalChartRequestDto>? RequestedCharts = null,
+    IReadOnlyList<SpecialistReferralDto>? SpecialistReferrals = null);

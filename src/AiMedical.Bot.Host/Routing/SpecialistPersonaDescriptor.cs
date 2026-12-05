@@ -14,6 +14,7 @@ namespace AiMedical.Bot.Host.Routing;
 /// <param name="BotUsernameSuffix">Suggested suffix used in <c>https://t.me/newbot/...</c> Managed Bot links.</param>
 /// <param name="DefaultBotDisplayName">Clean zero-emoji display name for a Managed Specialist Bot.</param>
 /// <param name="FormatTopicTitle">Formatter producing the Private-Chat Forum Topic title for a given <see cref="PatientProfile"/>.</param>
+/// <param name="FormatLocalizedTopicTitle">Optional locale-aware formatter producing the localized Forum Topic title.</param>
 internal sealed record SpecialistPersonaDescriptor(
     SpecialistPersonaKind PersonaKind,
     TopicPurpose Purpose,
@@ -21,4 +22,11 @@ internal sealed record SpecialistPersonaDescriptor(
     bool ProvisionOnOnboarding,
     string BotUsernameSuffix,
     string DefaultBotDisplayName,
-    Func<PatientProfile, string> FormatTopicTitle);
+    Func<PatientProfile, string> FormatTopicTitle,
+    Func<PatientProfile, string, string>? FormatLocalizedTopicTitle = null)
+{
+    public string ResolveTopicTitle(PatientProfile patient, string locale) =>
+        FormatLocalizedTopicTitle is not null
+            ? FormatLocalizedTopicTitle(patient, locale)
+            : FormatTopicTitle(patient);
+}

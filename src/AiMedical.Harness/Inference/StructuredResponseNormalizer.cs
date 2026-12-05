@@ -121,6 +121,20 @@ public static class StructuredResponseNormalizer
                 })
                 .ToList();
 
+        IReadOnlyList<SpecialistReferralDto> referrals = advice.SpecialistReferrals is null
+            ? []
+            : advice.SpecialistReferrals
+                .Where(static r => r is not null && !string.IsNullOrWhiteSpace(r.RequestedSpecialtyCode))
+                .Select(static r => new SpecialistReferralDto(
+                    RequestedSpecialtyCode: AiMedical.Harness.Abstractions.SpecialistPersonaPromptCatalog.NormalizeRequestedSpecialtyCode(r.RequestedSpecialtyCode),
+                    ReferralReasonLocalized: r.ReferralReasonLocalized ?? string.Empty,
+                    ClinicalHandoffSummary: r.ClinicalHandoffSummary ?? string.Empty,
+                    CitedProvenanceOrObservationIds: r.CitedProvenanceOrObservationIds?
+                        .Where(static id => !string.IsNullOrWhiteSpace(id))
+                        .Select(static id => id.Trim())
+                        .ToList() ?? []))
+                .ToList();
+
         return advice with
         {
             DetectedLocale = advice.DetectedLocale ?? string.Empty,
@@ -128,6 +142,7 @@ public static class StructuredResponseNormalizer
             ClarifyingQuestions = advice.ClarifyingQuestions ?? [],
             DisclaimerText = advice.DisclaimerText ?? string.Empty,
             RequestedCharts = advice.RequestedCharts ?? [],
+            SpecialistReferrals = referrals,
         };
     }
 

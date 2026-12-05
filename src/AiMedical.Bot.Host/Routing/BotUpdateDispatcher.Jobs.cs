@@ -324,7 +324,7 @@ internal sealed partial class BotUpdateDispatcher
 
         long effectiveInboxId = envelope.SourceUpdateId != 0
             ? envelope.SourceUpdateId
-            : -Math.Abs(BitConverter.ToInt64(UuidV7.NewUuidV7(nowUtc).ToByteArray(), 0));
+            : -Math.Abs(BitConverter.ToInt64(UuidV7.NewUuidV7(nowUtc).ToByteArray(), 8) | 1L);
 
         _ = await _controlPlane.RecordInboundInboxAsync(
             new EnqueueInboundInboxRequest(

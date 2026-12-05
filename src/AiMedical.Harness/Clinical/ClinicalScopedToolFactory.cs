@@ -33,13 +33,13 @@ public static partial class ClinicalScopedToolFactory
 
         return role switch
         {
-            AgentRoleKind.ClinicalTriageRouter => [.. CreateTriageVaultReadTools(context), .. CreateDataGatedFlatQueryTools(context), CreateUpdatePatientDemographicsTool(context)],
-            AgentRoleKind.ClinicalLabAnalyst => [.. CreateVaultReadTools(context), .. CreateDataGatedFlatQueryTools(context), .. CreateCalculatorTools(context), CreateComputeSeriesComparisonTool(context), CreateCodeExecSandboxTool(context)],
+            AgentRoleKind.ClinicalTriageRouter => [.. CreateTriageVaultReadTools(context), .. CreateDataGatedFlatQueryTools(context), .. CreateTriageSpecialtyTools(context), CreateUpdatePatientDemographicsTool(context)],
+            AgentRoleKind.ClinicalLabAnalyst => [.. CreateVaultReadTools(context), .. CreateDataGatedFlatQueryTools(context), .. CreateCalculatorTools(context), .. CreateDomainSpecialtyCalculatorTools(context), CreateComputeSeriesComparisonTool(context), CreateCodeExecSandboxTool(context)],
             AgentRoleKind.SpecialistEndocrinology
                 or AgentRoleKind.SpecialistGastroenterology
                 or AgentRoleKind.SpecialistDermatology
                 or AgentRoleKind.SpecialistPediatrics =>
-                [.. CreateVaultReadTools(context), .. CreateDataGatedFlatQueryTools(context), .. CreateCalculatorTools(context), CreateComputeSeriesComparisonTool(context), CreateCodeExecSandboxTool(context), CreateBiomedicalSearchTool(context)],
+                [.. CreateVaultReadTools(context), .. CreateDataGatedFlatQueryTools(context), .. CreateCalculatorTools(context), .. CreateDomainSpecialtyCalculatorTools(context), CreateComputeSeriesComparisonTool(context), CreateCodeExecSandboxTool(context), CreateBiomedicalSearchTool(context)],
             AgentRoleKind.ClinicalSynthesis => CreateSynthesisTools(context),
             _ => [],
         };
@@ -47,7 +47,7 @@ public static partial class ClinicalScopedToolFactory
 
     private static List<AIFunction> CreateSynthesisTools(ClinicalScopedToolContext ctx)
     {
-        List<AIFunction> tools = [.. CreateVaultReadTools(ctx), .. CreateDataGatedFlatQueryTools(ctx), CreateComputeSeriesComparisonTool(ctx), CreateBiomedicalSearchTool(ctx)];
+        List<AIFunction> tools = [.. CreateVaultReadTools(ctx), .. CreateDataGatedFlatQueryTools(ctx), .. CreatePersonaSynthesisSpecialtyTools(ctx), CreateComputeSeriesComparisonTool(ctx), CreateBiomedicalSearchTool(ctx)];
         if (ctx.ConsultationBroker is { } broker && broker.CurrentDepth < broker.MaxDepth)
         {
             tools.Add(CreateConsultSpecialistPersonaTool(ctx, broker));

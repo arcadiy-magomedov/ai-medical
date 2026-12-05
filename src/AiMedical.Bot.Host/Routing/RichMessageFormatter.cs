@@ -25,7 +25,8 @@ internal static class RichMessageFormatter
         ExactClinicalAge age,
         ClinicalTurnResultDto result,
         IReadOnlyList<SpecialistConsultationRecord>? consultations,
-        string locale)
+        string locale,
+        IReadOnlyDictionary<string, int>? routedInstalledReferralThreads = null)
     {
         string normalized = LanguageMirroringService.NormalizeLocale(locale);
         bool confirmedPediatric = patient.IsDemographicsConfirmed && age.IsPediatric;
@@ -74,6 +75,7 @@ internal static class RichMessageFormatter
             }
         }
 
+        AppendSpecialistReferralsSection(sb, result.Advice.SpecialistReferrals, result.Advice.ClarifyingQuestions, routedInstalledReferralThreads, normalized);
         AppendConsultationsDetailsBlock(sb, consultations, normalized);
 
         string disclaimer = string.IsNullOrWhiteSpace(result.Advice.DisclaimerText)
@@ -230,6 +232,14 @@ internal static class RichMessageFormatter
             AppendTopicsHubPersonaEntry(sb, buttons, cleanBotUser, selfProfile.PatientId, persona, routes, managedBots, normalized);
         }
 
+        sb.AppendLine();
+        sb.AppendLine(normalized switch
+        {
+            LanguageMirroringService.RussianLocale => "Профильные узкие специалисты (например, Диабетолог) подключаются автоматически по направлению Терапевта или вашему запросу в обычном сообщении.",
+            LanguageMirroringService.CzechLocale => "Další úzce zaměření specialisté (například Diabetolog) se otevírají automaticky na doporučení Praktického lékaře nebo na vaši žádost v běžné zprávě.",
+            _ => "Additional subspecialists (such as Diabetologist) are provisioned automatically when referred by your General Physician or requested in conversation.",
+        });
+
         if (canManageBots && !string.IsNullOrWhiteSpace(cleanBotUser))
         {
             sb.AppendLine();
@@ -271,12 +281,6 @@ internal static class RichMessageFormatter
             {
                 buttons.Add([BotInlineButton.FromUrl($"Open {title}", $"https://t.me/{cleanBotUser}/{activeTopic.MessageThreadId}")]);
             }
-        }
-        else
-        {
-            sb.AppendLine(CultureInfo.InvariantCulture, $"- **{title}** — available to add");
-            string wirePersona = persona.PersonaKind.ToString().ToUpperInvariant();
-            buttons.Add([new BotInlineButton($"Add {title} Topic", $"topic:add:{wirePersona}")]);
         }
 
         if (managedBot is not null)
@@ -547,6 +551,117 @@ internal static class RichMessageFormatter
         }
 
         sb.AppendLine("</details>");
+    }
+
+    private static void AppendSpecialistReferralsSection(
+        StringBuilder sb,
+        IReadOnlyList<SpecialistReferralDto>? referrals,
+        IReadOnlyList<string> clarifyingQuestions,
+        IReadOnlyDictionary<string, int>? routedInstalledReferralThreads,
+        string normalizedLocale)
+    {
+        if (referrals is null || referrals.Count == 0)
+        {
+            return;
+        }
+
+        foreach (SpecialistReferralDto referral in referrals)
+        {
+            string code = SpecialistPersonaPromptCatalog.NormalizeRequestedSpecialtyCode(referral.RequestedSpecialtyCode);
+            if (SpecialistPersonaRegistry.TryResolveInstalledSpecialist(code, out SpecialistPersonaDescriptor? installed) && installed is not null)
+            {
+                AppendInstalledSpecialistReferralNotice(sb, installed.PersonaKind, referral, routedInstalledReferralThreads, code, normalizedLocale);
+            }
+            else
+            {
+                AppendUninstalledSpecialistReferralNotice(sb, code, referral, clarifyingQuestions, normalizedLocale);
+            }
+        }
+    }
+
+    private static void AppendInstalledSpecialistReferralNotice(
+        StringBuilder sb,
+        SpecialistPersonaKind targetPersona,
+        SpecialistReferralDto referral,
+        IReadOnlyDictionary<string, int>? routedThreads,
+        string code,
+        string normalizedLocale)
+    {
+        string targetTitle = SpecialistPersonaPromptCatalog.GetDisplayTitle(targetPersona, normalizedLocale);
+        string threadSuffix = routedThreads is not null && routedThreads.TryGetValue(code, out int tid) && tid > 0
+            ? string.Create(CultureInfo.InvariantCulture, $" (#{tid})")
+            : string.Empty;
+
+        sb.AppendLine();
+        string line = normalizedLocale switch
+        {
+            LanguageMirroringService.RussianLocale =>
+                $"**Направление к профильному специалисту:** открыта тема **{targetTitle}**{threadSuffix} — {referral.ReferralReasonLocalized}",
+            LanguageMirroringService.CzechLocale =>
+                $"**Doporučení ke specialistovi:** otevřeno vlákno **{targetTitle}**{threadSuffix} — {referral.ReferralReasonLocalized}",
+            _ =>
+                $"**Specialist Referral Initiated:** routed to **{targetTitle}** topic{threadSuffix} — {referral.ReferralReasonLocalized}",
+        };
+        sb.AppendLine(line);
+    }
+
+    private static void AppendUninstalledSpecialistReferralNotice(
+        StringBuilder sb,
+        string code,
+        SpecialistReferralDto referral,
+        IReadOnlyList<string> clarifyingQuestions,
+        string normalizedLocale)
+    {
+        string specialtyName = BotLocalizedTextCatalog.FormatUninstalledSpecialtyDisplayName(code, normalizedLocale);
+        sb.AppendLine();
+        string notice = normalizedLocale switch
+        {
+            LanguageMirroringService.RussianLocale =>
+                $"**Рекомендована консультация профильного врача ({specialtyName}):** {referral.ReferralReasonLocalized}\n" +
+                $"- Отдельный цифровой специалист **{specialtyName}** пока **не установлен в приложении**; пожалуйста, обратитесь к профильному врачу ({specialtyName}) очно.",
+            LanguageMirroringService.CzechLocale =>
+                $"**Doporučeno vyšetření u specialisty ({specialtyName}):** {referral.ReferralReasonLocalized}\n" +
+                $"- Samostatný digitální specialista **{specialtyName}** zatím **není v aplikaci nainstalován**; objednejte se prosím na osobní vyšetření ({specialtyName}).",
+            _ =>
+                $"**Specialist Evaluation Recommended ({specialtyName}):** {referral.ReferralReasonLocalized}\n" +
+                $"- A dedicated **{specialtyName}** specialist agent is **not yet installed in the app**; please schedule an in-person consultation with a licensed **{specialtyName}**.",
+        };
+        sb.AppendLine(notice);
+
+        AppendInPersonQuestionsForUninstalledSpecialty(sb, specialtyName, clarifyingQuestions, normalizedLocale);
+    }
+
+    private static void AppendInPersonQuestionsForUninstalledSpecialty(
+        StringBuilder sb,
+        string specialtyName,
+        IReadOnlyList<string> clarifyingQuestions,
+        string normalizedLocale)
+    {
+        string qHeading = normalizedLocale switch
+        {
+            LanguageMirroringService.RussianLocale => $"**Вопросы для очного приёма ({specialtyName})**",
+            LanguageMirroringService.CzechLocale => $"**Otázky na osobní vyšetření ({specialtyName})**",
+            _ => $"**Questions to Bring to an In-Person {specialtyName}**",
+        };
+        sb.AppendLine(qHeading);
+
+        if (clarifyingQuestions.Count > 0)
+        {
+            foreach (string q in clarifyingQuestions.Take(3))
+            {
+                sb.AppendLine(CultureInfo.InvariantCulture, $"- {q}");
+            }
+
+            return;
+        }
+
+        string defaultQuestion = normalizedLocale switch
+        {
+            LanguageMirroringService.RussianLocale => "Какие дополнительные обследования, целевые показатели и корректировки терапии показаны с учётом этих данных?",
+            LanguageMirroringService.CzechLocale => "Jaká doplňující vyšetření, cílové hodnoty a úpravy léčby jsou na základě těchto nálezů indikovány?",
+            _ => "Which confirmatory diagnostic workup, target thresholds, and treatment adjustments are indicated based on these findings?",
+        };
+        sb.AppendLine(CultureInfo.InvariantCulture, $"- {defaultQuestion}");
     }
 
     private static void AppendCollapsibleNotice(

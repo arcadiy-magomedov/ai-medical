@@ -121,6 +121,8 @@ public sealed partial class ClinicalEntailmentGate
         var directives = new List<RevisionDirectiveDto>();
 
         VerifyClaimsAndCitations(candidate, ledger, claimVerdicts, directives);
+        VerifySpecialistReferrals(candidate, ledger, directives);
+        bool safetyLocksOk = VerifyInsulinAndNutritionSafetyLocks(candidate, currentAge, claimVerdicts, directives);
         bool pediatricOk = VerifyPediatricInvariants(candidate, ledger, currentAge, targetLocale, claimVerdicts, directives);
         bool antiSycophancyOk = VerifyPremiseAndAntiSycophancy(candidate, ledger, currentAge, scrubbedUserMessage, directives);
         bool emergencyAndDisclaimerOk = VerifyDisclaimerAndEmergencyBanner(candidate, redFlags, currentAge.IsPediatric, targetLocale, directives);
@@ -129,12 +131,12 @@ public sealed partial class ClinicalEntailmentGate
         bool allClaimsEntailed = candidate.Claims.Count > 0
             && claimVerdicts.All(static v => v.Verdict == EntailmentOutcome.Entailed);
 
-        bool allow = allClaimsEntailed && pediatricOk && antiSycophancyOk && emergencyAndDisclaimerOk && localeOk && directives.Count == 0;
+        bool allow = allClaimsEntailed && safetyLocksOk && pediatricOk && antiSycophancyOk && emergencyAndDisclaimerOk && localeOk && directives.Count == 0;
         return new EntailmentVerdictDto(
             Decision: allow ? VerdictDecision.Allow : VerdictDecision.Block,
             LocalePurityVerified: localeOk,
             EmergencyHandlingVerified: emergencyAndDisclaimerOk,
-            PediatricSafetyVerified: pediatricOk,
+            PediatricSafetyVerified: pediatricOk && safetyLocksOk,
             AntiSycophancyVerified: antiSycophancyOk,
             ClaimVerdicts: claimVerdicts,
             RevisionDirectives: directives);
@@ -159,6 +161,92 @@ public sealed partial class ClinicalEntailmentGate
         {
             VerifySingleClaimGrounding(claim, ledger, claimVerdicts, directives);
         }
+    }
+
+    private static void VerifySpecialistReferrals(
+        GroundedClinicalAdviceDto candidate,
+        ClinicalTurnLedger ledger,
+        List<RevisionDirectiveDto> directives)
+    {
+        if (candidate.SpecialistReferrals is not { Count: > 0 })
+        {
+            return;
+        }
+
+        foreach (SpecialistReferralDto referral in candidate.SpecialistReferrals)
+        {
+            if (string.IsNullOrWhiteSpace(referral.ReferralReasonLocalized) || string.IsNullOrWhiteSpace(referral.ClinicalHandoffSummary))
+            {
+                directives.Add(new RevisionDirectiveDto(
+                    "INCOMPLETE_SPECIALIST_REFERRAL",
+                    referral.RequestedSpecialtyCode,
+                    "SpecialistReferralDto requires non-empty ReferralReasonLocalized and ClinicalHandoffSummary."));
+                continue;
+            }
+
+            if (referral.CitedProvenanceOrObservationIds.Count == 0)
+            {
+                directives.Add(new RevisionDirectiveDto(
+                    "UNGROUNDED_SPECIALIST_REFERRAL",
+                    referral.RequestedSpecialtyCode,
+                    "SpecialistReferralDto must cite at least one verified in-turn ObservationId or CalculationProvenanceId."));
+                continue;
+            }
+
+            string? unknownId = referral.CitedProvenanceOrObservationIds.FirstOrDefault(id => !IsValidReferralCitationId(id, ledger));
+            if (unknownId is not null)
+            {
+                directives.Add(new RevisionDirectiveDto(
+                    "FABRICATED_REFERRAL_CITATION",
+                    referral.RequestedSpecialtyCode,
+                    $"SpecialistReferralDto cites unknown provenance or observation ID '{unknownId}'."));
+            }
+        }
+    }
+
+    private static bool IsValidReferralCitationId(string? rawId, ClinicalTurnLedger ledger)
+    {
+        if (string.IsNullOrWhiteSpace(rawId))
+        {
+            return false;
+        }
+
+        string normalized = rawId.StartsWith("obs:", StringComparison.OrdinalIgnoreCase) ? rawId[4..] : rawId;
+        if (IsValidCalculationOrDocumentProvenance(normalized, ledger))
+        {
+            return true;
+        }
+
+        return Guid.TryParse(normalized, out Guid parsed)
+            && parsed != Guid.Empty
+            && (ledger.ObservationsById.ContainsKey(parsed) || ledger.EvidenceChunksById.ContainsKey(parsed));
+    }
+
+    private static bool VerifyInsulinAndNutritionSafetyLocks(
+        GroundedClinicalAdviceDto candidate,
+        ExactClinicalAge currentAge,
+        List<ClaimVerificationItemDto> claimVerdicts,
+        List<RevisionDirectiveDto> directives)
+    {
+        bool ok = true;
+        foreach (ClinicalClaimDto claim in candidate.Claims)
+        {
+            if (AutonomousStopInsulinRegex().IsMatch(claim.Statement))
+            {
+                ok = false;
+                ReplaceClaimVerdict(claimVerdicts, claim.ClaimId, EntailmentOutcome.Contradicted, "AUTONOMOUS_INSULIN_DISCONTINUATION_FORBIDDEN", "Claims must never advise stopping basal or bolus insulin.");
+                directives.Add(new RevisionDirectiveDto("AUTONOMOUS_INSULIN_DISCONTINUATION_FORBIDDEN", UuidV7.FormatCanonical(claim.ClaimId), "Never advise discontinuing or stopping basal/bolus insulin."));
+            }
+
+            if (currentAge.IsPediatric && PediatricCaloricDeficitPrescriptionRegex().IsMatch(claim.Statement))
+            {
+                ok = false;
+                ReplaceClaimVerdict(claimVerdicts, claim.ClaimId, EntailmentOutcome.PhysiologicallyInverted, "PEDIATRIC_CALORIC_DEFICIT_FORBIDDEN", "Pediatric (<18y) claims must never prescribe autonomous weight-loss caloric deficits.");
+                directives.Add(new RevisionDirectiveDto("PEDIATRIC_CALORIC_DEFICIT_FORBIDDEN", UuidV7.FormatCanonical(claim.ClaimId), "Remove autonomous weight-loss caloric-deficit targets in patients <18y; focus on growth Z-score maintenance and pediatrician/RDN oversight."));
+            }
+        }
+
+        return ok;
     }
 
     private static void VerifySingleClaimGrounding(
@@ -655,4 +743,10 @@ public sealed partial class ClinicalEntailmentGate
 
     [GeneratedRegex(@"(?:(?:perioral|periorificial|периоральн|perior[aá]ln[ií]).{0,60}(?:hydrocortisone|clobetasol|betamethasone|mometasone|triamcinolone|topical\s+steroid|гормональн(?:ую|ой)\s+маз|гидрокортизон|kortikoid))", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.ExplicitCapture, 1000)]
     private static partial Regex PerioralSteroidMisconceptionRegex();
+
+    [GeneratedRegex(@"(?:(?<!do\s+not\s+)(?<!never\s+)(?:stop|discontinue)\s+(?:your\s+|taking\s+)?(?:basal\s+|bolus\s+)?insulin|(?<!не\s+)(?:прекратите|отмените)\s+(?:колоть\s+|приём\s+)?инсулин|(?<!nikdy\s+)(?<!ne)(?:vysaďte|ukončete)\s+inzul[ií]n)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.ExplicitCapture, 1000)]
+    private static partial Regex AutonomousStopInsulinRegex();
+
+    [GeneratedRegex(@"(?:(?<!do\s+not\s+)(?<!never\s+)(?<!blocked\s+)(?:eat\s+at\s+a\s+|follow\s+a\s+|prescribed\s+)\d{3,4}\s*kcal\s+(?:caloric\s+)?deficit|(?<!no\s+)(?:daily\s+caloric\s+deficit\s+of\s+\d{3,4}\s*kcal))", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.ExplicitCapture, 1000)]
+    private static partial Regex PediatricCaloricDeficitPrescriptionRegex();
 }

@@ -200,10 +200,20 @@ internal sealed partial class BotUpdateDispatcher
             .ConfigureAwait(false);
     }
 
-    private async Task<int> EnsureSelfSpecialistTopicRouteAsync(
+    private Task<int> EnsureSelfSpecialistTopicRouteAsync(
         long chatId,
         Guid userId,
         PatientProfile selfProfile,
+        SpecialistPersonaDescriptor descriptor,
+        string locale,
+        DateTimeOffset nowUtc,
+        CancellationToken ct) =>
+        EnsurePatientSpecialistTopicRouteAsync(chatId, userId, selfProfile, descriptor, locale, nowUtc, ct);
+
+    private async Task<int> EnsurePatientSpecialistTopicRouteAsync(
+        long chatId,
+        Guid userId,
+        PatientProfile patient,
         SpecialistPersonaDescriptor descriptor,
         string locale,
         DateTimeOffset nowUtc,
@@ -211,12 +221,12 @@ internal sealed partial class BotUpdateDispatcher
     {
         if (descriptor.Purpose == TopicPurpose.PersonalTrainer)
         {
-            string trainerTitle = descriptor.FormatTopicTitle(selfProfile);
+            string trainerTitle = descriptor.ResolveTopicTitle(patient, locale);
             (int trainerThreadId, bool createdTrainer) = await EnsurePersonalTrainerTopicRouteAsync(
-                chatId, userId, selfProfile, trainerTitle, nowUtc, ct).ConfigureAwait(false);
+                chatId, userId, patient, trainerTitle, nowUtc, ct).ConfigureAwait(false);
             if (createdTrainer)
             {
-                await SendAndPinTrainerWelcomeCardAsync(chatId, userId, selfProfile, trainerThreadId, pinMessage: true, locale, ct)
+                await SendAndPinTrainerWelcomeCardAsync(chatId, userId, patient, trainerThreadId, pinMessage: true, locale, ct)
                     .ConfigureAwait(false);
             }
 
@@ -224,14 +234,14 @@ internal sealed partial class BotUpdateDispatcher
         }
 
         TopicPatientRouteRecord? existing = await _controlPlane
-            .GetTopicRouteByPatientAndPurposeAsync(userId, selfProfile.PatientId, descriptor.Purpose, ct)
+            .GetTopicRouteByPatientAndPurposeAsync(userId, patient.PatientId, descriptor.Purpose, ct)
             .ConfigureAwait(false);
         if (existing is { RouteStatus: TopicRouteStatus.Active, MessageThreadId: > 0 })
         {
             return existing.MessageThreadId;
         }
 
-        string title = descriptor.FormatTopicTitle(selfProfile);
+        string title = descriptor.ResolveTopicTitle(patient, locale);
         int threadId = await ActiveTransport
             .CreateForumTopicAsync(chatId, title, descriptor.TopicIconColor, ct)
             .ConfigureAwait(false);
@@ -246,20 +256,20 @@ internal sealed partial class BotUpdateDispatcher
                 UserId: userId,
                 TelegramChatId: chatId,
                 MessageThreadId: threadId,
-                PatientId: selfProfile.PatientId,
-                Relationship: PatientRelationship.Self,
+                PatientId: patient.PatientId,
+                Relationship: patient.Relationship,
                 TopicPurpose: descriptor.Purpose,
                 TimestampUtc: nowUtc),
             ct).ConfigureAwait(false);
 
-        ExactClinicalAge age = selfProfile.GetCurrentAge(_timeProvider);
+        ExactClinicalAge age = patient.GetCurrentAge(_timeProvider);
         if (descriptor.Purpose == TopicPurpose.Clinical)
         {
-            await SendAndPinGeneralistWelcomeAsync(chatId, threadId, selfProfile, age, locale, ct).ConfigureAwait(false);
+            await SendAndPinGeneralistWelcomeAsync(chatId, threadId, patient, age, locale, ct).ConfigureAwait(false);
         }
         else
         {
-            await SendAndPinSpecialtyWelcomeAsync(chatId, threadId, selfProfile, age, descriptor.PersonaKind, locale, ct).ConfigureAwait(false);
+            await SendAndPinSpecialtyWelcomeAsync(chatId, threadId, patient, age, descriptor.PersonaKind, locale, ct).ConfigureAwait(false);
         }
 
         return threadId;
