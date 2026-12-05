@@ -458,10 +458,10 @@ internal sealed partial class BotUpdateDispatcher : IBotUpdateDispatcher, IDispo
             return;
         }
 
-        string detectedLocale = ResolveTurnLocale(update, account.PreferredLanguageTag);
+        (string detectedLocale, string? explicitLanguageToPersist) = ResolveTurnLocaleAndPersistenceCue(update, account.PreferredLanguageTag);
         try
         {
-            await DispatchAuthorizedTurnCoreAsync(update, senderUserId, account, detectedLocale, nowUtc, ct).ConfigureAwait(false);
+            await DispatchAuthorizedTurnCoreAsync(update, senderUserId, account, detectedLocale, explicitLanguageToPersist, nowUtc, ct).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
@@ -479,6 +479,7 @@ internal sealed partial class BotUpdateDispatcher : IBotUpdateDispatcher, IDispo
         long senderUserId,
         AccountRecord account,
         string detectedLocale,
+        string? explicitLanguageToPersist,
         DateTimeOffset nowUtc,
         CancellationToken ct)
     {
@@ -501,6 +502,15 @@ internal sealed partial class BotUpdateDispatcher : IBotUpdateDispatcher, IDispo
         }
 
         string trimmedText = update.Text?.Trim() ?? string.Empty;
+        if (explicitLanguageToPersist is not null
+            && !HasActiveWizardForThread(update.ChatId, update.MessageThreadId)
+            && !string.Equals(account.PreferredLanguageTag, explicitLanguageToPersist, StringComparison.Ordinal))
+        {
+            account = await _controlPlane
+                .UpdateAccountPreferredLanguageAsync(account.UserId, explicitLanguageToPersist, nowUtc, ct)
+                .ConfigureAwait(false);
+        }
+
         if (await TryDispatchGlobalCommandOrWizardAsync(update, senderUserId, account, detectedLocale, trimmedText, nowUtc, ct).ConfigureAwait(false))
         {
             return;
@@ -1028,21 +1038,46 @@ internal sealed partial class BotUpdateDispatcher : IBotUpdateDispatcher, IDispo
         }
     }
 
-    private string ResolveTurnLocale(BotInboundUpdate update, string accountPreferredLocale)
+    private bool HasActiveWizardForThread(long chatId, int messageThreadId) =>
+        _stateStore.TryGetDependantWizard(chatId, messageThreadId) is not null
+        || _stateStore.TryGetPendingWorkoutMutation(chatId, messageThreadId) is not null;
+
+    private string ResolveTurnLocale(BotInboundUpdate update, string accountPreferredLocale) =>
+        ResolveTurnLocaleAndPersistenceCue(update, accountPreferredLocale).DetectedLocale;
+
+    private (string DetectedLocale, string? ExplicitLanguageCue) ResolveTurnLocaleAndPersistenceCue(
+        BotInboundUpdate update,
+        string accountPreferredLocale)
     {
         string fallback = !string.IsNullOrWhiteSpace(accountPreferredLocale)
-            ? accountPreferredLocale
-            : (update.SenderLanguageCode ?? LanguageMirroringService.EnglishLocale);
+            ? LanguageMirroringService.NormalizeLocale(accountPreferredLocale)
+            : LanguageMirroringService.NormalizeLocale(update.SenderLanguageCode);
 
-        if (string.IsNullOrWhiteSpace(update.Text) || update.Text.TrimStart().StartsWith('/'))
+        if (string.IsNullOrWhiteSpace(update.Text))
         {
-            string? argsOnly = StripLeadingSlashCommand(update.Text);
-            return string.IsNullOrWhiteSpace(argsOnly)
-                ? LanguageMirroringService.NormalizeLocale(fallback)
-                : _languageMirroring.DetectUserTurnLocale(argsOnly, fallback);
+            return (fallback, null);
         }
 
-        return _languageMirroring.DetectUserTurnLocale(update.Text, fallback);
+        string trimmed = update.Text.TrimStart();
+        if (trimmed.StartsWith('/'))
+        {
+            string? argsOnly = StripLeadingSlashCommand(trimmed);
+            string cmdLocale = string.IsNullOrWhiteSpace(argsOnly)
+                ? fallback
+                : _languageMirroring.DetectUserTurnLocale(argsOnly, fallback);
+            return (cmdLocale, null);
+        }
+
+        string? senderHint = string.Equals(fallback, LanguageMirroringService.EnglishLocale, StringComparison.Ordinal)
+            ? update.SenderLanguageCode
+            : fallback;
+
+        if (LanguageMirroringService.TryDetectExplicitTurnLocale(trimmed, out string explicitLocale, senderHint))
+        {
+            return (explicitLocale, explicitLocale);
+        }
+
+        return (_languageMirroring.DetectUserTurnLocale(trimmed, fallback), null);
     }
 
     private static string? StripLeadingSlashCommand(string? text)

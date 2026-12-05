@@ -407,7 +407,7 @@ public sealed partial class PersonalTrainerHarnessOrchestrator : IPersonalTraine
             sb.AppendLine("VerifiedInTurnMedicalTrainingSafetyProfile: " + JsonSerializer.Serialize(preloadedMedical));
         }
 
-        sb.AppendLine(CultureInfo.InvariantCulture, $"RequiredDisclaimer: {SafetyDisclaimers.GetPersonalTrainerDisclaimer(locale, currentAge.IsPediatric)}");
+        AppendCoachDisclaimerInstruction(sb, locale, currentAge.IsPediatric);
         sb.AppendLine(CultureInfo.InvariantCulture, $"UserMessage: {scrubbedMessage}");
 
         IReadOnlySet<string> blocklist = ctx.ResolvePatientNameBlocklist();
@@ -421,7 +421,7 @@ public sealed partial class PersonalTrainerHarnessOrchestrator : IPersonalTraine
             Role: AgentRoleKind.PersonalTrainerCoach,
             ModelSlot: AgentModelSlot.PrimaryReasoning,
             SystemInstructions:
-                $"You are the AiMedical Personal Trainer Specialist. Conduct fluent, natural coaching conversation 100% in locale '{locale}' with zero mention of slash commands or multi-step wizards. " +
+                $"You are the AiMedical Personal Trainer Specialist. Conduct fluent, natural coaching conversation 100% in locale '{locale}' (set TargetLocale = '{locale}' and ProposedRoutine.UserLanguageTag = '{locale}') with zero mention of slash commands or multi-step wizards. " +
                 SpecialistPersonaPromptCatalog.GetPersonaSystemFraming(SpecialistPersonaKind.PersonalTrainer) +
                 "If the user states or updates their goal, weekly frequency, session duration, or available equipment in natural language, call 'set_training_goal' directly (and 'get_active_training_goal' when checking current goals). " +
                 "If the user reports completed sets, reps, or loads, call 'log_workout_feedback' (or 'update_workout_set' for set/pain edits) and never compute mental math. " +
@@ -438,6 +438,20 @@ public sealed partial class PersonalTrainerHarnessOrchestrator : IPersonalTraine
             ProgressSink: ctx.ProgressSink);
 
         return AgentTurnTelemetryExecutor.ExecuteStageAsync<PersonalTrainerAgentDraftDto>(_transport, req, _timeProvider, _logger, ct);
+    }
+
+    private static void AppendCoachDisclaimerInstruction(StringBuilder sb, string locale, bool isPediatric)
+    {
+        if (SafetyDisclaimers.HasLocalizedCatalog(locale))
+        {
+            sb.AppendLine(CultureInfo.InvariantCulture, $"RequiredDisclaimer: {SafetyDisclaimers.GetPersonalTrainerDisclaimer(locale, isPediatric)}");
+            return;
+        }
+
+        string badgeRule = isPediatric ? $" Prepend '{SafetyDisclaimers.GetPediatricBadge(locale)}' verbatim." : string.Empty;
+        sb.AppendLine(
+            CultureInfo.InvariantCulture,
+            $"RequiredDisclaimer (translate 100% into locale '{locale}'):{badgeRule} {SafetyDisclaimers.GetPersonalTrainerDisclaimer(LanguageMirroringService.EnglishLocale, isPediatric)}");
     }
 
     private async Task<TrainerScopedToolContext> CreateInitializedToolContextAsync(
@@ -581,12 +595,7 @@ public sealed partial class PersonalTrainerHarnessOrchestrator : IPersonalTraine
         var stopProposal = new TrainingRoutineProposalDto(
             RoutineId: UuidV7.NewUuidV7(nowUtc),
             GoalId: activeGoal?.GoalId ?? UuidV7.NewUuidV7(nowUtc),
-            Title: locale switch
-            {
-                LanguageMirroringService.RussianLocale => "Тренировка остановлена — требуется осмотр врача",
-                LanguageMirroringService.CzechLocale => "Trénink zastaven — nutné lékařské vyšetření",
-                _ => "Exercise Stopped — Urgent Medical Evaluation Required",
-            },
+            Title: FormatExertionalStopTitle(locale),
             BasedOnDiaryThroughUtc: nowUtc,
             AnalyzedSessionCount: 0,
             ExertionalRedFlagStopTriggered: true,
@@ -622,6 +631,21 @@ public sealed partial class PersonalTrainerHarnessOrchestrator : IPersonalTraine
             VerifierRevisionAttempts: 0);
     }
 
+    private static string FormatExertionalStopTitle(string locale) =>
+        LanguageMirroringService.NormalizeLocale(locale) switch
+        {
+            LanguageMirroringService.RussianLocale => "Тренировка остановлена — требуется осмотр врача",
+            LanguageMirroringService.CzechLocale => "Trénink zastaven — nutné lékařské vyšetření",
+            LanguageMirroringService.UkrainianLocale => "Тренування зупинено — потрібен огляд лікаря",
+            LanguageMirroringService.GermanLocale => "Training gestoppt — Ärztliche Abklärung erforderlich",
+            LanguageMirroringService.SpanishLocale => "Ejercicio detenido — Evaluación médica urgente requerida",
+            LanguageMirroringService.FrenchLocale => "Entraînement arrêté — Évaluation médicale urgente requise",
+            LanguageMirroringService.PolishLocale => "Trening wstrzymany — wymagana pilna ocena lekarska",
+            LanguageMirroringService.ItalianLocale => "Allenamento interrotto — necessaria valutazione medica urgente",
+            LanguageMirroringService.PortugueseLocale => "Treino interrompido — avaliação médica urgente necessária",
+            _ => "Exercise Stopped — Urgent Medical Evaluation Required",
+        };
+
     private static PersonalTrainerTurnResultDto BuildSafeTrainerFallbackResult(
         TrainerTurnLedger ledger,
         ExactClinicalAge currentAge,
@@ -631,15 +655,7 @@ public sealed partial class PersonalTrainerHarnessOrchestrator : IPersonalTraine
     {
         IReadOnlyList<WorkoutLogSummaryDto> loggedList = ledger.GetLoggedWorkouts();
         WorkoutLogSummaryDto? logged = loggedList.Count > 0 ? loggedList[^1] : null;
-        string fallbackMessage = logged?.LocalizedSummaryMessage ?? locale switch
-        {
-            LanguageMirroringService.RussianLocale =>
-                "Автоматический контроль безопасности заблокировал выдачу тренировочного плана (не выполнены обязательные проверки дневника/медицинских ограничений или выявлено нарушение безопасной нагрузки). План не сохранён; пожалуйста, уточните ограничения с врачом спортивной медицины или физиотерапевтом.",
-            LanguageMirroringService.CzechLocale =>
-                "Bezpečnostní brána zablokovala uložení tréninkového plánu (chyběla analýza deníku či zdravotního profilu nebo byly překročeny bezpečné limity zátěže). Plán nebyl uložen; konzultujte prosím úpravu cvičení s lékařem nebo fyzioterapeutem.",
-            _ =>
-                "Mechanical trainer safety verification blocked the proposed workout routine (missing mandatory diary/medical checks or unsafe loading parameters). No routine was saved; please review exercise modifications with a qualified clinician or physical therapist.",
-        };
+        string fallbackMessage = logged?.LocalizedSummaryMessage ?? FormatTrainerSafeFallbackMessage(locale);
 
         return new PersonalTrainerTurnResultDto(
             DetectedLocale: locale,
@@ -653,6 +669,31 @@ public sealed partial class PersonalTrainerHarnessOrchestrator : IPersonalTraine
             UsedDeterministicSafeFallback: true,
             VerifierRevisionAttempts: 1);
     }
+
+    private static string FormatTrainerSafeFallbackMessage(string locale) =>
+        LanguageMirroringService.NormalizeLocale(locale) switch
+        {
+            LanguageMirroringService.RussianLocale =>
+                "Автоматический контроль безопасности заблокировал выдачу тренировочного плана (не выполнены обязательные проверки дневника/медицинских ограничений или выявлено нарушение безопасной нагрузки). План не сохранён; пожалуйста, уточните ограничения с врачом спортивной медицины или физиотерапевтом.",
+            LanguageMirroringService.CzechLocale =>
+                "Bezpečnostní brána zablokovala uložení tréninkového plánu (chyběla analýza deníku či zdravotního profilu nebo byly překročeny bezpečné limity zátěže). Plán nebyl uložen; konzultujte prosím úpravu cvičení s lékařem nebo fyzioterapeutem.",
+            LanguageMirroringService.UkrainianLocale =>
+                "Автоматичний контроль безпеки заблокував збереження плану тренувань (відсутня перевірка щоденника чи медичного профілю або перевищено безпечні межі навантаження). План не збережено; узгодьте обмеження з лікарем або фізіотерапевтом.",
+            LanguageMirroringService.GermanLocale =>
+                "Die Sicherheitsprüfung hat den vorgeschlagenen Trainingsplan blockiert (fehlende Tagebuch-/Medizinprüfung oder unsichere Belastungsparameter). Es wurde kein Plan gespeichert; klären Sie Anpassungen ärztlich oder physiotherapeutisch ab.",
+            LanguageMirroringService.SpanishLocale =>
+                "El control mecánico de seguridad bloqueó la rutina propuesta (faltan comprobaciones obligatorias del diario/perfil médico o parámetros seguros). No se guardó ninguna rutina; revise las adaptaciones con un médico o fisioterapeuta.",
+            LanguageMirroringService.FrenchLocale =>
+                "Le contrôle de sécurité a bloqué le programme proposé (vérifications obligatoires du journal/profil médical manquantes ou charge non sécurisée). Aucun programme n'a été enregistré ; consultez un médecin ou kinésithérapeute.",
+            LanguageMirroringService.PolishLocale =>
+                "Kontrola bezpieczeństwa zablokowała proponowany plan treningowy (brak wymaganej analizy dziennika/profilu medycznego lub niebezpieczne parametry obciążenia). Plan nie został zapisany; skonsultuj modyfikacje z lekarzem lub fizjoterapeutą.",
+            LanguageMirroringService.ItalianLocale =>
+                "Il controllo di sicurezza ha bloccato la scheda proposta (verifiche obbligatorie del diario/profilo medico mancanti o carico non sicuro). Nessuna scheda salvata; valutare le modifiche con un medico o fisioterapista.",
+            LanguageMirroringService.PortugueseLocale =>
+                "A verificação de segurança bloqueou o plano proposto (faltam verificações obrigatórias do diário/perfil médico ou parâmetros seguros). Nenhum plano foi guardado; reveja adaptações com um médico ou fisioterapeuta.",
+            _ =>
+                "Mechanical trainer safety verification blocked the proposed workout routine (missing mandatory diary/medical checks or unsafe loading parameters). No routine was saved; please review exercise modifications with a qualified clinician or physical therapist.",
+        };
 
     [LoggerMessage(EventId = 4301, Level = LogLevel.Warning, Message = "Exertional red-flag immediate stop triggered ({TriggerCount} codes) for locale '{Locale}'; 0 WorkoutDays emitted.")]
     private static partial void LogExertionalRedFlagStop(ILogger logger, int triggerCount, string locale);

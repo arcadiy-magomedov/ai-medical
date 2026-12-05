@@ -69,6 +69,21 @@ public interface IControlPlaneRepository
         CancellationToken ct);
 
     /// <summary>
+    /// Updates an account's persisted preferred BCP-47 language tag (<c>2..16</c> characters) in <c>control.db.accounts</c>
+    /// so subsequent captionless document/photo uploads and slash commands mirror the user's active conversation language.
+    /// </summary>
+    /// <param name="userId">Target account UUIDv7 identifier.</param>
+    /// <param name="preferredLanguageTag">Normalized BCP-47 language tag (<c>2..16</c> characters).</param>
+    /// <param name="updatedAtUtc">UTC timestamp supplied by <see cref="TimeProvider"/>.</param>
+    /// <param name="ct">Cancellation token.</param>
+    /// <returns>The updated <see cref="AccountRecord"/>.</returns>
+    Task<AccountRecord> UpdateAccountPreferredLanguageAsync(
+        Guid userId,
+        string preferredLanguageTag,
+        DateTimeOffset updatedAtUtc,
+        CancellationToken ct);
+
+    /// <summary>
     /// Invalidates any pending invites for <paramref name="userId"/> and issues a fresh single-use 32-byte SHA-256 invite within <c>[5, 1440]</c> minutes.
     /// </summary>
     /// <param name="userId">Target account UUIDv7 identifier.</param>

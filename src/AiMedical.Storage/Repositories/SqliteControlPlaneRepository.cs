@@ -489,6 +489,62 @@ public sealed partial class SqliteControlPlaneRepository : IControlPlaneReposito
         }
     }
 
+    /// <inheritdoc />
+    public async Task<AccountRecord> UpdateAccountPreferredLanguageAsync(
+        Guid userId,
+        string preferredLanguageTag,
+        DateTimeOffset updatedAtUtc,
+        CancellationToken ct)
+    {
+        string canonicalUserId = VaultKeyManager.ValidateAndFormatUuidV7(userId, nameof(userId));
+        if (string.IsNullOrWhiteSpace(preferredLanguageTag))
+        {
+            throw new ArgumentException("PreferredLanguageTag must not be blank.", nameof(preferredLanguageTag));
+        }
+
+        string trimmedLang = preferredLanguageTag.Trim();
+        if (trimmedLang.Length is < 2 or > 16)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(preferredLanguageTag),
+                preferredLanguageTag,
+                "PreferredLanguageTag must be between 2 and 16 characters to satisfy control.db.accounts constraints.");
+        }
+
+        string nowIso = SqliteValueCodec.FormatUtc(updatedAtUtc);
+        SqliteConnection connection = await _connectionFactory.OpenControlConnectionAsync(ct).ConfigureAwait(false);
+        await using (connection.ConfigureAwait(false))
+        {
+            System.Data.Common.DbTransaction transaction = await connection.BeginTransactionAsync(ct).ConfigureAwait(false);
+            await using (transaction.ConfigureAwait(false))
+            {
+                SqliteTransaction sqliteTx = (SqliteTransaction)transaction;
+                _ = await ReadAccountByIdInternalAsync(connection, sqliteTx, userId, ct).ConfigureAwait(false)
+                    ?? throw new InvalidOperationException($"Account '{canonicalUserId}' was not found.");
+
+                using (SqliteCommand updateCmd = connection.CreateCommand())
+                {
+                    updateCmd.Transaction = sqliteTx;
+                    updateCmd.CommandText = """
+                        UPDATE accounts
+                        SET preferred_lang_tag = $lang,
+                            updated_at_utc = $now
+                        WHERE user_id = $user_id;
+                        """;
+                    updateCmd.Parameters.AddWithValue("$lang", trimmedLang);
+                    updateCmd.Parameters.AddWithValue("$now", nowIso);
+                    updateCmd.Parameters.AddWithValue("$user_id", canonicalUserId);
+                    _ = await updateCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+                }
+
+                AccountRecord updated = await ReadAccountByIdInternalAsync(connection, sqliteTx, userId, ct).ConfigureAwait(false)
+                    ?? throw new InvalidOperationException("Updated account could not be reloaded.");
+                await transaction.CommitAsync(ct).ConfigureAwait(false);
+                return updated;
+            }
+        }
+    }
+
     /// <summary>
     /// Cryptographically erases <c>control.db.accounts.vault_kdf_salt</c> for a revoked account and purges
     /// any encrypted <c>medical.db</c> and <c>blobs/*.enc</c> files under <c>{DataRoot}/users/{userId}</c>.
