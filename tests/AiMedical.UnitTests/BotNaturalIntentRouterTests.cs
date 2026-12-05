@@ -55,4 +55,33 @@ public sealed class BotNaturalIntentRouterTests
     {
         Assert.True(BotNaturalIntentRouter.IsCancellation(text));
     }
+
+    [Theory]
+    [InlineData("Can you calculate my daily calorie and protein intake for my meal plan?")]
+    [InlineData("Помоги составить рацион питания и посчитать норму белка")]
+    [InlineData("Prosím sestav mi jídelníček a spočítej příjem bílkovin")]
+    public void IsNutritionRequest_RecognizesNaturalNutritionRequestsAcrossLocales(string text)
+    {
+        Assert.True(BotNaturalIntentRouter.IsNutritionRequest(text));
+    }
+
+    [Theory]
+    [InlineData("I have crushing chest pain after eating")]
+    [InlineData("My latest blood test shows creatinine 98 umol/L")]
+    public void IsNutritionRequest_DoesNotStealEmergenciesOrGeneralLabQuestions(string text)
+    {
+        Assert.False(BotNaturalIntentRouter.IsNutritionRequest(text));
+    }
+
+    [Theory]
+    [InlineData("Please connect me with a diabetologist", AiMedical.Domain.Primitives.SpecialistPersonaKind.Diabetologist)]
+    [InlineData("Подключи диабетолога для разбора глюкозы", AiMedical.Domain.Primitives.SpecialistPersonaKind.Diabetologist)]
+    [InlineData("Otevři diabetologa prosím", AiMedical.Domain.Primitives.SpecialistPersonaKind.Diabetologist)]
+    public void TryGetDirectSpecialistRequest_ResolvesInstalledSubspecialists(
+        string text,
+        AiMedical.Domain.Primitives.SpecialistPersonaKind expected)
+    {
+        Assert.True(BotNaturalIntentRouter.TryGetDirectSpecialistRequest(text, out var actual));
+        Assert.Equal(expected, actual);
+    }
 }

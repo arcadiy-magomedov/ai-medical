@@ -665,7 +665,11 @@ public sealed partial class SqlitePatientClinicalScope : IPatientClinicalScope
     }
 
     /// <inheritdoc />
-    public async Task<CopilotSessionBinding?> GetActiveCopilotSessionAsync(CancellationToken ct)
+    public Task<CopilotSessionBinding?> GetActiveCopilotSessionAsync(CancellationToken ct) =>
+        GetActiveCopilotSessionAsync(TopicPurpose.Clinical, ct);
+
+    /// <inheritdoc />
+    public async Task<CopilotSessionBinding?> GetActiveCopilotSessionAsync(TopicPurpose sessionPurpose, CancellationToken ct)
     {
         SqliteConnection connection = await _connectionFactory.OpenMedicalVaultConnectionAsync(ExecutionScope.UserId, ct).ConfigureAwait(false);
         await using (connection.ConfigureAwait(false))
@@ -673,13 +677,29 @@ public sealed partial class SqlitePatientClinicalScope : IPatientClinicalScope
             return await SqliteMedicalVaultRepository.ReadActiveCopilotSessionInternalAsync(
                 connection,
                 _canonicalPatientId,
-                TopicPurpose.Clinical,
+                sessionPurpose,
                 ct).ConfigureAwait(false);
         }
     }
 
     /// <inheritdoc />
+    public Task<CopilotSessionBinding> UpsertCopilotSessionAsync(
+        string copilotSessionId,
+        ClinicalMode clinicalModeSnapshot,
+        string lastUserLanguageTag,
+        DateTimeOffset timestampUtc,
+        CancellationToken ct) =>
+        UpsertCopilotSessionAsync(
+            TopicPurpose.Clinical,
+            copilotSessionId,
+            clinicalModeSnapshot,
+            lastUserLanguageTag,
+            timestampUtc,
+            ct);
+
+    /// <inheritdoc />
     public async Task<CopilotSessionBinding> UpsertCopilotSessionAsync(
+        TopicPurpose sessionPurpose,
         string copilotSessionId,
         ClinicalMode clinicalModeSnapshot,
         string lastUserLanguageTag,
@@ -695,13 +715,158 @@ public sealed partial class SqlitePatientClinicalScope : IPatientClinicalScope
             return await SqliteMedicalVaultRepository.UpsertCopilotSessionInternalAsync(
                 connection,
                 _canonicalPatientId,
-                TopicPurpose.Clinical,
+                sessionPurpose,
                 copilotSessionId.Trim(),
                 clinicalModeSnapshot,
                 lastUserLanguageTag.Trim(),
                 timestampUtc,
                 ct).ConfigureAwait(false);
         }
+    }
+
+    /// <inheritdoc />
+    public async Task<NutritionTrainingLoadSummaryDto> GetTrainingLoadSummaryAsync(
+        int lookbackDays,
+        DateTimeOffset asOfUtc,
+        CancellationToken ct)
+    {
+        int boundedDays = Math.Clamp(lookbackDays <= 0 ? 28 : lookbackDays, 7, 90);
+        DateTimeOffset windowStartUtc = asOfUtc.AddDays(-boundedDays);
+
+        SqliteConnection connection = await _connectionFactory.OpenMedicalVaultConnectionAsync(ExecutionScope.UserId, ct).ConfigureAwait(false);
+        await using (connection.ConfigureAwait(false))
+        {
+            (AiMedical.Domain.Training.TrainingGoalType? goalType, string? summary, int? daysPerWeek, int? sessionMinutes) =
+                await ReadActiveTrainingGoalSummaryAsync(connection, ct).ConfigureAwait(false);
+            (int sessionCount, decimal? avgDuration, DateTimeOffset? latestAtUtc) =
+                await ReadWorkoutSessionWindowMetricsAsync(connection, windowStartUtc, asOfUtc, ct).ConfigureAwait(false);
+            decimal totalTonnageKg = sessionCount > 0
+                ? await ReadWindowTonnageKgAsync(connection, windowStartUtc, asOfUtc, ct).ConfigureAwait(false)
+                : 0m;
+
+            decimal weeks = boundedDays / 7m;
+            decimal sessionsPerWeek = weeks > 0m ? Math.Round(sessionCount / weeks, 2, MidpointRounding.AwayFromZero) : 0m;
+
+            return new NutritionTrainingLoadSummaryDto(
+                LookbackDays: boundedDays,
+                ActiveGoalType: goalType,
+                TargetSummary: summary,
+                PlannedDaysPerWeek: daysPerWeek,
+                PlannedSessionMinutes: sessionMinutes,
+                CompletedSessionCount: sessionCount,
+                SessionsPerWeek: sessionsPerWeek,
+                AverageSessionDurationMinutes: avgDuration,
+                TotalTonnageKg: totalTonnageKg,
+                LatestSessionAtUtc: latestAtUtc);
+        }
+    }
+
+    private async Task<(AiMedical.Domain.Training.TrainingGoalType? GoalType, string? Summary, int? DaysPerWeek, int? SessionMinutes)> ReadActiveTrainingGoalSummaryAsync(
+        SqliteConnection connection,
+        CancellationToken ct)
+    {
+        using SqliteCommand cmd = connection.CreateCommand();
+        cmd.CommandText = """
+            SELECT goal_type, target_summary, days_per_week, session_minutes
+            FROM training_goals
+            WHERE patient_id = $patient_id AND status = 'active'
+            ORDER BY updated_at_utc DESC
+            LIMIT 1;
+            """;
+        cmd.Parameters.AddWithValue("$patient_id", _canonicalPatientId);
+
+        SqliteDataReader reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+        await using (reader.ConfigureAwait(false))
+        {
+            if (!await reader.ReadAsync(ct).ConfigureAwait(false))
+            {
+                return (null, null, null, null);
+            }
+
+            return (
+                SqliteValueCodec.ParseWireEnum<AiMedical.Domain.Training.TrainingGoalType>(reader.GetString(0)),
+                reader.GetString(1),
+                reader.GetInt32(2),
+                reader.GetInt32(3));
+        }
+    }
+
+    private async Task<(int SessionCount, decimal? AvgDurationMinutes, DateTimeOffset? LatestSessionAtUtc)> ReadWorkoutSessionWindowMetricsAsync(
+        SqliteConnection connection,
+        DateTimeOffset fromUtc,
+        DateTimeOffset toUtc,
+        CancellationToken ct)
+    {
+        using SqliteCommand cmd = connection.CreateCommand();
+        cmd.CommandText = """
+            SELECT count(*), avg(duration_minutes), max(performed_at_utc)
+            FROM workout_sessions
+            WHERE patient_id = $patient_id
+              AND performed_at_utc >= $from_utc
+              AND performed_at_utc <= $to_utc;
+            """;
+        cmd.Parameters.AddWithValue("$patient_id", _canonicalPatientId);
+        cmd.Parameters.AddWithValue("$from_utc", SqliteValueCodec.FormatUtc(fromUtc));
+        cmd.Parameters.AddWithValue("$to_utc", SqliteValueCodec.FormatUtc(toUtc));
+
+        SqliteDataReader reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+        await using (reader.ConfigureAwait(false))
+        {
+            if (!await reader.ReadAsync(ct).ConfigureAwait(false))
+            {
+                return (0, null, null);
+            }
+
+            return MapWorkoutWindowAggregate(reader);
+        }
+    }
+
+    private static (int SessionCount, decimal? AvgDurationMinutes, DateTimeOffset? LatestSessionAtUtc) MapWorkoutWindowAggregate(
+        SqliteDataReader reader)
+    {
+        int count = reader.GetInt32(0);
+        decimal? rawAvg = SqliteValueCodec.ReadNullableDecimalFromReal(reader, 1);
+        decimal? avgMin = rawAvg.HasValue ? Math.Round(rawAvg.Value, 1, MidpointRounding.AwayFromZero) : null;
+        DateTimeOffset? latest = SqliteValueCodec.ReadNullableUtc(reader, 2);
+        return (count, avgMin, latest);
+    }
+
+    private async Task<decimal> ReadWindowTonnageKgAsync(
+        SqliteConnection connection,
+        DateTimeOffset fromUtc,
+        DateTimeOffset toUtc,
+        CancellationToken ct)
+    {
+        using SqliteCommand cmd = connection.CreateCommand();
+        cmd.CommandText = """
+            SELECT wset.reps, wset.load_kg, wset.is_unilateral
+            FROM workout_sets AS wset
+            INNER JOIN workout_sessions AS ws
+                ON ws.patient_id = wset.patient_id
+               AND ws.workout_session_id = wset.workout_session_id
+            WHERE wset.patient_id = $patient_id
+              AND ws.performed_at_utc >= $from_utc
+              AND ws.performed_at_utc <= $to_utc
+              AND wset.load_kg IS NOT NULL;
+            """;
+        cmd.Parameters.AddWithValue("$patient_id", _canonicalPatientId);
+        cmd.Parameters.AddWithValue("$from_utc", SqliteValueCodec.FormatUtc(fromUtc));
+        cmd.Parameters.AddWithValue("$to_utc", SqliteValueCodec.FormatUtc(toUtc));
+
+        decimal total = 0m;
+        SqliteDataReader reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+        await using (reader.ConfigureAwait(false))
+        {
+            while (await reader.ReadAsync(ct).ConfigureAwait(false))
+            {
+                int reps = reader.GetInt32(0);
+                decimal load = SqliteValueCodec.ReadDecimalFromReal(reader, 1);
+                bool unilateral = reader.GetInt64(2) == 1L;
+                total += reps * load * (unilateral ? 2m : 1m);
+            }
+        }
+
+        return Math.Round(total, 2, MidpointRounding.AwayFromZero);
     }
 
     internal static LabObservationRecord MapLabObservation(SqliteDataReader reader) =>

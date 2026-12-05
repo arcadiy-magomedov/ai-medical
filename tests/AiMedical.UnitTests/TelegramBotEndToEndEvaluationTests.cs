@@ -29,6 +29,7 @@ using static AiMedical.UnitTests.TestDoubles;
 
 namespace AiMedical.UnitTests;
 
+[Collection("NonParallelPollingTiming")]
 [Trait("Tier", "ClinicalEval")]
 public sealed class TelegramBotEndToEndEvaluationTests : IDisposable
 {
@@ -132,7 +133,7 @@ public sealed class TelegramBotEndToEndEvaluationTests : IDisposable
         // Idempotent repeated /trainer start and /topics create ZERO duplicate Forum Topics
         await graph.Dispatcher.DispatchUpdateAsync(new BotInboundUpdate(9, 7001L, true, 7001L, 0, "/trainer start"), TestContext.Current.CancellationToken).ConfigureAwait(true);
         await graph.Dispatcher.DispatchUpdateAsync(new BotInboundUpdate(10, 7001L, true, 7001L, 0, "/topics"), TestContext.Current.CancellationToken).ConfigureAwait(true);
-        Assert.Equal(3, graph.Transport.CreatedForumTopics.Count);
+        Assert.Equal(4, graph.Transport.CreatedForumTopics.Count);
 
         // Sending a message or file in an unmapped positive Forum Topic (#999) never silently falls back or downloads files
         graph.Transport.RegisterDownloadableFile("unmapped-topic-pdf", new byte[] { 0x25, 0x50, 0x44, 0x46 });
@@ -186,20 +187,23 @@ public sealed class TelegramBotEndToEndEvaluationTests : IDisposable
 
         await graph.Dispatcher.DispatchUpdateAsync(new BotInboundUpdate(1, 7301L, true, 7301L, 0, "/start"), TestContext.Current.CancellationToken).ConfigureAwait(true);
 
-        Assert.Equal(2, graph.Transport.CreatedForumTopics.Count);
+        Assert.Equal(3, graph.Transport.CreatedForumTopics.Count);
         Assert.Equal("General Physician — Alex Legacy", graph.Transport.CreatedForumTopics[0].Title);
         Assert.Equal("Personal Trainer — Alex Legacy", graph.Transport.CreatedForumTopics[1].Title);
+        Assert.Equal("Nutritionist — Alex Legacy", graph.Transport.CreatedForumTopics[2].Title);
 
         int generalistThreadId = graph.Transport.CreatedForumTopics[0].ThreadId;
         int trainerThreadId = graph.Transport.CreatedForumTopics[1].ThreadId;
+        int nutritionistThreadId = graph.Transport.CreatedForumTopics[2].ThreadId;
         Assert.Null(await graph.ControlRepo.ResolveActiveTopicRouteAsync(7301L, 0, TestContext.Current.CancellationToken).ConfigureAwait(true));
         Assert.Equal(TopicPurpose.Clinical, (await graph.ControlRepo.ResolveActiveTopicRouteAsync(7301L, generalistThreadId, TestContext.Current.CancellationToken).ConfigureAwait(true))?.TopicPurpose);
         Assert.Equal(TopicPurpose.PersonalTrainer, (await graph.ControlRepo.ResolveActiveTopicRouteAsync(7301L, trainerThreadId, TestContext.Current.CancellationToken).ConfigureAwait(true))?.TopicPurpose);
+        Assert.Equal(TopicPurpose.Nutritionist, (await graph.ControlRepo.ResolveActiveTopicRouteAsync(7301L, nutritionistThreadId, TestContext.Current.CancellationToken).ConfigureAwait(true))?.TopicPurpose);
 
         // Idempotent second /start and /topics create zero duplicate Forum Topics
         await graph.Dispatcher.DispatchUpdateAsync(new BotInboundUpdate(2, 7301L, true, 7301L, 0, "/start"), TestContext.Current.CancellationToken).ConfigureAwait(true);
         await graph.Dispatcher.DispatchUpdateAsync(new BotInboundUpdate(3, 7301L, true, 7301L, generalistThreadId, "/topics"), TestContext.Current.CancellationToken).ConfigureAwait(true);
-        Assert.Equal(2, graph.Transport.CreatedForumTopics.Count);
+        Assert.Equal(3, graph.Transport.CreatedForumTopics.Count);
         EmojiToneGuard.AssertAllTransportOutputsEmojiFree(graph.Transport);
     }
 
@@ -262,28 +266,32 @@ public sealed class TelegramBotEndToEndEvaluationTests : IDisposable
 
         await graph.Dispatcher.DispatchUpdateAsync(new BotInboundUpdate(1, 7001L, true, 7001L, 0, $"/start {invite.PlaintextToken}", MessageId: 50)).ConfigureAwait(false);
 
-        Assert.Equal(2, graph.Transport.CreatedForumTopics.Count);
+        Assert.Equal(3, graph.Transport.CreatedForumTopics.Count);
         (long _, int selfClinicalThreadId, string generalistTitle) = graph.Transport.CreatedForumTopics[0];
         (long _, int trainerThreadId, string trainerTitle) = graph.Transport.CreatedForumTopics[1];
+        (long _, int nutritionistThreadId, string nutritionistTitle) = graph.Transport.CreatedForumTopics[2];
         Assert.Equal("General Physician — Jan Novák", generalistTitle);
         Assert.Equal("Personal Trainer — Jan Novák", trainerTitle);
+        Assert.Equal("Nutritionist — Jan Novák", nutritionistTitle);
 
         Assert.Null(await graph.ControlRepo.ResolveActiveTopicRouteAsync(7001L, 0, CancellationToken.None).ConfigureAwait(false));
         TopicPatientRouteRecord selfRoute = (await graph.ControlRepo.ResolveActiveTopicRouteAsync(7001L, selfClinicalThreadId, CancellationToken.None).ConfigureAwait(false))!;
         Assert.Equal(TopicPurpose.Clinical, selfRoute.TopicPurpose);
         TopicPatientRouteRecord trainerRoute = (await graph.ControlRepo.ResolveActiveTopicRouteAsync(7001L, trainerThreadId, CancellationToken.None).ConfigureAwait(false))!;
         Assert.Equal(TopicPurpose.PersonalTrainer, trainerRoute.TopicPurpose);
+        TopicPatientRouteRecord nutritionistRoute = (await graph.ControlRepo.ResolveActiveTopicRouteAsync(7001L, nutritionistThreadId, CancellationToken.None).ConfigureAwait(false))!;
+        Assert.Equal(TopicPurpose.Nutritionist, nutritionistRoute.TopicPurpose);
 
         await graph.Dispatcher.DispatchUpdateAsync(new BotInboundUpdate(4, 7001L, true, 7001L, selfClinicalThreadId, "/dependant add")).ConfigureAwait(false);
         await graph.Dispatcher.DispatchUpdateAsync(new BotInboundUpdate(5, 7001L, true, 7001L, selfClinicalThreadId, "Eva Nováková")).ConfigureAwait(false);
         await graph.Dispatcher.DispatchUpdateAsync(new BotInboundUpdate(6, 7001L, true, 7001L, selfClinicalThreadId, "2019-08-20")).ConfigureAwait(false);
         await graph.Dispatcher.DispatchUpdateAsync(new BotInboundUpdate(7, 7001L, true, 7001L, selfClinicalThreadId, CallbackQueryId: "cb-eva-sex", CallbackData: "dep:sex:f")).ConfigureAwait(false);
 
-        (long _, int evaThreadId, string evaTitle) = graph.Transport.CreatedForumTopics[2];
+        (long _, int evaThreadId, string evaTitle) = graph.Transport.CreatedForumTopics[3];
         Assert.Equal("Eva Nováková (Pediatrics)", evaTitle);
 
         await graph.Dispatcher.DispatchUpdateAsync(new BotInboundUpdate(8, 7001L, true, 7001L, selfClinicalThreadId, "/trainer start")).ConfigureAwait(false);
-        Assert.Equal(3, graph.Transport.CreatedForumTopics.Count);
+        Assert.Equal(4, graph.Transport.CreatedForumTopics.Count);
         return (userId, selfRoute.PatientId, selfClinicalThreadId, evaThreadId, trainerThreadId);
     }
 
@@ -420,7 +428,7 @@ public sealed class TelegramBotEndToEndEvaluationTests : IDisposable
         int trainerThreadId)
     {
         await graph.Dispatcher.DispatchUpdateAsync(new BotInboundUpdate(30, 7001L, true, 7001L, selfClinicalThreadId, "/trainer start")).ConfigureAwait(false);
-        Assert.Equal(2, graph.Transport.CreatedForumTopics.Count);
+        Assert.Equal(3, graph.Transport.CreatedForumTopics.Count);
 
         await CompleteInteractiveTrainerGoalWizardAsync(graph, trainerThreadId).ConfigureAwait(false);
 
@@ -999,9 +1007,10 @@ public sealed class TelegramBotEndToEndEvaluationTests : IDisposable
         Assert.Equal(AccountStatus.Active, activated.Status);
         Assert.Contains((7601L, 50), graph.Transport.DeletedMessages);
 
-        Assert.Equal(2, graph.Transport.CreatedForumTopics.Count);
+        Assert.Equal(3, graph.Transport.CreatedForumTopics.Count);
         Assert.Equal("General Physician — Martin Svoboda", graph.Transport.CreatedForumTopics[0].Title);
         Assert.Equal("Personal Trainer — Martin Svoboda", graph.Transport.CreatedForumTopics[1].Title);
+        Assert.Equal("Nutritionist — Martin Svoboda", graph.Transport.CreatedForumTopics[2].Title);
 
         PatientProfile selfProfile = Assert.Single(await graph.VaultRepo.ListHouseholdPatientsAsync(userId, includeArchived: false, CancellationToken.None).ConfigureAwait(false));
         Assert.False(selfProfile.IsDemographicsConfirmed);
@@ -1072,6 +1081,7 @@ public sealed class TelegramBotEndToEndEvaluationTests : IDisposable
         Assert.Equal(AccountStatus.Active, afterTurn?.Status);
         Assert.Contains(graph.Transport.CreatedForumTopics, static t => t.ChatId == 7602L && string.Equals(t.Title, "General Physician — Klara Dvorakova", StringComparison.Ordinal));
         Assert.Contains(graph.Transport.CreatedForumTopics, static t => t.ChatId == 7602L && string.Equals(t.Title, "Personal Trainer — Klara Dvorakova", StringComparison.Ordinal));
+        Assert.Contains(graph.Transport.CreatedForumTopics, static t => t.ChatId == 7602L && string.Equals(t.Title, "Nutritionist — Klara Dvorakova", StringComparison.Ordinal));
 
         SentBotTextRecord klaraReply = graph.Transport.SentTexts.Last(static m => m.ChatId == 7602L && m.MessageThreadId == 0);
         Assert.Contains("Informational notice (non-SaMD)", klaraReply.Text, StringComparison.Ordinal);
@@ -1451,17 +1461,21 @@ public sealed class TelegramBotEndToEndEvaluationTests : IDisposable
 
         await graph.Dispatcher.DispatchUpdateAsync(new BotInboundUpdate(1, 7901L, true, 7901L, 0, $"/start {invite.PlaintextToken}")).ConfigureAwait(false);
 
+        Assert.Equal(3, graph.Transport.CreatedForumTopics.Count);
         Assert.Contains(graph.Transport.CreatedForumTopicColors, static c => c.IconColor == SpecialistPersonaRegistry.BlueTopicColor);
         Assert.Contains(graph.Transport.CreatedForumTopicColors, static c => c.IconColor == SpecialistPersonaRegistry.GreenTopicColor);
+        Assert.Contains(graph.Transport.CreatedForumTopicColors, static c => c.IconColor == SpecialistPersonaRegistry.AmberTopicColor);
         SentBotTextRecord hubCard = graph.Transport.SentRichMessages[^1];
+        Assert.DoesNotContain("available to add", hubCard.Text, StringComparison.OrdinalIgnoreCase);
         BotInlineButton[] hubButtons = hubCard.InlineKeyboard!.SelectMany(static r => r).ToArray();
         Assert.Contains(hubButtons, static b => b.IsUrlButton && b.Url!.Contains($"https://t.me/{TestConstants.DefaultBotUsername}/", StringComparison.Ordinal));
-        Assert.Contains(hubButtons, static b => string.Equals(b.CallbackData, "topic:add:NUTRITIONIST", StringComparison.Ordinal));
-        Assert.Contains(hubButtons, static b => string.Equals(b.CallbackData, "topic:add:DIABETOLOGIST", StringComparison.Ordinal));
+        Assert.DoesNotContain(hubButtons, static b => b.CallbackData.StartsWith("topic:add:", StringComparison.Ordinal));
 
-        await graph.Dispatcher.DispatchUpdateAsync(new BotInboundUpdate(2, 7901L, true, 7901L, 0, CallbackQueryId: "cb-add-nutri", CallbackData: "topic:add:NUTRITIONIST")).ConfigureAwait(false);
-        await graph.Dispatcher.DispatchUpdateAsync(new BotInboundUpdate(3, 7901L, true, 7901L, 0, CallbackQueryId: "cb-add-diab", CallbackData: "topic:add:DIABETOLOGIST")).ConfigureAwait(false);
+        int gpThreadId = graph.Transport.CreatedForumTopics[0].ThreadId;
+        await graph.Dispatcher.DispatchUpdateAsync(
+            new BotInboundUpdate(2, 7901L, true, 7901L, gpThreadId, "Please connect me with a diabetologist to review my glucose profile")).ConfigureAwait(false);
         Assert.Equal(4, graph.Transport.CreatedForumTopics.Count);
+        Assert.Equal("Diabetologist — Elena Novak", graph.Transport.CreatedForumTopics[3].Title);
         return graph.Transport.CreatedForumTopics[3].ThreadId;
     }
 

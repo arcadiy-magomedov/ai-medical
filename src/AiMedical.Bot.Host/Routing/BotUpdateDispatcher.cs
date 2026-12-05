@@ -614,8 +614,23 @@ internal sealed partial class BotUpdateDispatcher : IBotUpdateDispatcher, IDispo
             return true;
         }
 
-        return await TryHandleNaturalTrainingRequestAsync(update, senderUserId, account, patient, locale, text, nowUtc, ct)
-            .ConfigureAwait(false);
+        if (route.TopicPurpose == TopicPurpose.Clinical && update.DocumentAttachment is null)
+        {
+            if (await TryHandleNaturalDirectSpecialistRequestAsync(update, senderUserId, account, patient, locale, text, nowUtc, ct).ConfigureAwait(false))
+            {
+                return true;
+            }
+
+            if (await TryHandleNaturalNutritionRequestAsync(update, senderUserId, account, patient, locale, text, nowUtc, ct).ConfigureAwait(false))
+            {
+                return true;
+            }
+
+            return await TryHandleNaturalTrainingRequestAsync(update, senderUserId, account, patient, locale, text, nowUtc, ct)
+                .ConfigureAwait(false);
+        }
+
+        return false;
     }
 
     private async Task<bool> TryRefuseTrainerTopicUploadAsync(

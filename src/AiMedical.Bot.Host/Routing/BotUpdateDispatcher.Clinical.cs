@@ -244,9 +244,53 @@ internal sealed partial class BotUpdateDispatcher
             .ConfigureAwait(false);
 
         PatientProfile latestPatient = await clinicalScope.GetPatientProfileAsync(turnCt).ConfigureAwait(false);
+        await DeliverClinicalTurnAndReferralsAsync(
+            chatId,
+            threadId,
+            senderUserId,
+            userId,
+            claimedJob,
+            activePersona,
+            latestPatient,
+            turnResult,
+            consultationHub.CompletedConsultations,
+            detectedLocale,
+            draft,
+            turnCt).ConfigureAwait(false);
+    }
+
+    [SuppressMessage("Major Code Smell", "S107:Methods should not have too many parameters", Justification = "Formats verified clinical card, commits outbox, and dispatches installed specialist referral turns.")]
+    private async Task DeliverClinicalTurnAndReferralsAsync(
+        long chatId,
+        int threadId,
+        long senderUserId,
+        Guid userId,
+        BackgroundJobRecord claimedJob,
+        SpecialistPersonaKind activePersona,
+        PatientProfile latestPatient,
+        ClinicalTurnResultDto turnResult,
+        IReadOnlyList<SpecialistConsultationRecord> consultations,
+        string detectedLocale,
+        DraftStreamSession draft,
+        CancellationToken turnCt)
+    {
         ExactClinicalAge latestAge = latestPatient.GetCurrentAge(_timeProvider);
+        bool canRouteForumTopics = _activeTransportOverride.Value is null;
+        (Dictionary<string, int> routedThreads, List<(SpecialistPersonaDescriptor Descriptor, int ThreadId, TopicPatientRouteRecord Route, SpecialistReferralDto Referral)> pendingInstalledReferrals) =
+            await PrepareSpecialistReferralsPreDeliveryAsync(
+                activePersona,
+                turnResult.Advice.SpecialistReferrals,
+                chatId,
+                threadId,
+                senderUserId,
+                userId,
+                latestPatient,
+                detectedLocale,
+                canRouteForumTopics,
+                turnCt).ConfigureAwait(false);
+
         string formattedMarkdown = RichMessageFormatter.FormatClinicalTurnMarkdown(
-            activePersona, latestPatient, latestAge, turnResult, consultationHub.CompletedConsultations, detectedLocale);
+            activePersona, latestPatient, latestAge, turnResult, consultations, detectedLocale, routedThreads);
 
         string[] chartLoincCodes = turnResult.Advice.RequestedCharts?
             .Select(static c => c.LoincCode?.Value)
@@ -260,6 +304,18 @@ internal sealed partial class BotUpdateDispatcher
             new DurableOutboxPayload(formattedMarkdown, chartLoincCodes),
             draft,
             turnCt).ConfigureAwait(false);
+
+        if (pendingInstalledReferrals.Count > 0)
+        {
+            await ExecuteInstalledSpecialistReferralTurnsAsync(
+                chatId,
+                senderUserId,
+                userId,
+                latestPatient,
+                detectedLocale,
+                pendingInstalledReferrals,
+                turnCt).ConfigureAwait(false);
+        }
     }
 
     [SuppressMessage("Major Code Smell", "S107:Methods should not have too many parameters", Justification = "Internal upload pipeline binding verified account, patient, scope, and timestamp.")]

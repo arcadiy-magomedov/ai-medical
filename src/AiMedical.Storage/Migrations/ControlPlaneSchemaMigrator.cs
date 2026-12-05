@@ -14,11 +14,12 @@ public static class ControlPlaneSchemaMigrator
     /// <summary>
     /// Current control-plane schema migration version.
     /// </summary>
-    public const int CurrentVersion = 3;
+    public const int CurrentVersion = 4;
 
     private const string MigrationNameV1 = "0001_control_plane_strict_baseline";
     private const string MigrationNameV2 = "0002_managed_specialist_bots";
     private const string MigrationNameV3 = "0003_inbound_update_inbox";
+    private const string MigrationNameV4 = "0004_specialist_referral_audit_events";
 
     private const string BootstrapSchemaMigrationsSql = """
         CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -317,6 +318,85 @@ public static class ControlPlaneSchemaMigrator
             WHERE relay_status = 'accepted_pending_dispatch';
         """;
 
+    private const string MigrationV4Sql = """
+        DROP TRIGGER IF EXISTS trg_security_audit_no_update;
+        DROP TRIGGER IF EXISTS trg_security_audit_no_delete;
+        DROP TABLE IF EXISTS security_audit_events_v4;
+
+        CREATE TABLE security_audit_events_v4 (
+            event_id          INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+            occurred_at_utc   TEXT    NOT NULL,
+            event_type        TEXT    NOT NULL
+                              CHECK (event_type IN (
+                                  'account_provisioned',
+                                  'account_status_changed',
+                                  'onboarding_completed',
+                                  'invite_issued',
+                                  'invite_redeemed',
+                                  'invite_revoked',
+                                  'invite_revoked_leaked_in_group',
+                                  'invite_rejected',
+                                  'unauthorized_update_dropped',
+                                  'unmapped_topic_blocked',
+                                  'topic_route_bound',
+                                  'topic_route_archived',
+                                  'pdf_identity_verified',
+                                  'pdf_identity_quarantined',
+                                  'pdf_identity_rerouted',
+                                  'pdf_identity_confirmed_alias',
+                                  'pdf_identity_discarded',
+                                  'document_deleted',
+                                  'vault_exported',
+                                  'vault_integrity_error',
+                                  'specialist_referral_routed',
+                                  'uninstalled_specialist_referral_requested'
+                              )),
+            outcome           TEXT    NOT NULL
+                              CHECK (outcome IN ('allowed', 'denied', 'quarantined', 'error')),
+            actor_kind        TEXT    NOT NULL
+                              CHECK (actor_kind IN ('cli_admin', 'telegram_user', 'system_guard')),
+            user_id           TEXT,
+            telegram_user_id  INTEGER,
+            telegram_chat_id  INTEGER,
+            message_thread_id INTEGER,
+            patient_id        TEXT,
+            details_json      TEXT    NOT NULL DEFAULT '{}'
+                              CHECK (json_valid(details_json) AND json_type(details_json) = 'object'),
+            FOREIGN KEY (user_id) REFERENCES accounts(user_id) ON DELETE SET NULL
+        ) STRICT;
+
+        INSERT INTO security_audit_events_v4 (
+            event_id, occurred_at_utc, event_type, outcome, actor_kind,
+            user_id, telegram_user_id, telegram_chat_id, message_thread_id, patient_id, details_json
+        )
+        SELECT
+            event_id, occurred_at_utc, event_type, outcome, actor_kind,
+            user_id, telegram_user_id, telegram_chat_id, message_thread_id, patient_id, details_json
+        FROM security_audit_events;
+
+        DROP TABLE security_audit_events;
+        ALTER TABLE security_audit_events_v4 RENAME TO security_audit_events;
+
+        CREATE INDEX IF NOT EXISTS ix_security_audit_events_time
+            ON security_audit_events(occurred_at_utc DESC);
+
+        CREATE INDEX IF NOT EXISTS ix_security_audit_events_user_time
+            ON security_audit_events(user_id, occurred_at_utc DESC)
+            WHERE user_id IS NOT NULL;
+
+        CREATE TRIGGER IF NOT EXISTS trg_security_audit_no_update
+        BEFORE UPDATE ON security_audit_events
+        BEGIN
+            SELECT RAISE(ABORT, 'security_audit_events is append-only; UPDATE is prohibited.');
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS trg_security_audit_no_delete
+        BEFORE DELETE ON security_audit_events
+        BEGIN
+            SELECT RAISE(ABORT, 'security_audit_events is append-only; DELETE is prohibited.');
+        END;
+        """;
+
     /// <summary>
     /// Opens <c>{DataRoot}/control.db</c> via <paramref name="connectionFactory"/> and applies all pending <c>STRICT</c> schema migrations idempotently.
     /// </summary>
@@ -363,6 +443,7 @@ public static class ControlPlaneSchemaMigrator
         await ApplyMigrationIfNeededAsync(connection, 1, MigrationNameV1, timeProvider, ct).ConfigureAwait(false);
         await ApplyMigrationIfNeededAsync(connection, 2, MigrationNameV2, timeProvider, ct).ConfigureAwait(false);
         await ApplyMigrationIfNeededAsync(connection, 3, MigrationNameV3, timeProvider, ct).ConfigureAwait(false);
+        await ApplyMigrationIfNeededAsync(connection, 4, MigrationNameV4, timeProvider, ct).ConfigureAwait(false);
     }
 
     private static async Task ApplyMigrationIfNeededAsync(
@@ -394,9 +475,13 @@ public static class ControlPlaneSchemaMigrator
                 {
                     ddlCmd.CommandText = MigrationV2Sql;
                 }
-                else
+                else if (version == 3)
                 {
                     ddlCmd.CommandText = MigrationV3Sql;
+                }
+                else
+                {
+                    ddlCmd.CommandText = MigrationV4Sql;
                 }
 
                 await ddlCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
@@ -426,6 +511,7 @@ public static class ControlPlaneSchemaMigrator
             1 => MigrationV1Sql,
             2 => MigrationV2Sql,
             3 => MigrationV3Sql,
+            4 => MigrationV4Sql,
             _ => throw new ArgumentOutOfRangeException(nameof(version), version, "Unsupported control-plane migration version."),
         };
 

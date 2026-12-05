@@ -32,8 +32,80 @@ public sealed class ClinicalTurnLedger
     private readonly ConcurrentDictionary<Guid, SymptomEpisodeRecord> _symptoms = new();
     private readonly ConcurrentBag<LabInterferenceAlert> _interferenceAlerts = [];
     private readonly ConcurrentBag<PanicThresholdEvaluation> _panicEvaluations = [];
+    private readonly ConcurrentQueue<SpecialistReferralDto> _referrals = new();
     private PatientProfile? _latestPatientProfile;
     private StewardClinicalPassportDto? _stewardPassport;
+    private string? _specialtyDossierSummary;
+    private string? _activeCopilotSessionId;
+
+    /// <summary>
+    /// Gets the active purpose-isolated <c>CopilotSessionId</c> bound for this turn, if recorded (<c>SPEC-14</c>).
+    /// </summary>
+    public string? ActiveCopilotSessionId
+    {
+        get
+        {
+            lock (_profileLock)
+            {
+                return _activeCopilotSessionId;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Gets the deterministic specialty-curated clinical dossier hydrated for the active specialist persona (<c>SPEC-14</c>).
+    /// </summary>
+    public string? SpecialtyDossierSummary
+    {
+        get
+        {
+            lock (_profileLock)
+            {
+                return _specialtyDossierSummary;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Gets structured <see cref="SpecialistReferralDto"/> items emitted via <c>refer_to_specialist</c> during the turn (<c>SPEC-14</c>).
+    /// </summary>
+    public IReadOnlyList<SpecialistReferralDto> RecordedReferrals => _referrals.ToArray();
+
+    /// <summary>
+    /// Records the active purpose-isolated <c>CopilotSessionId</c> bound for this turn.
+    /// </summary>
+    /// <param name="copilotSessionId">Active purpose-isolated session identifier.</param>
+    public void RecordActiveCopilotSessionId(string copilotSessionId)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(copilotSessionId);
+        lock (_profileLock)
+        {
+            _activeCopilotSessionId = copilotSessionId;
+        }
+    }
+
+    /// <summary>
+    /// Records the specialty-curated clinical dossier text for the active persona.
+    /// </summary>
+    /// <param name="dossier">PII-scrubbed specialty dossier summary.</param>
+    public void RecordSpecialtyDossier(string dossier)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(dossier);
+        lock (_profileLock)
+        {
+            _specialtyDossierSummary = dossier;
+        }
+    }
+
+    /// <summary>
+    /// Records a structured <see cref="SpecialistReferralDto"/> emitted during a General Physician turn.
+    /// </summary>
+    /// <param name="referral">Structured referral payload.</param>
+    public void RecordReferral(SpecialistReferralDto referral)
+    {
+        ArgumentNullException.ThrowIfNull(referral);
+        _referrals.Enqueue(referral);
+    }
 
     /// <summary>
     /// Gets the verified <c>Steward 2.0</c> clinical passport hydrated for the turn, if any.

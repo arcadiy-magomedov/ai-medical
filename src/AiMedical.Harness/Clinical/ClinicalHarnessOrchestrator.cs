@@ -138,8 +138,9 @@ public sealed partial class ClinicalHarnessOrchestrator : IClinicalHarnessOrches
 
         var ledger = new ClinicalTurnLedger();
         (ClinicalDataDomainAvailability dataAvailability, StewardClinicalPassportDto stewardPassport) =
-            await HydrateDeterministicTurnBaselineAsync(scope, profile, docs, currentAge, nowUtc, ledger, _piiScrubber, knownNames, ct).ConfigureAwait(false);
-        await EnsureSessionBindingCurrentAsync(scope, currentAge, detectedLocale, nowUtc, ct).ConfigureAwait(false);
+            await HydrateDeterministicTurnBaselineAsync(scope, activePersona, profile, docs, currentAge, nowUtc, userMessage, ledger, _piiScrubber, knownNames, ct).ConfigureAwait(false);
+        CopilotSessionBinding sessionBinding = await EnsureSessionBindingCurrentAsync(scope, activePersona, currentAge, detectedLocale, nowUtc, ct).ConfigureAwait(false);
+        ledger.RecordActiveCopilotSessionId(sessionBinding.CopilotSessionId);
 
         ClinicalRedFlagDetectionResult redFlags = ClinicalRedFlagDetector.Detect(
             userMessage, currentAge, ledger.ObservationsById.Values.ToList(), profile.DateOfBirth);
@@ -215,9 +216,10 @@ public sealed partial class ClinicalHarnessOrchestrator : IClinicalHarnessOrches
         currentAge = activeProfile.GetCurrentAge(_timeProvider);
 
         await ReportClinicalStageAsync(ctx.ProgressSink, detectedLocale, ctx.ActivePersona, "synthesis", ct).ConfigureAwait(false);
-        GroundedClinicalAdviceDto candidate = SanitizeClinicalAdviceEmojis(await RunSynthesisStageAsync(
+        GroundedClinicalAdviceDto rawCandidate = await RunSynthesisStageAsync(
             ctx, activeProfile, currentAge, detectedLocale, enrichedPrompt, redFlags, labReport, opinions, revisionDirectives: null, ct)
-            .ConfigureAwait(false));
+            .ConfigureAwait(false);
+        GroundedClinicalAdviceDto candidate = SanitizeClinicalAdviceEmojis(MergeRecordedReferrals(rawCandidate, ctx));
 
         await ReportClinicalStageAsync(ctx.ProgressSink, detectedLocale, ctx.ActivePersona, "verify", ct).ConfigureAwait(false);
         return await VerifyWithBoundedRevisionOrFallbackAsync(
@@ -270,7 +272,7 @@ public sealed partial class ClinicalHarnessOrchestrator : IClinicalHarnessOrches
         }
 
         LogRevisionTriggered(_logger, verdict.RevisionDirectives.Count);
-        GroundedClinicalAdviceDto revised = SanitizeClinicalAdviceEmojis(await RunSynthesisStageAsync(
+        GroundedClinicalAdviceDto rawRevised = await RunSynthesisStageAsync(
             ctx,
             activeProfile,
             currentAge,
@@ -280,7 +282,8 @@ public sealed partial class ClinicalHarnessOrchestrator : IClinicalHarnessOrches
             labReport,
             opinions,
             verdict.RevisionDirectives,
-            ct).ConfigureAwait(false));
+            ct).ConfigureAwait(false);
+        GroundedClinicalAdviceDto revised = SanitizeClinicalAdviceEmojis(MergeRecordedReferrals(rawRevised, ctx));
 
         EntailmentVerdictDto revisedVerdict = await _entailmentGate
             .VerifyAsync(revised, ctx.Ledger, currentAge, detectedLocale, redFlags, enrichedPrompt, ct, ctx.KnownPatientNames)
@@ -296,12 +299,15 @@ public sealed partial class ClinicalHarnessOrchestrator : IClinicalHarnessOrches
         return new ClinicalTurnResultDto(safeFallback, revisedVerdict, redFlags, specialists, true, 1);
     }
 
+    [System.Diagnostics.CodeAnalysis.SuppressMessage("Major Code Smell", "S107:Methods should not have too many parameters", Justification = "Internal deterministic baseline & specialty dossier hydration.")]
     private static async Task<(ClinicalDataDomainAvailability Availability, StewardClinicalPassportDto Passport)> HydrateDeterministicTurnBaselineAsync(
         IPatientClinicalScope scope,
+        SpecialistPersonaKind activePersona,
         PatientProfile profile,
         IReadOnlyList<ClinicalDocumentRecord> docs,
         ExactClinicalAge currentAge,
         DateTimeOffset nowUtc,
+        string rawUserMessage,
         ClinicalTurnLedger ledger,
         LlmPromptPiiScrubber piiScrubber,
         IReadOnlySet<string> knownNames,
@@ -309,12 +315,20 @@ public sealed partial class ClinicalHarnessOrchestrator : IClinicalHarnessOrches
     {
         ledger.RecordPatientProfile(profile);
 
-        IReadOnlyList<LabObservationRecord> labs = await scope.GetLabObservationsAsync(null, null, null, 100, ct).ConfigureAwait(false);
-        IReadOnlyList<MedicationRegimenRecord> meds = await scope.GetMedicationsAsync(false, nowUtc, ct).ConfigureAwait(false);
-        IReadOnlyList<AnthropometricEntry> anthro = await scope.GetAnthropometricsAsync(null, null, 20, ct).ConfigureAwait(false);
-        IReadOnlyList<SymptomEpisodeRecord> symptoms = await scope.GetSymptomEpisodesAsync(true, 20, ct).ConfigureAwait(false);
-        IReadOnlyList<ActiveSeriesObservationRecord> v3Series = await scope.QueryActiveSeriesObservationsAsync(null, null, null, 5, ct).ConfigureAwait(false);
-        IReadOnlyList<TimelineEventRecord> v3Events = await scope.QueryTimelineEventsAsync(null, null, null, 5, ct).ConfigureAwait(false);
+        Task<IReadOnlyList<LabObservationRecord>> labsTask = scope.GetLabObservationsAsync(null, null, null, 100, ct);
+        Task<IReadOnlyList<MedicationRegimenRecord>> medsTask = scope.GetMedicationsAsync(false, nowUtc, ct);
+        Task<IReadOnlyList<AnthropometricEntry>> anthroTask = scope.GetAnthropometricsAsync(null, null, 20, ct);
+        Task<IReadOnlyList<SymptomEpisodeRecord>> symptomsTask = scope.GetSymptomEpisodesAsync(true, 20, ct);
+        Task<IReadOnlyList<ActiveSeriesObservationRecord>> v3SeriesTask = scope.QueryActiveSeriesObservationsAsync(null, null, null, 5, ct);
+        Task<IReadOnlyList<TimelineEventRecord>> v3EventsTask = scope.QueryTimelineEventsAsync(null, null, null, 5, ct);
+        await Task.WhenAll(labsTask, medsTask, anthroTask, symptomsTask, v3SeriesTask, v3EventsTask).ConfigureAwait(false);
+
+        IReadOnlyList<LabObservationRecord> labs = await labsTask.ConfigureAwait(false);
+        IReadOnlyList<MedicationRegimenRecord> meds = await medsTask.ConfigureAwait(false);
+        IReadOnlyList<AnthropometricEntry> anthro = await anthroTask.ConfigureAwait(false);
+        IReadOnlyList<SymptomEpisodeRecord> symptoms = await symptomsTask.ConfigureAwait(false);
+        IReadOnlyList<ActiveSeriesObservationRecord> v3Series = await v3SeriesTask.ConfigureAwait(false);
+        IReadOnlyList<TimelineEventRecord> v3Events = await v3EventsTask.ConfigureAwait(false);
 
         ledger.RecordObservations(labs);
         ledger.RecordDocuments(docs.Take(10));
@@ -323,6 +337,11 @@ public sealed partial class ClinicalHarnessOrchestrator : IClinicalHarnessOrches
         ledger.RecordSymptoms(symptoms);
 
         PrecomputeBaselineCalculations(profile, currentAge, labs, meds, anthro, ledger, piiScrubber, knownNames);
+        string specialtyDossier = await SpecialtyClinicalDossierBuilder
+            .HydrateAndBuildAsync(scope, activePersona, profile, currentAge, labs, meds, anthro, nowUtc, rawUserMessage, ledger, piiScrubber, knownNames, ct)
+            .ConfigureAwait(false);
+        ledger.RecordSpecialtyDossier(specialtyDossier);
+
         StewardClinicalPassportDto passport = await StewardPassportCompiler
             .GetOrCompileCurrentPassportAsync(scope, profile, piiScrubber, nowUtc, ct)
             .ConfigureAwait(false);
@@ -419,22 +438,35 @@ public sealed partial class ClinicalHarnessOrchestrator : IClinicalHarnessOrches
         }
     }
 
-    private static async Task EnsureSessionBindingCurrentAsync(
+    private static async Task<CopilotSessionBinding> EnsureSessionBindingCurrentAsync(
         IPatientClinicalScope scope,
+        SpecialistPersonaKind activePersona,
         ExactClinicalAge currentAge,
         string detectedLocale,
         DateTimeOffset nowUtc,
         CancellationToken ct)
     {
-        CopilotSessionBinding? existing = await scope.GetActiveCopilotSessionAsync(ct).ConfigureAwait(false);
-        if (existing is null || existing.ClinicalModeSnapshot != currentAge.Mode)
+        (TopicPurpose sessionPurpose, string sessionPrefix) = MapPersonaToSessionPurpose(activePersona);
+        CopilotSessionBinding? existing = await scope.GetActiveCopilotSessionAsync(sessionPurpose, ct).ConfigureAwait(false);
+        if (existing is not null && existing.ClinicalModeSnapshot == currentAge.Mode)
         {
-            string rotatedId = $"clinical-{UuidV7.FormatCanonical(UuidV7.NewUuidV7(nowUtc))}";
-            _ = await scope
-                .UpsertCopilotSessionAsync(rotatedId, currentAge.Mode, detectedLocale, nowUtc, ct)
-                .ConfigureAwait(false);
+            return existing;
         }
+
+        string rotatedId = $"{sessionPrefix}-{UuidV7.FormatCanonical(UuidV7.NewUuidV7(nowUtc))}";
+        return await scope
+            .UpsertCopilotSessionAsync(sessionPurpose, rotatedId, currentAge.Mode, detectedLocale, nowUtc, ct)
+            .ConfigureAwait(false);
     }
+
+    private static (TopicPurpose Purpose, string SessionPrefix) MapPersonaToSessionPurpose(SpecialistPersonaKind persona) =>
+        persona switch
+        {
+            SpecialistPersonaKind.Nutritionist => (TopicPurpose.Nutritionist, "nutritionist"),
+            SpecialistPersonaKind.Diabetologist => (TopicPurpose.Diabetologist, "diabetologist"),
+            SpecialistPersonaKind.PersonalTrainer => (TopicPurpose.PersonalTrainer, "trainer"),
+            _ => (TopicPurpose.Clinical, "clinical"),
+        };
 
     private static void RegisterRedFlagProvenance(ClinicalRedFlagDetectionResult redFlags, ClinicalTurnLedger ledger)
     {
@@ -573,6 +605,12 @@ public sealed partial class ClinicalHarnessOrchestrator : IClinicalHarnessOrches
             list.Add(ClinicalSpecialistKind.Pediatrics);
         }
 
+        if (activePersona == SpecialistPersonaKind.Nutritionist
+            && !list.Contains(ClinicalSpecialistKind.GastroenterologyHepatobiliaryNutrition))
+        {
+            list.Add(ClinicalSpecialistKind.GastroenterologyHepatobiliaryNutrition);
+        }
+
         if (activePersona is SpecialistPersonaKind.Diabetologist or SpecialistPersonaKind.Nutritionist
             && !list.Contains(ClinicalSpecialistKind.EndocrinologyMetabolic))
         {
@@ -709,11 +747,11 @@ public sealed partial class ClinicalHarnessOrchestrator : IClinicalHarnessOrches
         {
             ClinicalSpecialistKind.EndocrinologyMetabolic => (
                 AgentRoleKind.SpecialistEndocrinology,
-                "Endocrinology & Metabolic Specialist: contrast GCK/HNF1A-MODY vs T2D/T1D/LADA, evaluate ApoB/Lp(a)/Non-HDL-C, and screen TSH/fT4 for Biotin immunoassay distortion. " +
+                "Endocrinology, Diabetology & Metabolic Specialist (ADA 2026 & KDIGO 2024): contrast autoimmune T1D/LADA (GAD65/IA-2/ZnT8, paired C-peptide + glucose) vs T2D vs monogenic GCK-MODY/HNF1A-MODY vs pancreatogenic Type 3c; evaluate NGSP/IFCC HbA1c, ADAG eAG vs measured glucose discordance (iron deficiency, MCV, hemolysis, CKD), CGM AGP (TIR/TBR/CV/GMI), KDIGO G1..G5 x A1..A3 cardiorenal risk (SGLT2i/GLP-1 RA clinician discussion), ApoB/Lp(a)/Non-HDL-C, and Biotin TSH/fT4 distortion; NEVER advise stopping insulin or autonomously altering prescription doses. " +
                 SafetyDisclaimers.ProfessionalPlainTextToneRule),
             ClinicalSpecialistKind.GastroenterologyHepatobiliaryNutrition => (
                 AgentRoleKind.SpecialistGastroenterology,
-                "GI, Hepatobiliary & Nutrition Specialist: verify celiac tTG-IgA with total serum IgA, evaluate bile acid malabsorption/diarrhea, cholestatic vs hepatocellular patterns, and evidence-based nutrition. " +
+                "GI, Hepatobiliary & Clinical Nutrition Specialist (Academy NCP / ADIME): apply deterministic Mifflin-St Jeor/Cunningham/pediatric Schofield energy, KDIGO 0.8 g/kg/d non-dialysis CKD G3-G5 cap (flagging athletic/GLP-1 conflict), ISSN/GLP-1 RA/PROT-AGE protein, 14 g/1,000 kcal fiber, AHA <6% sat fat, <2,000 mg/d sodium, drug-nutrient interactions, NIH ODS/EFSA ULs, Ferritin+CRP acute-phase check, celiac pre-test gluten lock (tTG-IgA + total IgA), time-limited low-FODMAP reintroduction, and NICE CG32/malnutrition/eating-disorder safety blocks. " +
                 SafetyDisclaimers.ProfessionalPlainTextToneRule),
             ClinicalSpecialistKind.DermatologyTrichology => (
                 AgentRoleKind.SpecialistDermatology,
@@ -814,6 +852,11 @@ public sealed partial class ClinicalHarnessOrchestrator : IClinicalHarnessOrches
         }
 
         sb.AppendLine(CultureInfo.InvariantCulture, $"UserMessage: {scrubbedMessage}");
+        if (!string.IsNullOrWhiteSpace(ledger.SpecialtyDossierSummary))
+        {
+            sb.AppendLine(ledger.SpecialtyDossierSummary);
+        }
+
         if (ledger.StewardPassport is { VerifiedFacts.Count: > 0 } steward)
         {
             sb.AppendLine("StewardClinicalPassport: " + string.Join("; ", steward.VerifiedFacts.Select(static f => $"[{f.SourceRid}] {f.SummaryClause}")));
@@ -931,6 +974,16 @@ public sealed partial class ClinicalHarnessOrchestrator : IClinicalHarnessOrches
             })
             .ToList();
 
+        IReadOnlyList<SpecialistReferralDto>? cleanedReferrals = advice.SpecialistReferrals?
+            .Where(static r => !string.IsNullOrWhiteSpace(r.RequestedSpecialtyCode))
+            .Select(static r => r with
+            {
+                RequestedSpecialtyCode = SpecialistPersonaPromptCatalog.NormalizeRequestedSpecialtyCode(r.RequestedSpecialtyCode),
+                ReferralReasonLocalized = SafetyDisclaimers.StripEmojisAndDecorativeSymbols(r.ReferralReasonLocalized),
+                ClinicalHandoffSummary = SafetyDisclaimers.StripEmojisAndDecorativeSymbols(r.ClinicalHandoffSummary),
+            })
+            .ToList();
+
         return advice with
         {
             EmergencyEscalationBanner = advice.EmergencyEscalationBanner is null
@@ -940,8 +993,39 @@ public sealed partial class ClinicalHarnessOrchestrator : IClinicalHarnessOrches
             Claims = cleanedClaims,
             ClarifyingQuestions = cleanedQuestions,
             RequestedCharts = cleanedCharts,
+            SpecialistReferrals = cleanedReferrals,
             DisclaimerText = SafetyDisclaimers.StripEmojisAndDecorativeSymbols(advice.DisclaimerText),
         };
+    }
+
+    private static GroundedClinicalAdviceDto MergeRecordedReferrals(
+        GroundedClinicalAdviceDto advice,
+        ClinicalScopedToolContext ctx)
+    {
+        if (ctx.ActivePersona != SpecialistPersonaKind.GeneralPhysician)
+        {
+            return advice with { SpecialistReferrals = [] };
+        }
+
+        var merged = new List<SpecialistReferralDto>();
+        var seenCodes = new HashSet<string>(StringComparer.Ordinal);
+        foreach (SpecialistReferralDto item in (advice.SpecialistReferrals ?? []).Concat(ctx.Ledger.RecordedReferrals))
+        {
+            string code = SpecialistPersonaPromptCatalog.NormalizeRequestedSpecialtyCode(item.RequestedSpecialtyCode);
+            if (string.IsNullOrWhiteSpace(code) || string.Equals(code, "general_physician", StringComparison.Ordinal) || !seenCodes.Add(code))
+            {
+                continue;
+            }
+
+            merged.Add(item with
+            {
+                RequestedSpecialtyCode = code,
+                ReferralReasonLocalized = ctx.PiiScrubber.Scrub(item.ReferralReasonLocalized, ctx.KnownPatientNames),
+                ClinicalHandoffSummary = ctx.PiiScrubber.Scrub(item.ClinicalHandoffSummary, ctx.KnownPatientNames),
+            });
+        }
+
+        return advice with { SpecialistReferrals = merged };
     }
 
     private static string FormatObservationLedgerSummary(
