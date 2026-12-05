@@ -697,6 +697,45 @@ public sealed class StorageAndCliTests : IDisposable
         Assert.Contains("service-user.conf", launcherText, StringComparison.Ordinal);
     }
 
+    [Fact]
+    public async Task ControlPlaneRepository_UpdateAccountPreferredLanguage_PersistsValidTags_AndEnforcesBounds_Async()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string vaultDir = _workspace.CreateChildDirectory("control-preferred-lang");
+        using var keyManager = new VaultKeyManager(vaultDir);
+        var factory = new SqlCipherConnectionFactory(keyManager);
+        await ControlPlaneSchemaMigrator.MigrateAsync(factory, _workspace.Clock, ct).ConfigureAwait(true);
+
+        var repo = new SqliteControlPlaneRepository(factory);
+        DateTimeOffset t0 = _workspace.Clock.GetUtcNow();
+        Guid userId = UuidV7.NewUuidV7(t0);
+        GeneratedInviteToken invite = InviteTokenGenerator.Generate();
+        _ = await repo.CreateAccountWithInviteAsync(
+            new CreateAccountRequest(userId, UuidV7.NewUuidV7(t0), "Language User", VaultKeyManager.GenerateAccountSalt(), invite.TokenSha256, 30, "en", t0),
+            ct).ConfigureAwait(true);
+
+        foreach (string validTag in new[] { "uk", "de", "pt-BR", "zh-Hans" })
+        {
+            _workspace.Clock.Advance(TimeSpan.FromSeconds(5));
+            DateTimeOffset updatedAt = _workspace.Clock.GetUtcNow();
+            AccountRecord updated = await repo.UpdateAccountPreferredLanguageAsync(userId, validTag, updatedAt, ct).ConfigureAwait(true);
+            Assert.Equal(validTag, updated.PreferredLanguageTag);
+            Assert.Equal(updatedAt, updated.UpdatedAtUtc);
+
+            AccountRecord? reloaded = await repo.GetAccountByIdAsync(userId, ct).ConfigureAwait(true);
+            Assert.Equal(validTag, reloaded?.PreferredLanguageTag);
+        }
+
+        _ = await Assert.ThrowsAsync<ArgumentException>(() =>
+            repo.UpdateAccountPreferredLanguageAsync(userId, "   ", t0, ct)).ConfigureAwait(true);
+        _ = await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() =>
+            repo.UpdateAccountPreferredLanguageAsync(userId, "x", t0, ct)).ConfigureAwait(true);
+        _ = await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() =>
+            repo.UpdateAccountPreferredLanguageAsync(userId, "en-x-oversized-tag-123", t0, ct)).ConfigureAwait(true);
+        _ = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            repo.UpdateAccountPreferredLanguageAsync(UuidV7.NewUuidV7(t0.AddMinutes(1)), "de", t0, ct)).ConfigureAwait(true);
+    }
+
     private async Task<(Guid UserId, string InviteToken)> CreateUserViaCliJsonAsync(
         string dataRoot,
         string displayName,

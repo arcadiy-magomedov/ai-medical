@@ -6,6 +6,7 @@ using AiMedical.Domain.Clinical;
 using AiMedical.Domain.Ports;
 using AiMedical.Domain.Primitives;
 using AiMedical.Harness.Abstractions;
+using AiMedical.Harness.Observability;
 using AiMedical.Harness.Security;
 using Microsoft.Extensions.AI;
 
@@ -31,18 +32,20 @@ public static partial class ClinicalScopedToolFactory
     {
         ArgumentNullException.ThrowIfNull(context);
 
-        return role switch
+        IReadOnlyList<AIFunction> rawTools = role switch
         {
-            AgentRoleKind.ClinicalTriageRouter => [.. CreateTriageVaultReadTools(context), .. CreateDataGatedFlatQueryTools(context), CreateUpdatePatientDemographicsTool(context), CreatePresentIntakeFormTool(context)],
-            AgentRoleKind.ClinicalLabAnalyst => [.. CreateVaultReadTools(context), .. CreateDataGatedFlatQueryTools(context), .. CreateCalculatorTools(context), CreateComputeSeriesComparisonTool(context), CreateCodeExecSandboxTool(context)],
+            AgentRoleKind.ClinicalTriageRouter => [.. CreateTriageVaultReadTools(context), .. CreateDataGatedFlatQueryTools(context), .. CreateTriageSpecialtyTools(context), CreateUpdatePatientDemographicsTool(context), CreatePresentIntakeFormTool(context)],
+            AgentRoleKind.ClinicalLabAnalyst => [.. CreateVaultReadTools(context), .. CreateDataGatedFlatQueryTools(context), .. CreateCalculatorTools(context), .. CreateDomainSpecialtyCalculatorTools(context), CreateComputeSeriesComparisonTool(context), CreateCodeExecSandboxTool(context)],
             AgentRoleKind.SpecialistEndocrinology
                 or AgentRoleKind.SpecialistGastroenterology
                 or AgentRoleKind.SpecialistDermatology
                 or AgentRoleKind.SpecialistPediatrics =>
-                [.. CreateVaultReadTools(context), .. CreateDataGatedFlatQueryTools(context), .. CreateCalculatorTools(context), CreateComputeSeriesComparisonTool(context), CreateCodeExecSandboxTool(context), CreateBiomedicalSearchTool(context), CreatePresentIntakeFormTool(context)],
+                [.. CreateVaultReadTools(context), .. CreateDataGatedFlatQueryTools(context), .. CreateCalculatorTools(context), .. CreateDomainSpecialtyCalculatorTools(context), CreateComputeSeriesComparisonTool(context), CreateCodeExecSandboxTool(context), CreateBiomedicalSearchTool(context), CreatePresentIntakeFormTool(context)],
             AgentRoleKind.ClinicalSynthesis => CreateSynthesisTools(context),
             _ => [],
         };
+
+        return TelemetryDelegatingAIFunction.WrapAll(rawTools, context.TimeProvider);
     }
 
     private static AIFunction CreatePresentIntakeFormTool(ClinicalScopedToolContext ctx) =>
@@ -65,7 +68,7 @@ public static partial class ClinicalScopedToolFactory
 
     private static List<AIFunction> CreateSynthesisTools(ClinicalScopedToolContext ctx)
     {
-        List<AIFunction> tools = [.. CreateVaultReadTools(ctx), .. CreateDataGatedFlatQueryTools(ctx), CreateComputeSeriesComparisonTool(ctx), CreateBiomedicalSearchTool(ctx)];
+        List<AIFunction> tools = [.. CreateVaultReadTools(ctx), .. CreateDataGatedFlatQueryTools(ctx), .. CreatePersonaSynthesisSpecialtyTools(ctx), CreateComputeSeriesComparisonTool(ctx), CreateBiomedicalSearchTool(ctx)];
         if (ctx.ConsultationBroker is { } broker && broker.CurrentDepth < broker.MaxDepth)
         {
             tools.Add(CreateConsultSpecialistPersonaTool(ctx, broker));
@@ -165,7 +168,7 @@ public static partial class ClinicalScopedToolFactory
         AIFunctionFactory.Create(
             async (int maxResults, CancellationToken ct) =>
             {
-                int boundedMax = Math.Clamp(maxResults <= 0 ? 10 : maxResults, 1, 25);
+                int boundedMax = Math.Clamp(maxResults <= 0 ? 25 : maxResults, 1, 100);
                 IReadOnlyList<ClinicalDocumentRecord> docs = await ctx.Scope
                     .GetClinicalDocumentsAsync(boundedMax, ct)
                     .ConfigureAwait(false);

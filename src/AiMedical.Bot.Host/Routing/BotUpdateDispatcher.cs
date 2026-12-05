@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
 using System.Text.RegularExpressions;
 using AiMedical.Bot.Host.Configuration;
@@ -9,6 +10,7 @@ using AiMedical.Domain.Clinical;
 using AiMedical.Domain.ControlPlane;
 using AiMedical.Domain.Ingestion;
 using AiMedical.Domain.Jobs;
+using AiMedical.Domain.Observability;
 using AiMedical.Domain.Ports;
 using AiMedical.Domain.Primitives;
 using AiMedical.Harness.Clinical;
@@ -147,40 +149,95 @@ internal sealed partial class BotUpdateDispatcher : IBotUpdateDispatcher, IDispo
         DateTimeOffset nowUtc = _timeProvider.GetUtcNow();
         ITelegramBotTransport? previousTransport = _activeTransportOverride.Value;
         _activeTransportOverride.Value = transportOverride;
+        TelemetryPersistenceScope telemetryScope = AiMedicalTelemetry.BeginPersistenceScope(_controlPlane, _timeProvider);
 
+        await using (telemetryScope.ConfigureAwait(false))
+        {
+            try
+            {
+                if (update.StoppedGeneration is { } stopped)
+                {
+                    AiMedicalTelemetry.RecordTelegramUpdate("stopped_generation", "stopped");
+                    _ = _draftCoordinator.TryStopGeneration(stopped.ChatId, stopped.MessageThreadId, stopped.DraftId);
+                    await CancelActiveJobsForStoppedDraftAsync(stopped.ChatId, stopped.MessageThreadId, nowUtc, ct).ConfigureAwait(false);
+                    return;
+                }
+
+                QueuedChatTurn? queuedTurn = await EvaluateIngressAndEnqueueTurnAsync(update, nowUtc, ct).ConfigureAwait(false);
+                if (queuedTurn is null)
+                {
+                    return;
+                }
+
+                await ExecuteQueuedTurnWithTelemetryAsync(update.UpdateId, queuedTurn.Value, ct).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                LogUpdateHandlingFailure(_logger, update.UpdateId, ex.GetType().Name, _secretRedactor.RedactException(ex));
+                throw;
+            }
+            finally
+            {
+                _activeTransportOverride.Value = previousTransport;
+            }
+        }
+    }
+
+    [SuppressMessage("Usage", "VSTHRD003:Avoid awaiting foreign Tasks", Justification = "Turn-gate WaitAsync is synchronously enqueued inside _chatIngressGate before releasing the ingress lock.")]
+    private async Task ExecuteQueuedTurnWithTelemetryAsync(
+        long updateId,
+        QueuedChatTurn queuedTurn,
+        CancellationToken ct)
+    {
+        long waitStartTs = _timeProvider.GetTimestamp();
+        IAsyncDisposable turnLease;
         try
         {
-            if (update.StoppedGeneration is { } stopped)
-            {
-                _ = _draftCoordinator.TryStopGeneration(stopped.ChatId, stopped.MessageThreadId, stopped.DraftId);
-                await CancelActiveJobsForStoppedDraftAsync(stopped.ChatId, stopped.MessageThreadId, nowUtc, ct).ConfigureAwait(false);
-                return;
-            }
-
-            QueuedChatTurn? queuedTurn = await EvaluateIngressAndEnqueueTurnAsync(update, nowUtc, ct).ConfigureAwait(false);
-            if (queuedTurn is null)
-            {
-                return;
-            }
-
-            IAsyncDisposable turnLease = await queuedTurn.Value.TurnLeaseTask.ConfigureAwait(false);
-            await using (turnLease.ConfigureAwait(false))
-            {
-                await queuedTurn.Value.TurnAction(ct).ConfigureAwait(false);
-            }
+            turnLease = await queuedTurn.TurnLeaseTask.ConfigureAwait(false);
+            AiMedicalTelemetry.RecordTurnGateWait(_timeProvider.GetElapsedTime(waitStartTs).TotalMilliseconds, "acquired");
         }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        catch (OperationCanceledException)
         {
+            AiMedicalTelemetry.RecordTurnGateWait(_timeProvider.GetElapsedTime(waitStartTs).TotalMilliseconds, "canceled");
             throw;
         }
-        catch (Exception ex)
+
+        double gateWaitMs = _timeProvider.GetElapsedTime(waitStartTs).TotalMilliseconds;
+        await using (turnLease.ConfigureAwait(false))
         {
-            LogUpdateHandlingFailure(_logger, update.UpdateId, ex.GetType().Name, _secretRedactor.RedactException(ex));
-            throw;
-        }
-        finally
-        {
-            _activeTransportOverride.Value = previousTransport;
+            using Activity? activity = AiMedicalTelemetry.ActivitySource.StartActivity("aimed.telegram.turn");
+            _ = activity?.SetTag("aimed.turn.kind", queuedTurn.TurnKind);
+            LogTurnStarted(_logger, updateId, queuedTurn.TurnKind, gateWaitMs);
+
+            long turnStartTs = _timeProvider.GetTimestamp();
+            string outcome = "succeeded";
+            try
+            {
+                await queuedTurn.TurnAction(ct).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                outcome = "canceled";
+                _ = activity?.SetStatus(ActivityStatusCode.Error, "canceled");
+                throw;
+            }
+            catch (Exception ex)
+            {
+                outcome = "failed";
+                _ = activity?.SetStatus(ActivityStatusCode.Error, ex.GetType().Name);
+                throw;
+            }
+            finally
+            {
+                double durationMs = _timeProvider.GetElapsedTime(turnStartTs).TotalMilliseconds;
+                _ = activity?.SetTag("aimed.turn.outcome", outcome);
+                AiMedicalTelemetry.RecordTurnDuration(queuedTurn.TurnKind, outcome, durationMs);
+                LogTurnFinished(_logger, updateId, queuedTurn.TurnKind, outcome, durationMs);
+            }
         }
     }
 
@@ -198,54 +255,93 @@ internal sealed partial class BotUpdateDispatcher : IBotUpdateDispatcher, IDispo
         DateTimeOffset nowUtc,
         CancellationToken ct)
     {
+        string updateKind = ClassifyInboundUpdateKind(update);
         IAsyncDisposable ingressLease = await _chatIngressGate.AcquireAsync(update.ChatId, ct).ConfigureAwait(false);
         await using (ingressLease.ConfigureAwait(false))
         {
             if (!await _controlPlane.TryRecordProcessedUpdateAsync(update.UpdateId, update.ChatId, nowUtc, ct).ConfigureAwait(false))
             {
+                AiMedicalTelemetry.RecordTelegramUpdate(updateKind, "duplicate");
                 LogDuplicateUpdateSkipped(_logger, update.UpdateId);
                 return null;
             }
 
             if (!update.IsPrivateChat)
             {
+                AiMedicalTelemetry.RecordTelegramUpdate(updateKind, "dropped_non_private");
                 await HandleNonPrivateUpdateSilentlyAsync(update, nowUtc, ct).ConfigureAwait(false);
                 return null;
             }
 
             if (update.IsSenderBot || update.HasSenderChat || update.SenderUserId is not long senderUserId || senderUserId <= 0 || update.ChatId <= 0)
             {
+                AiMedicalTelemetry.RecordTelegramUpdate(updateKind, "dropped_unauthorized");
                 _ = await AppendUnauthorizedDropAuditAsync(update, nowUtc, ct).ConfigureAwait(false);
                 return null;
             }
 
-            (TelegramBindingRecord Binding, AccountRecord Account)? bound =
-                await _controlPlane.GetActiveBindingAsync(senderUserId, update.ChatId, ct).ConfigureAwait(false);
-
-            if (bound is null)
-            {
-                return await TryEnqueueUnboundInviteTurnAsync(update, senderUserId, nowUtc, ct).ConfigureAwait(false);
-            }
-
-            AccountRecord account = bound.Value.Account;
-            if (account.Status is AccountStatus.Suspended or AccountStatus.Revoked)
-            {
-                _ = await AppendUnauthorizedDropAuditAsync(update, nowUtc, ct, account.UserId).ConfigureAwait(false);
-                return null;
-            }
-
-            if (await _elicitationCoordinator.TryResolveFastPathAsync(update, ActiveTransport, ct).ConfigureAwait(false))
-            {
-                return null;
-            }
-
-            if (update.ManagedBotUpdate is { } managedPayload)
-            {
-                return CreateQueuedManagedBotTurn(update, managedPayload, account, nowUtc, ct);
-            }
-
-            return CreateQueuedAuthorizedTurn(update, senderUserId, account, nowUtc, ct);
+            return await EvaluateBoundOrInviteTurnAsync(update, updateKind, senderUserId, nowUtc, ct).ConfigureAwait(false);
         }
+    }
+
+    private async Task<QueuedChatTurn?> EvaluateBoundOrInviteTurnAsync(
+        BotInboundUpdate update,
+        string updateKind,
+        long senderUserId,
+        DateTimeOffset nowUtc,
+        CancellationToken ct)
+    {
+        (TelegramBindingRecord Binding, AccountRecord Account)? bound =
+            await _controlPlane.GetActiveBindingAsync(senderUserId, update.ChatId, ct).ConfigureAwait(false);
+
+        if (bound is null)
+        {
+            QueuedChatTurn? inviteTurn = await TryEnqueueUnboundInviteTurnAsync(update, senderUserId, nowUtc, ct).ConfigureAwait(false);
+            AiMedicalTelemetry.RecordTelegramUpdate(updateKind, inviteTurn is null ? "dropped_unauthorized" : "invite_onboarding");
+            return inviteTurn;
+        }
+
+        AccountRecord account = bound.Value.Account;
+        if (account.Status is AccountStatus.Suspended or AccountStatus.Revoked)
+        {
+            AiMedicalTelemetry.RecordTelegramUpdate(updateKind, "dropped_unauthorized");
+            _ = await AppendUnauthorizedDropAuditAsync(update, nowUtc, ct, account.UserId).ConfigureAwait(false);
+            return null;
+        }
+
+        if (await _elicitationCoordinator.TryResolveFastPathAsync(update, ActiveTransport, ct).ConfigureAwait(false))
+        {
+            AiMedicalTelemetry.RecordTelegramUpdate(updateKind, "elicitation_fast_path");
+            return null;
+        }
+
+        AiMedicalTelemetry.RecordTelegramUpdate(updateKind, "dispatched");
+        if (update.ManagedBotUpdate is { } managedPayload)
+        {
+            return CreateQueuedManagedBotTurn(update, managedPayload, account, nowUtc, ct);
+        }
+
+        return CreateQueuedAuthorizedTurn(update, updateKind, senderUserId, account, nowUtc, ct);
+    }
+
+    private static string ClassifyInboundUpdateKind(BotInboundUpdate update)
+    {
+        if (update.ManagedBotUpdate is not null)
+        {
+            return "managed_bot";
+        }
+
+        if (!string.IsNullOrWhiteSpace(update.CallbackData))
+        {
+            return "callback";
+        }
+
+        if (update.DocumentAttachment is not null)
+        {
+            return "document";
+        }
+
+        return "message";
     }
 
     private QueuedChatTurn CreateQueuedManagedBotTurn(
@@ -257,12 +353,14 @@ internal sealed partial class BotUpdateDispatcher : IBotUpdateDispatcher, IDispo
     {
         Task<IAsyncDisposable> leaseTask = _chatTurnGate.AcquireAsync(update.ChatId, ct).AsTask();
         return new QueuedChatTurn(
+            "managed_bot",
             leaseTask,
             token => HandleManagedBotUpdatedAsync(update, managedPayload, account, ResolveTurnLocale(update, account.PreferredLanguageTag), nowUtc, token));
     }
 
     private QueuedChatTurn CreateQueuedAuthorizedTurn(
         BotInboundUpdate update,
+        string updateKind,
         long senderUserId,
         AccountRecord account,
         DateTimeOffset nowUtc,
@@ -270,6 +368,7 @@ internal sealed partial class BotUpdateDispatcher : IBotUpdateDispatcher, IDispo
     {
         Task<IAsyncDisposable> leaseTask = _chatTurnGate.AcquireAsync(update.ChatId, ct).AsTask();
         return new QueuedChatTurn(
+            updateKind,
             leaseTask,
             token => ExecuteAuthorizedTurnWithErrorBoundaryAsync(update, senderUserId, account, nowUtc, token));
     }
@@ -289,11 +388,13 @@ internal sealed partial class BotUpdateDispatcher : IBotUpdateDispatcher, IDispo
 
         Task<IAsyncDisposable> turnLeaseTask = _chatTurnGate.AcquireAsync(update.ChatId, ct).AsTask();
         return new QueuedChatTurn(
+            "onboarding",
             turnLeaseTask,
             token => RedeemStartTokenAndBeginOnboardingAsync(update, senderUserId, validStartToken, nowUtc, token));
     }
 
     private readonly record struct QueuedChatTurn(
+        string TurnKind,
         Task<IAsyncDisposable> TurnLeaseTask,
         Func<CancellationToken, Task> TurnAction);
 
@@ -370,10 +471,10 @@ internal sealed partial class BotUpdateDispatcher : IBotUpdateDispatcher, IDispo
             return;
         }
 
-        string detectedLocale = ResolveTurnLocale(update, account.PreferredLanguageTag);
+        (string detectedLocale, string? explicitLanguageToPersist) = ResolveTurnLocaleAndPersistenceCue(update, account.PreferredLanguageTag);
         try
         {
-            await DispatchAuthorizedTurnCoreAsync(update, senderUserId, account, detectedLocale, nowUtc, ct).ConfigureAwait(false);
+            await DispatchAuthorizedTurnCoreAsync(update, senderUserId, account, detectedLocale, explicitLanguageToPersist, nowUtc, ct).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
@@ -391,6 +492,7 @@ internal sealed partial class BotUpdateDispatcher : IBotUpdateDispatcher, IDispo
         long senderUserId,
         AccountRecord account,
         string detectedLocale,
+        string? explicitLanguageToPersist,
         DateTimeOffset nowUtc,
         CancellationToken ct)
     {
@@ -413,6 +515,15 @@ internal sealed partial class BotUpdateDispatcher : IBotUpdateDispatcher, IDispo
         }
 
         string trimmedText = update.Text?.Trim() ?? string.Empty;
+        if (explicitLanguageToPersist is not null
+            && !HasActiveWizardForThread(update.ChatId, update.MessageThreadId)
+            && !string.Equals(account.PreferredLanguageTag, explicitLanguageToPersist, StringComparison.Ordinal))
+        {
+            account = await _controlPlane
+                .UpdateAccountPreferredLanguageAsync(account.UserId, explicitLanguageToPersist, nowUtc, ct)
+                .ConfigureAwait(false);
+        }
+
         if (await TryDispatchGlobalCommandOrWizardAsync(update, senderUserId, account, detectedLocale, trimmedText, nowUtc, ct).ConfigureAwait(false))
         {
             return;
@@ -627,8 +738,23 @@ internal sealed partial class BotUpdateDispatcher : IBotUpdateDispatcher, IDispo
             return true;
         }
 
-        return await TryHandleNaturalTrainingRequestAsync(update, senderUserId, account, patient, locale, text, nowUtc, ct)
-            .ConfigureAwait(false);
+        if (route.TopicPurpose == TopicPurpose.Clinical && update.DocumentAttachment is null)
+        {
+            if (await TryHandleNaturalDirectSpecialistRequestAsync(update, senderUserId, account, patient, locale, text, nowUtc, ct).ConfigureAwait(false))
+            {
+                return true;
+            }
+
+            if (await TryHandleNaturalNutritionRequestAsync(update, senderUserId, account, patient, locale, text, nowUtc, ct).ConfigureAwait(false))
+            {
+                return true;
+            }
+
+            return await TryHandleNaturalTrainingRequestAsync(update, senderUserId, account, patient, locale, text, nowUtc, ct)
+                .ConfigureAwait(false);
+        }
+
+        return false;
     }
 
     private async Task<bool> TryRefuseTrainerTopicUploadAsync(
@@ -925,21 +1051,46 @@ internal sealed partial class BotUpdateDispatcher : IBotUpdateDispatcher, IDispo
         }
     }
 
-    private string ResolveTurnLocale(BotInboundUpdate update, string accountPreferredLocale)
+    private bool HasActiveWizardForThread(long chatId, int messageThreadId) =>
+        _stateStore.TryGetDependantWizard(chatId, messageThreadId) is not null
+        || _stateStore.TryGetPendingWorkoutMutation(chatId, messageThreadId) is not null;
+
+    private string ResolveTurnLocale(BotInboundUpdate update, string accountPreferredLocale) =>
+        ResolveTurnLocaleAndPersistenceCue(update, accountPreferredLocale).DetectedLocale;
+
+    private (string DetectedLocale, string? ExplicitLanguageCue) ResolveTurnLocaleAndPersistenceCue(
+        BotInboundUpdate update,
+        string accountPreferredLocale)
     {
         string fallback = !string.IsNullOrWhiteSpace(accountPreferredLocale)
-            ? accountPreferredLocale
-            : (update.SenderLanguageCode ?? LanguageMirroringService.EnglishLocale);
+            ? LanguageMirroringService.NormalizeLocale(accountPreferredLocale)
+            : LanguageMirroringService.NormalizeLocale(update.SenderLanguageCode);
 
-        if (string.IsNullOrWhiteSpace(update.Text) || update.Text.TrimStart().StartsWith('/'))
+        if (string.IsNullOrWhiteSpace(update.Text))
         {
-            string? argsOnly = StripLeadingSlashCommand(update.Text);
-            return string.IsNullOrWhiteSpace(argsOnly)
-                ? LanguageMirroringService.NormalizeLocale(fallback)
-                : _languageMirroring.DetectUserTurnLocale(argsOnly, fallback);
+            return (fallback, null);
         }
 
-        return _languageMirroring.DetectUserTurnLocale(update.Text, fallback);
+        string trimmed = update.Text.TrimStart();
+        if (trimmed.StartsWith('/'))
+        {
+            string? argsOnly = StripLeadingSlashCommand(trimmed);
+            string cmdLocale = string.IsNullOrWhiteSpace(argsOnly)
+                ? fallback
+                : _languageMirroring.DetectUserTurnLocale(argsOnly, fallback);
+            return (cmdLocale, null);
+        }
+
+        string? senderHint = string.Equals(fallback, LanguageMirroringService.EnglishLocale, StringComparison.Ordinal)
+            ? update.SenderLanguageCode
+            : fallback;
+
+        if (LanguageMirroringService.TryDetectExplicitTurnLocale(trimmed, out string explicitLocale, senderHint))
+        {
+            return (explicitLocale, explicitLocale);
+        }
+
+        return (_languageMirroring.DetectUserTurnLocale(trimmed, fallback), null);
     }
 
     private static string? StripLeadingSlashCommand(string? text)
@@ -1086,4 +1237,19 @@ internal sealed partial class BotUpdateDispatcher : IBotUpdateDispatcher, IDispo
 
     [LoggerMessage(EventId = 2103, Level = LogLevel.Error, Message = "Failed processing Telegram update {UpdateId} ({ExceptionType}): {RedactedSummary}")]
     private static partial void LogUpdateHandlingFailure(ILogger logger, long updateId, string exceptionType, string redactedSummary);
+
+    [LoggerMessage(EventId = 2104, Level = LogLevel.Information, Message = "Telegram turn started for update {UpdateId} (kind='{TurnKind}', gateWaitMs={GateWaitMs:0.0}).")]
+    private static partial void LogTurnStarted(ILogger logger, long updateId, string turnKind, double gateWaitMs);
+
+    [LoggerMessage(EventId = 2105, Level = LogLevel.Information, Message = "Telegram turn finished for update {UpdateId} (kind='{TurnKind}', outcome='{Outcome}', durationMs={DurationMs:0.0}).")]
+    private static partial void LogTurnFinished(ILogger logger, long updateId, string turnKind, string outcome, double durationMs);
+
+    [LoggerMessage(EventId = 2106, Level = LogLevel.Information, Message = "Document ingestion completed via route '{Route}' (mime='{MimeType}', identityBranch='{IdentityBranch}', extractedItems={ExtractedCount}, durationMs={DurationMs:0.0}).")]
+    private static partial void LogDocumentIngestionCompleted(
+        ILogger logger,
+        string route,
+        string mimeType,
+        string identityBranch,
+        int extractedCount,
+        double durationMs);
 }

@@ -6,6 +6,7 @@ using AiMedical.ClinicalEngine.Terminology;
 using AiMedical.Domain.Clinical;
 using AiMedical.Domain.ControlPlane;
 using AiMedical.Domain.Ingestion;
+using AiMedical.Domain.Observability;
 using AiMedical.Harness.Localization;
 using AiMedical.Storage.Ingestion;
 using AiMedical.Storage.Repositories;
@@ -28,6 +29,7 @@ internal sealed partial class BotUpdateDispatcher
     {
         SqliteExtractionStagingRepository repo = new(_connectionFactory, _timeProvider);
         await repo.StageDraftAsync(account.UserId, account.VaultKdfSalt, draft, ct).ConfigureAwait(false);
+        AiMedicalTelemetry.RecordHitlExtraction("staged");
 
         string cardText = FormatHitlCardBody(activePatient.DisplayName, draft, locale);
         string extStr = draft.ExtractionId.ToString("D");
@@ -105,6 +107,7 @@ internal sealed partial class BotUpdateDispatcher
         if (discard)
         {
             await repo.DiscardDraftAsync(account.UserId, account.VaultKdfSalt, patient.PatientId, extractionId, ct).ConfigureAwait(false);
+            AiMedicalTelemetry.RecordHitlExtraction("discarded");
             _ = await _transport.SendTextMessageAsync(
                 update.ChatId,
                 update.MessageThreadId,
@@ -125,6 +128,7 @@ internal sealed partial class BotUpdateDispatcher
             engine,
             DateOnly.FromDateTime(nowUtc.UtcDateTime),
             ct).ConfigureAwait(false);
+        AiMedicalTelemetry.RecordHitlExtraction("confirmed");
         _ = await _transport.SendTextMessageAsync(
             update.ChatId,
             update.MessageThreadId,
@@ -140,6 +144,13 @@ internal sealed partial class BotUpdateDispatcher
         {
             LanguageMirroringService.RussianLocale => $"Проверьте извлечённые показатели перед сохранением ({patientName}):",
             LanguageMirroringService.CzechLocale => $"Zkontrolujte extrahované hodnoty před uložením ({patientName}):",
+            LanguageMirroringService.UkrainianLocale => $"Перевірте витягнуті показники перед збереженням ({patientName}):",
+            LanguageMirroringService.GermanLocale => $"Überprüfen Sie die extrahierten Werte vor dem Speichern ({patientName}):",
+            LanguageMirroringService.SpanishLocale => $"Revise los valores extraídos antes de guardar ({patientName}):",
+            LanguageMirroringService.FrenchLocale => $"Vérifiez les valeurs extraites avant l'enregistrement ({patientName}) :",
+            LanguageMirroringService.PolishLocale => $"Sprawdź wyodrębnione wartości przed zapisaniem ({patientName}):",
+            LanguageMirroringService.ItalianLocale => $"Controllare i valori estratti prima del salvataggio ({patientName}):",
+            LanguageMirroringService.PortugueseLocale => $"Reveja os valores extraídos antes de guardar ({patientName}):",
             _ => $"Review extracted values before saving ({patientName}):",
         });
 
@@ -176,6 +187,13 @@ internal sealed partial class BotUpdateDispatcher
         {
             LanguageMirroringService.RussianLocale => "Подтвердить всё",
             LanguageMirroringService.CzechLocale => "Potvrdit vše",
+            LanguageMirroringService.UkrainianLocale => "Підтвердити все",
+            LanguageMirroringService.GermanLocale => "Alle bestätigen",
+            LanguageMirroringService.SpanishLocale => "Confirmar todo",
+            LanguageMirroringService.FrenchLocale => "Tout confirmer",
+            LanguageMirroringService.PolishLocale => "Potwierdź wszystko",
+            LanguageMirroringService.ItalianLocale => "Conferma tutto",
+            LanguageMirroringService.PortugueseLocale => "Confirmar tudo",
             _ => "Confirm All",
         };
 
@@ -184,6 +202,13 @@ internal sealed partial class BotUpdateDispatcher
         {
             LanguageMirroringService.RussianLocale => "Отклонить",
             LanguageMirroringService.CzechLocale => "Zahodit",
+            LanguageMirroringService.UkrainianLocale => "Відхилити",
+            LanguageMirroringService.GermanLocale => "Verwerfen",
+            LanguageMirroringService.SpanishLocale => "Descartar",
+            LanguageMirroringService.FrenchLocale => "Ignorer",
+            LanguageMirroringService.PolishLocale => "Odrzuć",
+            LanguageMirroringService.ItalianLocale => "Scarta",
+            LanguageMirroringService.PortugueseLocale => "Descartar",
             _ => "Discard",
         };
 

@@ -36,10 +36,11 @@ internal static class SpecialistPersonaRegistry
             PersonaKind: SpecialistPersonaKind.Nutritionist,
             Purpose: TopicPurpose.Nutritionist,
             TopicIconColor: AmberTopicColor,
-            ProvisionOnOnboarding: false,
+            ProvisionOnOnboarding: true,
             BotUsernameSuffix: "nutrition_bot",
             DefaultBotDisplayName: "Nutritionist",
-            FormatTopicTitle: static patient => FormatNamedSpecialistTopicTitle("Nutritionist", patient.DisplayName)),
+            FormatTopicTitle: static patient => BotLocalizedTextCatalog.FormatNutritionistTopicTitle(patient.DisplayName),
+            FormatLocalizedTopicTitle: static (patient, locale) => BotLocalizedTextCatalog.FormatNutritionistTopicTitle(patient.DisplayName, locale)),
         new SpecialistPersonaDescriptor(
             PersonaKind: SpecialistPersonaKind.Diabetologist,
             Purpose: TopicPurpose.Diabetologist,
@@ -47,7 +48,8 @@ internal static class SpecialistPersonaRegistry
             ProvisionOnOnboarding: false,
             BotUsernameSuffix: "diabetes_bot",
             DefaultBotDisplayName: "Diabetologist",
-            FormatTopicTitle: static patient => FormatNamedSpecialistTopicTitle("Diabetologist", patient.DisplayName)),
+            FormatTopicTitle: static patient => BotLocalizedTextCatalog.FormatDiabetologistTopicTitle(patient.DisplayName),
+            FormatLocalizedTopicTitle: static (patient, locale) => BotLocalizedTextCatalog.FormatDiabetologistTopicTitle(patient.DisplayName, locale)),
     ];
 
     public static SpecialistPersonaDescriptor GetByPersona(SpecialistPersonaKind persona)
@@ -76,10 +78,32 @@ internal static class SpecialistPersonaRegistry
         return DefaultSelfPersonas[0];
     }
 
-    public static string FormatSelfTopicTitle(TopicPurpose purpose, PatientProfile patient)
+    public static string FormatSelfTopicTitle(TopicPurpose purpose, PatientProfile patient, string locale = "en")
     {
         ArgumentNullException.ThrowIfNull(patient);
-        return GetByPurpose(purpose).FormatTopicTitle(patient);
+        return GetByPurpose(purpose).ResolveTopicTitle(patient, locale);
+    }
+
+    public static bool TryResolveInstalledSpecialist(
+        string? requestedSpecialtyCode,
+        out SpecialistPersonaDescriptor? descriptor)
+    {
+        descriptor = null;
+        string normalized = AiMedical.Harness.Abstractions.SpecialistPersonaPromptCatalog.NormalizeRequestedSpecialtyCode(requestedSpecialtyCode);
+        switch (normalized)
+        {
+            case "diabetologist":
+                descriptor = GetByPersona(SpecialistPersonaKind.Diabetologist);
+                return true;
+            case "nutritionist":
+                descriptor = GetByPersona(SpecialistPersonaKind.Nutritionist);
+                return true;
+            case "personal_trainer":
+                descriptor = GetByPersona(SpecialistPersonaKind.PersonalTrainer);
+                return true;
+            default:
+                return false;
+        }
     }
 
     public static SpecialistPersonaKind InferPersonaFromManagedBotMetadata(string? botUsername, string? botDisplayName)
@@ -102,9 +126,4 @@ internal static class SpecialistPersonaRegistry
 
         return SpecialistPersonaKind.GeneralPhysician;
     }
-
-    private static string FormatNamedSpecialistTopicTitle(string specialistName, string displayName) =>
-        string.IsNullOrWhiteSpace(displayName)
-            ? specialistName
-            : $"{specialistName} — {displayName.Trim()}";
 }

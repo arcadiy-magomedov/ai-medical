@@ -1,4 +1,5 @@
 using AiMedical.Bot.Host.Configuration;
+using AiMedical.ClinicalEngine.Terminology;
 using AiMedical.Domain.Primitives;
 using AiMedical.Storage.Migrations;
 using AiMedical.Storage.Security;
@@ -16,6 +17,7 @@ internal sealed class BotHostStartupInitializer
     private readonly SqlCipherConnectionFactory _connectionFactory;
     private readonly IOptions<AiMedHostOptions> _hostOptions;
     private readonly TimeProvider _timeProvider;
+    private int _migrationsCompleted;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="BotHostStartupInitializer"/> class.
@@ -55,6 +57,12 @@ internal sealed class BotHostStartupInitializer
         VaultKeyManager.EnsureSecureDirectoryExists(Path.Combine(_connectionFactory.KeyManager.DataRoot, "runtime"));
         VaultKeyManager.EnsureSecureDirectoryExists(options.CopilotStateDirectory);
         EnsureReadOnlyEmptyJailDirectoryExists(options.EmptyJailDirectory);
+        _ = TerminologyBundle.Default.BundleVersion;
+
+        if (Interlocked.Exchange(ref _migrationsCompleted, 1) == 1)
+        {
+            return;
+        }
 
         await ControlPlaneSchemaMigrator
             .MigrateAsync(_connectionFactory, _timeProvider, ct)

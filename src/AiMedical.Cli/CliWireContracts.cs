@@ -84,4 +84,81 @@ internal static class CliWireContracts
         [property: JsonPropertyName("bundleVersion")] string BundleVersion,
         [property: JsonPropertyName("vaultCount")] int VaultCount,
         [property: JsonPropertyName("recodedObservationCount")] int RecodedObservationCount);
+
+    internal sealed record LatencyPercentilesDto(
+        [property: JsonPropertyName("count")] int Count,
+        [property: JsonPropertyName("p50Ms")] double P50Ms,
+        [property: JsonPropertyName("p95Ms")] double P95Ms);
+
+    internal sealed record LlmStageTelemetryItemDto(
+        [property: JsonPropertyName("role")] string Role,
+        [property: JsonPropertyName("calls")] int Calls,
+        [property: JsonPropertyName("succeededCalls")] int SucceededCalls,
+        [property: JsonPropertyName("failedCalls")] int FailedCalls,
+        [property: JsonPropertyName("schemaFallbackCalls")] int SchemaFallbackCalls,
+        [property: JsonPropertyName("p50Ms")] double P50Ms,
+        [property: JsonPropertyName("p95Ms")] double P95Ms);
+
+    internal sealed record IngestionRouteTelemetryItemDto(
+        [property: JsonPropertyName("route")] string Route,
+        [property: JsonPropertyName("mimeType")] string MimeType,
+        [property: JsonPropertyName("count")] int Count,
+        [property: JsonPropertyName("p50Ms")] double P50Ms,
+        [property: JsonPropertyName("p95Ms")] double P95Ms);
+
+    internal sealed record IdentityGuardBranchItemDto(
+        [property: JsonPropertyName("branch")] string Branch,
+        [property: JsonPropertyName("count")] int Count);
+
+    internal sealed record HitlExtractionsSummaryDto(
+        [property: JsonPropertyName("staged")] int Staged,
+        [property: JsonPropertyName("confirmed")] int Confirmed,
+        [property: JsonPropertyName("discarded")] int Discarded);
+
+    internal sealed record GateQualitySummaryDto(
+        [property: JsonPropertyName("totalEvaluatedTurns")] int TotalEvaluatedTurns,
+        [property: JsonPropertyName("emergencyShortCircuitCount")] int EmergencyShortCircuitCount,
+        [property: JsonPropertyName("approvedFirstPassCount")] int ApprovedFirstPassCount,
+        [property: JsonPropertyName("approvedAfterRevisionCount")] int ApprovedAfterRevisionCount,
+        [property: JsonPropertyName("deterministicFallbackCount")] int DeterministicFallbackCount,
+        [property: JsonPropertyName("firstPassApprovalRate")] double FirstPassApprovalRate,
+        [property: JsonPropertyName("revisionRecoveryRate")] double RevisionRecoveryRate,
+        [property: JsonPropertyName("fallbackRate")] double FallbackRate,
+        [property: JsonPropertyName("meanClaimGroundingRatio")] double MeanClaimGroundingRatio);
+
+    internal sealed record DefectCodeSummaryItemDto(
+        [property: JsonPropertyName("defectCode")] string DefectCode,
+        [property: JsonPropertyName("gate")] string Gate,
+        [property: JsonPropertyName("count")] int Count);
+
+    internal sealed record ToolReliabilityItemDto(
+        [property: JsonPropertyName("toolName")] string ToolName,
+        [property: JsonPropertyName("executions")] int Executions,
+        [property: JsonPropertyName("successCount")] int SuccessCount,
+        [property: JsonPropertyName("failureCount")] int FailureCount,
+        [property: JsonPropertyName("emptyResultCount")] int EmptyResultCount,
+        [property: JsonPropertyName("successRate")] double SuccessRate,
+        [property: JsonPropertyName("emptyResultRate")] double EmptyResultRate,
+        [property: JsonPropertyName("p50Ms")] double P50Ms,
+        [property: JsonPropertyName("p95Ms")] double P95Ms);
+
+    internal sealed record TelemetrySummaryJsonResponseDto(
+        [property: JsonPropertyName("ok")] bool Ok,
+        [property: JsonPropertyName("windowHours")] int WindowHours,
+        [property: JsonPropertyName("sinceUtc")] string SinceUtc,
+        [property: JsonPropertyName("generatedAtUtc")] string GeneratedAtUtc,
+        [property: JsonPropertyName("totalEvents")] int TotalEvents,
+        [property: JsonPropertyName("telegramUpdatesTotal")] int TelegramUpdatesTotal,
+        [property: JsonPropertyName("turnGateWaitMs")] LatencyPercentilesDto TurnGateWaitMs,
+        [property: JsonPropertyName("turnLatencyMs")] LatencyPercentilesDto TurnLatencyMs,
+        [property: JsonPropertyName("ingestionLatencyMs")] LatencyPercentilesDto IngestionLatencyMs,
+        [property: JsonPropertyName("llmStageLatencyMs")] LatencyPercentilesDto LlmStageLatencyMs,
+        [property: JsonPropertyName("llmStages")] IReadOnlyList<LlmStageTelemetryItemDto> LlmStages,
+        [property: JsonPropertyName("ingestionRoutes")] IReadOnlyList<IngestionRouteTelemetryItemDto> IngestionRoutes,
+        [property: JsonPropertyName("identityGuardBranches")] IReadOnlyList<IdentityGuardBranchItemDto> IdentityGuardBranches,
+        [property: JsonPropertyName("hitlExtractions")] HitlExtractionsSummaryDto HitlExtractions,
+        [property: JsonPropertyName("clinicalGate")] GateQualitySummaryDto ClinicalGate,
+        [property: JsonPropertyName("trainerGate")] GateQualitySummaryDto TrainerGate,
+        [property: JsonPropertyName("topDefectCodes")] IReadOnlyList<DefectCodeSummaryItemDto> TopDefectCodes,
+        [property: JsonPropertyName("tools")] IReadOnlyList<ToolReliabilityItemDto> Tools);
 }

@@ -10,6 +10,7 @@ using AiMedical.Domain.Clinical;
 using AiMedical.Domain.ControlPlane;
 using AiMedical.Domain.Ingestion;
 using AiMedical.Domain.Jobs;
+using AiMedical.Domain.Observability;
 using AiMedical.Domain.Ports;
 using AiMedical.Domain.Primitives;
 using AiMedical.Domain.Standardization;
@@ -240,9 +241,53 @@ internal sealed partial class BotUpdateDispatcher
         }
 
         PatientProfile latestPatient = await clinicalScope.GetPatientProfileAsync(turnCt).ConfigureAwait(false);
+        await DeliverClinicalTurnAndReferralsAsync(
+            chatId,
+            threadId,
+            senderUserId,
+            userId,
+            claimedJob,
+            activePersona,
+            latestPatient,
+            turnResult,
+            consultationHub.CompletedConsultations,
+            detectedLocale,
+            draft,
+            turnCt).ConfigureAwait(false);
+    }
+
+    [SuppressMessage("Major Code Smell", "S107:Methods should not have too many parameters", Justification = "Formats verified clinical card, commits outbox, and dispatches installed specialist referral turns.")]
+    private async Task DeliverClinicalTurnAndReferralsAsync(
+        long chatId,
+        int threadId,
+        long senderUserId,
+        Guid userId,
+        BackgroundJobRecord claimedJob,
+        SpecialistPersonaKind activePersona,
+        PatientProfile latestPatient,
+        ClinicalTurnResultDto turnResult,
+        IReadOnlyList<SpecialistConsultationRecord> consultations,
+        string detectedLocale,
+        DraftStreamSession draft,
+        CancellationToken turnCt)
+    {
         ExactClinicalAge latestAge = latestPatient.GetCurrentAge(_timeProvider);
+        bool canRouteForumTopics = _activeTransportOverride.Value is null;
+        (Dictionary<string, int> routedThreads, List<(SpecialistPersonaDescriptor Descriptor, int ThreadId, TopicPatientRouteRecord Route, SpecialistReferralDto Referral)> pendingInstalledReferrals) =
+            await PrepareSpecialistReferralsPreDeliveryAsync(
+                activePersona,
+                turnResult.Advice.SpecialistReferrals,
+                chatId,
+                threadId,
+                senderUserId,
+                userId,
+                latestPatient,
+                detectedLocale,
+                canRouteForumTopics,
+                turnCt).ConfigureAwait(false);
+
         string formattedMarkdown = RichMessageFormatter.FormatClinicalTurnMarkdown(
-            activePersona, latestPatient, latestAge, turnResult, consultationHub.CompletedConsultations, detectedLocale);
+            activePersona, latestPatient, latestAge, turnResult, consultations, detectedLocale, routedThreads);
 
         string[] chartLoincCodes = turnResult.Advice.RequestedCharts?
             .Select(static c => c.LoincCode?.Value)
@@ -256,6 +301,18 @@ internal sealed partial class BotUpdateDispatcher
             new DurableOutboxPayload(formattedMarkdown, chartLoincCodes),
             draft,
             turnCt).ConfigureAwait(false);
+
+        if (pendingInstalledReferrals.Count > 0)
+        {
+            await ExecuteInstalledSpecialistReferralTurnsAsync(
+                chatId,
+                senderUserId,
+                userId,
+                latestPatient,
+                detectedLocale,
+                pendingInstalledReferrals,
+                turnCt).ConfigureAwait(false);
+        }
     }
 
     [SuppressMessage("Major Code Smell", "S107:Methods should not have too many parameters", Justification = "Internal upload pipeline binding verified account, patient, scope, and timestamp.")]
@@ -319,8 +376,10 @@ internal sealed partial class BotUpdateDispatcher
         DateTimeOffset nowUtc,
         CancellationToken ct)
     {
+        long ingestStartTs = _timeProvider.GetTimestamp();
         if (!TryDetectSupportedMimeType(rawBytes, out string verifiedMimeType, out bool isPdf))
         {
+            RecordUploadCompletion("unsupported_mime", "application/octet-stream", "not_evaluated", 0, ingestStartTs);
             await SendUnsupportedAttachmentReplyAsync(update.ChatId, update.MessageThreadId, detectedLocale, ct).ConfigureAwait(false);
             return;
         }
@@ -336,6 +395,7 @@ internal sealed partial class BotUpdateDispatcher
                 rawBytes,
                 detectedLocale,
                 nowUtc,
+                ingestStartTs,
                 ct).ConfigureAwait(false);
             return;
         }
@@ -343,6 +403,7 @@ internal sealed partial class BotUpdateDispatcher
         string sha256Hex = Convert.ToHexStringLower(SHA256.HashData(rawBytes));
         if (await IsDuplicateDocumentAsync(clinicalScope, sha256Hex, update.ChatId, update.MessageThreadId, activePatient.DisplayName, detectedLocale, ct).ConfigureAwait(false))
         {
+            RecordUploadCompletion("duplicate_skipped", verifiedMimeType, "duplicate", 0, ingestStartTs);
             return;
         }
 
@@ -359,6 +420,7 @@ internal sealed partial class BotUpdateDispatcher
                 extracted,
                 detectedLocale,
                 nowUtc,
+                ingestStartTs,
                 ct).ConfigureAwait(false))
         {
             return;
@@ -367,9 +429,31 @@ internal sealed partial class BotUpdateDispatcher
         EncryptedBlobDescriptor savedBlob = await SealRawAttachmentToVaultAsync(account.UserId, activePatient.PatientId, rawBytes, sha256Hex, nowUtc, ct)
             .ConfigureAwait(false);
 
-        await EvaluateIdentityAndCommitOrQuarantineAsync(update, senderUserId, account, activePatient, attachment, extracted, verifiedMimeType, savedBlob, detectedLocale, nowUtc, ct)
+        await EvaluateIdentityAndCommitOrQuarantineAsync(update, senderUserId, account, activePatient, attachment, extracted, verifiedMimeType, savedBlob, detectedLocale, nowUtc, ingestStartTs, ct)
             .ConfigureAwait(false);
     }
+
+    private void RecordUploadCompletion(
+        string route,
+        string mimeType,
+        string identityBranch,
+        int extractedCount,
+        long startTimestamp)
+    {
+        double durationMs = _timeProvider.GetElapsedTime(startTimestamp).TotalMilliseconds;
+        AiMedicalTelemetry.RecordDocumentIngestion(route, mimeType, durationMs);
+        LogDocumentIngestionCompleted(_logger, route, mimeType, identityBranch, extractedCount, durationMs);
+    }
+
+    private static string FormatIdentityGuardBranchTag(DocumentIdentityBranch branch) =>
+        branch switch
+        {
+            DocumentIdentityBranch.VerifiedMatch => "verified_match",
+            DocumentIdentityBranch.HouseholdMemberMismatch => "sibling_or_self_match",
+            DocumentIdentityBranch.UnknownPersonDobMismatch => "dob_mismatch_unknown_person",
+            DocumentIdentityBranch.SameDobUnrecognizedNameVariant => "name_variant_same_dob",
+            _ => "missing_header_identity",
+        };
 
     private Task<int> SendUnsupportedAttachmentReplyAsync(long chatId, int threadId, string locale, CancellationToken ct)
     {
@@ -439,6 +523,7 @@ internal sealed partial class BotUpdateDispatcher
         EncryptedBlobDescriptor savedBlob,
         string detectedLocale,
         DateTimeOffset nowUtc,
+        long ingestStartTs,
         CancellationToken ct)
     {
         IReadOnlyList<PatientProfile> householdPatients = await _medicalVault
@@ -450,6 +535,8 @@ internal sealed partial class BotUpdateDispatcher
             householdPatients,
             extracted.ExtractedHeaderName,
             extracted.ExtractedHeaderDateOfBirth);
+        string branchTag = FormatIdentityGuardBranchTag(identityCheck.Branch);
+        AiMedicalTelemetry.RecordIdentityGuardBranch(branchTag);
 
         string safeFilename = string.IsNullOrWhiteSpace(attachment.FileName) ? "document.pdf" : attachment.FileName.Trim();
 
@@ -467,7 +554,8 @@ internal sealed partial class BotUpdateDispatcher
                 DocumentIdentityMatchMode.ExactMatch,
                 detectedLocale,
                 nowUtc,
-                ct).ConfigureAwait(false);
+                ct,
+                ingestStartTs).ConfigureAwait(false);
 
             string? captionQuestion = update.Text?.Trim();
             if (!string.IsNullOrWhiteSpace(captionQuestion) && !captionQuestion.StartsWith('/') && senderUserId > 0)
@@ -489,6 +577,7 @@ internal sealed partial class BotUpdateDispatcher
             return;
         }
 
+        RecordUploadCompletion("quarantined", verifiedMimeType, branchTag, extracted.LabRows.Count, ingestStartTs);
         await QuarantineUploadAndPromptResolutionAsync(update, senderUserId, account, activePatient, householdPatients, savedBlob, verifiedMimeType, safeFilename, extracted, identityCheck, detectedLocale, nowUtc, ct)
             .ConfigureAwait(false);
     }
@@ -506,27 +595,11 @@ internal sealed partial class BotUpdateDispatcher
         DocumentIdentityMatchMode matchMode,
         string locale,
         DateTimeOffset nowUtc,
-        CancellationToken ct)
+        CancellationToken ct,
+        long? ingestStartTs = null)
     {
-        if (!targetPatient.IsDemographicsConfirmed && extracted.ExtractedHeaderDateOfBirth is DateOnly pdfDob)
-        {
-            targetPatient = await _medicalVault.ConfirmPatientDemographicsFromDocumentAsync(
-                account.UserId,
-                targetPatient.PatientId,
-                pdfDob,
-                extracted.ExtractedHeaderName,
-                nowUtc,
-                ct).ConfigureAwait(false);
-        }
-        else if (!string.IsNullOrWhiteSpace(extracted.ExtractedHeaderName))
-        {
-            targetPatient = await AppendVerifiedPatientAliasIfNewAsync(
-                account.UserId,
-                targetPatient,
-                extracted.ExtractedHeaderName,
-                nowUtc,
-                ct).ConfigureAwait(false);
-        }
+        targetPatient = await UpdatePatientDemographicsOrAliasFromUploadAsync(account.UserId, targetPatient, extracted, nowUtc, ct)
+            .ConfigureAwait(false);
 
         Guid documentId = UuidV7.NewUuidV7(nowUtc);
         IReadOnlyList<LabObservationRecord> observations = await NormalizeExtractedLabObservationsAsync(extracted, targetPatient, documentId, nowUtc, ct)
@@ -535,34 +608,47 @@ internal sealed partial class BotUpdateDispatcher
         IReadOnlyList<TableExtractedReadingDraft> ruleReadings = extracted.LabRows.Count == 0
             ? TableRuleExtractor.ExtractPage(extracted.RedactedFullText).Readings
             : [];
+        int totalExtracted = observations.Count + ruleReadings.Count;
         ClinicalDocumentRecord documentRecord = BuildVerifiedDocumentRecord(
-            documentId,
-            targetPatient.PatientId,
-            savedBlob,
-            mimeType,
-            originalFilename,
-            extracted,
-            observations.Count + ruleReadings.Count,
-            matchMode,
-            nowUtc);
+            documentId, targetPatient.PatientId, savedBlob, mimeType, originalFilename, extracted, totalExtracted, matchMode, nowUtc);
         await _medicalVault.CommitVerifiedDocumentWithObservationsAsync(account.UserId, documentRecord, observations, ct).ConfigureAwait(false);
         await AppendDocumentVerifiedAuditAsync(account.UserId, chatId, targetThreadId, targetPatient.PatientId, matchMode, nowUtc, ct).ConfigureAwait(false);
+
+        if (ingestStartTs is long startTs)
+        {
+            RecordUploadCompletion(ruleReadings.Count > 0 ? "digital_pdf_hitl" : "digital_pdf", mimeType, "verified_match", totalExtracted, startTs);
+        }
 
         if (ruleReadings.Count > 0)
         {
             StagedExtractionDraftRecord draft = CreateRuleTableExtractionDraft(targetPatient.PatientId, documentId, ruleReadings, nowUtc);
-            await StageAndSendHitlExtractionCardAsync(
-                account,
-                targetPatient,
-                chatId,
-                targetThreadId,
-                draft,
-                locale,
-                ct).ConfigureAwait(false);
+            await StageAndSendHitlExtractionCardAsync(account, targetPatient, chatId, targetThreadId, draft, locale, ct).ConfigureAwait(false);
             return targetPatient;
         }
 
         await SendVerifiedUploadSummaryAsync(targetPatient, chatId, targetThreadId, extracted, observations, locale, ct).ConfigureAwait(false);
+        return targetPatient;
+    }
+
+    private async Task<PatientProfile> UpdatePatientDemographicsOrAliasFromUploadAsync(
+        Guid userId,
+        PatientProfile targetPatient,
+        ExtractedClinicalPdfDocument extracted,
+        DateTimeOffset nowUtc,
+        CancellationToken ct)
+    {
+        if (!targetPatient.IsDemographicsConfirmed && extracted.ExtractedHeaderDateOfBirth is DateOnly pdfDob)
+        {
+            return await _medicalVault.ConfirmPatientDemographicsFromDocumentAsync(
+                userId, targetPatient.PatientId, pdfDob, extracted.ExtractedHeaderName, nowUtc, ct).ConfigureAwait(false);
+        }
+
+        if (!string.IsNullOrWhiteSpace(extracted.ExtractedHeaderName))
+        {
+            return await AppendVerifiedPatientAliasIfNewAsync(
+                userId, targetPatient, extracted.ExtractedHeaderName, nowUtc, ct).ConfigureAwait(false);
+        }
+
         return targetPatient;
     }
 
@@ -1713,6 +1799,13 @@ internal sealed partial class BotUpdateDispatcher
         {
             LanguageMirroringService.RussianLocale => "График динамики",
             LanguageMirroringService.CzechLocale => "Graf vývoje",
+            LanguageMirroringService.UkrainianLocale => "Графік динаміки",
+            LanguageMirroringService.GermanLocale => "Verlaufsdiagramm",
+            LanguageMirroringService.SpanishLocale => "Gráfico de evolución",
+            LanguageMirroringService.FrenchLocale => "Graphique d'évolution",
+            LanguageMirroringService.PolishLocale => "Wykres trendu",
+            LanguageMirroringService.ItalianLocale => "Grafico dell'andamento",
+            LanguageMirroringService.PortugueseLocale => "Gráfico de evolução",
             _ => "View Trend Chart",
         };
 

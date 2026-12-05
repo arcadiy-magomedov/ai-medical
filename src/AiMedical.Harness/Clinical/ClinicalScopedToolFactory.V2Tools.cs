@@ -62,6 +62,7 @@ public static partial class ClinicalScopedToolFactory
                 IReadOnlyList<ActiveSeriesObservationRecord> allRows = await ctx.Scope
                     .QueryActiveSeriesObservationsAsync(seriesFilter, startDate, endDate, int.MaxValue, ct)
                     .ConfigureAwait(false);
+                ctx.Ledger.RecordActiveSeriesObservations(allRows);
 
                 string mode = string.IsNullOrWhiteSpace(view) ? "catalogue" : NameKeyFolder.ToLowerInvariantFast(view.Trim());
                 bool noSelector = (keywords is null || keywords.Length == 0) && (indicators is null || indicators.Length == 0);
@@ -265,6 +266,7 @@ public static partial class ClinicalScopedToolFactory
                 IReadOnlyList<MedicationPlanRecord> plans = await ctx.Scope
                     .QueryMedicationPlansAsync(startDate, endDate, activeOnly, ct)
                     .ConfigureAwait(false);
+                ctx.Ledger.RecordMedicationPlans(plans);
 
                 IEnumerable<MedicationPlanRecord> filtered = plans;
                 if (keywords is { Length: > 0 })
@@ -332,7 +334,7 @@ public static partial class ClinicalScopedToolFactory
         AIFunctionFactory.Create(
             async (string[]? keywords = null, string[]? documentIds = null, string? start = null, string? end = null, CancellationToken ct = default) =>
             {
-                IReadOnlyList<ClinicalDocumentRecord> docs = await ctx.Scope.GetClinicalDocumentsAsync(25, ct).ConfigureAwait(false);
+                IReadOnlyList<ClinicalDocumentRecord> docs = await ctx.Scope.GetClinicalDocumentsAsync(100, ct).ConfigureAwait(false);
                 ctx.Ledger.RecordDocuments(docs);
 
                 DateOnly? startDate = ParseOptionalLocalDate(start);
@@ -367,6 +369,7 @@ public static partial class ClinicalScopedToolFactory
                 IReadOnlyList<ActiveSeriesObservationRecord> rows = await ctx.Scope
                     .QueryActiveSeriesObservationsAsync([seriesId.Trim()], null, null, int.MaxValue, ct)
                     .ConfigureAwait(false);
+                ctx.Ledger.RecordActiveSeriesObservations(rows);
                 List<SeriesDataPoint> pts = ToSeriesDataPoints(rows);
                 SeriesComparisonResult cmp = CohortComparisonCalculator.CompareWindows(seriesId.Trim(), pts, a0.Value, a1.Value, b0.Value, b1.Value);
 
@@ -389,6 +392,7 @@ public static partial class ClinicalScopedToolFactory
                 IReadOnlyList<ActiveSeriesObservationRecord> rows = await ctx.Scope
                     .QueryActiveSeriesObservationsAsync(null, null, null, 200, ct)
                     .ConfigureAwait(false);
+                ctx.Ledger.RecordActiveSeriesObservations(rows);
                 var detachedRows = rows.Select(r => new
                 {
                     rid = $"obs:{r.ObservationId:D}",
@@ -431,7 +435,17 @@ public static partial class ClinicalScopedToolFactory
         IEnumerable<ClinicalDocumentRecord> q = docs;
         if (documentIds is { Length: > 0 })
         {
-            HashSet<string> idSet = new(documentIds.Select(static id => id.StartsWith("doc:", StringComparison.Ordinal) ? id[4..] : id), StringComparer.Ordinal);
+            HashSet<string> idSet = new(
+                documentIds.Select(static id =>
+                {
+                    if (id.StartsWith("doc:", StringComparison.OrdinalIgnoreCase) || id.StartsWith("doc-", StringComparison.OrdinalIgnoreCase))
+                    {
+                        return id[4..];
+                    }
+
+                    return id;
+                }),
+                StringComparer.OrdinalIgnoreCase);
             q = q.Where(d => idSet.Contains(d.DocumentId.ToString("D")));
         }
 

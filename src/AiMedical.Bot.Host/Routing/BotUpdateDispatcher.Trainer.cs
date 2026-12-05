@@ -414,21 +414,17 @@ internal sealed partial class BotUpdateDispatcher
 
     private static string BuildNaturalTrainerSlashPrompt(string subArgs, string locale)
     {
+        string normalized = LanguageMirroringService.NormalizeLocale(locale);
         if (string.IsNullOrWhiteSpace(subArgs))
         {
-            return LanguageMirroringService.NormalizeLocale(locale) switch
-            {
-                LanguageMirroringService.RussianLocale => "Проанализируй мой текущий тренировочный профиль, цели и дневник, и предложи следующие шаги.",
-                LanguageMirroringService.CzechLocale => "Zhodnoť můj aktuální tréninkový profil, cíle a deník a navrhni další postup.",
-                _ => "Review my current training profile, active goal, and training diary, and advise on the next steps.",
-            };
+            return BuildDefaultProfileReviewPrompt(normalized);
         }
 
         if (subArgs.StartsWith("routine", StringComparison.OrdinalIgnoreCase))
         {
             string routineRest = subArgs.Length > 7 ? subArgs[7..].Trim() : string.Empty;
             return string.IsNullOrWhiteSpace(routineRest)
-                ? BuildDefaultRoutinePrompt(locale)
+                ? BuildDefaultRoutinePrompt(normalized)
                 : routineRest;
         }
 
@@ -437,19 +433,55 @@ internal sealed partial class BotUpdateDispatcher
             string goalRest = subArgs.Length > 4 ? subArgs[4..].Trim() : string.Empty;
             if (!string.IsNullOrWhiteSpace(goalRest))
             {
-                return $"Set or update my training goal: {goalRest}";
+                return FormatGoalUpdateSlashPrompt(normalized, goalRest);
             }
 
-            return LanguageMirroringService.NormalizeLocale(locale) switch
-            {
-                LanguageMirroringService.RussianLocale => "Помоги сформулировать и сохранить цель тренировок, график в неделю и доступный инвентарь.",
-                LanguageMirroringService.CzechLocale => "Pomoz mi nastavit a uložit tréninkový cíl, týdenní rozvrh a dostupné vybavení.",
-                _ => "Help me define and save my training goal, weekly schedule, session duration, and available equipment.",
-            };
+            return BuildDefaultGoalPrompt(normalized);
         }
 
         return subArgs;
     }
+
+    private static string FormatGoalUpdateSlashPrompt(string normalized, string goalRest) =>
+        normalized switch
+        {
+            LanguageMirroringService.EnglishLocale => $"Set or update my training goal: {goalRest}",
+            LanguageMirroringService.RussianLocale => $"Обнови мою цель тренировок: {goalRest}",
+            LanguageMirroringService.CzechLocale => $"Nastav nebo uprav můj tréninkový cíl: {goalRest}",
+            _ => $"\"Set or update training goal:\" {goalRest}",
+        };
+
+    private static string BuildDefaultProfileReviewPrompt(string normalized) =>
+        normalized switch
+        {
+            LanguageMirroringService.EnglishLocale => "Review my current training profile, active goal, and training diary, and advise on the next steps.",
+            LanguageMirroringService.RussianLocale => "Проанализируй мой текущий тренировочный профиль, цели и дневник, и предложи следующие шаги.",
+            LanguageMirroringService.CzechLocale => "Zhodnoť můj aktuální tréninkový profil, cíle a deník a navrhni další postup.",
+            LanguageMirroringService.UkrainianLocale => "Проаналізуй мій тренувальний профіль, цілі та щоденник і порадь наступні кроки.",
+            LanguageMirroringService.GermanLocale => "Prüfe mein aktuelles Trainingsprofil, mein Ziel und mein Trainingstagebuch und empfiehl die nächsten Schritte.",
+            LanguageMirroringService.SpanishLocale => "Revisa mi perfil de entrenamiento actual, mi objetivo y mi diario, y aconseja los siguientes pasos.",
+            LanguageMirroringService.FrenchLocale => "Analyse mon profil d'entraînement, mon objectif actif et mon journal, puis conseille les prochaines étapes.",
+            LanguageMirroringService.PolishLocale => "Przeanalizuj mój profil treningowy, cel oraz dziennik treningowy i zaproponuj kolejne kroki.",
+            LanguageMirroringService.ItalianLocale => "Valuta il mio profilo di allenamento, l'obiettivo attivo e il diario e consiglia i prossimi passi.",
+            LanguageMirroringService.PortugueseLocale => "Avalie meu perfil de treino atual, meu objetivo e diário e oriente os próximos passos.",
+            _ => $"\"Review training profile and diary and advise next steps in '{normalized}'.\"",
+        };
+
+    private static string BuildDefaultGoalPrompt(string normalized) =>
+        normalized switch
+        {
+            LanguageMirroringService.EnglishLocale => "Help me define and save my training goal, weekly schedule, session duration, and available equipment.",
+            LanguageMirroringService.RussianLocale => "Помоги сформулировать и сохранить цель тренировок, график в неделю и доступный инвентарь.",
+            LanguageMirroringService.CzechLocale => "Pomoz mi nastavit a uložit tréninkový cíl, týdenní rozvrh a dostupné vybavení.",
+            LanguageMirroringService.UkrainianLocale => "Допоможи сформулювати і зберегти мету тренувань, тижневий графік та доступний інвентар.",
+            LanguageMirroringService.GermanLocale => "Hilf mir, mein Trainingsziel, meinen Wochenplan und meine verfügbare Ausrüstung festzulegen.",
+            LanguageMirroringService.SpanishLocale => "Ayúdame a definir y guardar mi objetivo de entrenamiento, frecuencia semanal y equipo disponible.",
+            LanguageMirroringService.FrenchLocale => "Aide-moi à définir et enregistrer mon objectif d'entraînement, ma fréquence hebdomadaire et mon équipement.",
+            LanguageMirroringService.PolishLocale => "Pomóż mi określić i zapisać cel treningowy, plan tygodniowy oraz dostępny sprzęt.",
+            LanguageMirroringService.ItalianLocale => "Aiutami a definire e salvare il mio obiettivo di allenamento, la frequenza settimanale e l'attrezzatura.",
+            LanguageMirroringService.PortugueseLocale => "Ajude-me a definir e guardar meu objetivo de treino, frequência semanal e equipamento disponível.",
+            _ => $"\"Help define and save training goal and schedule in '{normalized}'.\"",
+        };
 
     private async Task HandleTrainerCallbackAsync(
         BotInboundUpdate update,
@@ -1060,13 +1092,24 @@ internal sealed partial class BotUpdateDispatcher
             _ => ("Edit Set", "Report Pain"),
         };
 
-    private static string BuildDefaultRoutinePrompt(string locale) =>
-        LanguageMirroringService.NormalizeLocale(locale) switch
+    private static string BuildDefaultRoutinePrompt(string locale)
+    {
+        string normalized = LanguageMirroringService.NormalizeLocale(locale);
+        return normalized switch
         {
+            LanguageMirroringService.EnglishLocale => "Generate the next safe, diary-grounded workout routine for my active training goal.",
             LanguageMirroringService.RussianLocale => "Составь следующую безопасную программу тренировок на основе дневника и медицинского профиля.",
             LanguageMirroringService.CzechLocale => "Sestav další bezpečný tréninkový plán podle deníku a zdravotního profilu.",
-            _ => "Generate the next safe, diary-grounded workout routine for my active training goal.",
+            LanguageMirroringService.UkrainianLocale => "Склади наступний безпечний план тренувань на основі щоденника та медичного профілю.",
+            LanguageMirroringService.GermanLocale => "Erstelle meinen nächsten sicheren Trainingsplan auf Basis von Tagebuch und Medizinprofil.",
+            LanguageMirroringService.SpanishLocale => "Genera mi siguiente rutina segura de entrenamiento basada en mi diario y perfil médico.",
+            LanguageMirroringService.FrenchLocale => "Génère mon prochain programme d'entraînement sécurisé basé sur mon journal et profil médical.",
+            LanguageMirroringService.PolishLocale => "Ułóż kolejny bezpieczny plan treningowy na podstawie dziennika i profilu medycznego.",
+            LanguageMirroringService.ItalianLocale => "Genera la prossima scheda di allenamento sicura basata sul diario e sul profilo medico.",
+            LanguageMirroringService.PortugueseLocale => "Gere meu próximo plano de treino seguro com base no diário e no perfil médico.",
+            _ => $"\"Generate next safe diary-grounded workout routine in '{normalized}'.\"",
         };
+    }
 
     private static bool ShouldUseDeterministicWorkoutLogFastPath(string trimmedText)
     {

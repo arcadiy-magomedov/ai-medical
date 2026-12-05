@@ -130,4 +130,16 @@ public enum SecurityAuditEventType
     /// </summary>
     [JsonStringEnumMemberName("vault_integrity_error")]
     VaultIntegrityError = 19,
+
+    /// <summary>
+    /// Primary-care General Physician routed a structured referral to an installed local specialist persona (<c>SPEC-14</c>).
+    /// </summary>
+    [JsonStringEnumMemberName("specialist_referral_routed")]
+    SpecialistReferralRouted = 20,
+
+    /// <summary>
+    /// Primary-care General Physician identified need for an external subspecialty not yet installed in the app (<c>SPEC-14</c>).
+    /// </summary>
+    [JsonStringEnumMemberName("uninstalled_specialist_referral_requested")]
+    UninstalledSpecialistReferralRequested = 21,
 }

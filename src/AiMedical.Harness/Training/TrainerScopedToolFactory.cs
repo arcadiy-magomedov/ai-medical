@@ -6,6 +6,7 @@ using AiMedical.Domain.Primitives;
 using AiMedical.Domain.Training;
 using AiMedical.Harness.Abstractions;
 using AiMedical.Harness.Localization;
+using AiMedical.Harness.Observability;
 using AiMedical.Harness.Security;
 using Microsoft.Extensions.AI;
 
@@ -46,7 +47,7 @@ public static class TrainerScopedToolFactory
             tools.Add(CreateConsultSpecialistPersonaTool(context, broker));
         }
 
-        return tools;
+        return TelemetryDelegatingAIFunction.WrapAll(tools, context.TimeProvider);
     }
 
     private static AIFunction CreatePresentIntakeFormTool(TrainerScopedToolContext ctx) =>

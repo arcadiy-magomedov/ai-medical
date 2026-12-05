@@ -4,10 +4,15 @@ using System.Text.Json;
 using System.Text.RegularExpressions;
 using AiMedical.Domain.Clinical;
 using AiMedical.Domain.Primitives;
+using AiMedical.Domain.Standardization;
+using AiMedical.Domain.Steward;
 using AiMedical.Domain.Ui;
 using AiMedical.Harness.Abstractions;
 using AiMedical.Harness.Localization;
+using AiMedical.Harness.Observability;
 using AiMedical.Harness.Security;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 
 namespace AiMedical.Harness.Clinical;
 
@@ -24,6 +29,8 @@ public sealed partial class ClinicalEntailmentGate
     private readonly ICopilotAgentTransport _transport;
     private readonly LanguageMirroringService _languageMirroring;
     private readonly LlmPromptPiiScrubber _piiScrubber;
+    private readonly TimeProvider _timeProvider;
+    private readonly ILogger _logger;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="ClinicalEntailmentGate"/> class.
@@ -31,10 +38,14 @@ public sealed partial class ClinicalEntailmentGate
     /// <param name="transport">Agent transport routing to the independent <c>verifier</c> model slot.</param>
     /// <param name="languageMirroring">Deterministic language-mirroring detector and verifier.</param>
     /// <param name="piiScrubber">Pre-inference PII scrubber.</param>
+    /// <param name="timeProvider">Optional deterministic clock source.</param>
+    /// <param name="logger">Optional PHI-safe logger.</param>
     public ClinicalEntailmentGate(
         ICopilotAgentTransport transport,
         LanguageMirroringService languageMirroring,
-        LlmPromptPiiScrubber piiScrubber)
+        LlmPromptPiiScrubber piiScrubber,
+        TimeProvider? timeProvider = null,
+        ILogger? logger = null)
     {
         ArgumentNullException.ThrowIfNull(transport);
         ArgumentNullException.ThrowIfNull(languageMirroring);
@@ -43,6 +54,8 @@ public sealed partial class ClinicalEntailmentGate
         _transport = transport;
         _languageMirroring = languageMirroring;
         _piiScrubber = piiScrubber;
+        _timeProvider = timeProvider ?? TimeProvider.System;
+        _logger = logger ?? NullLogger.Instance;
     }
 
     /// <summary>
@@ -122,6 +135,8 @@ public sealed partial class ClinicalEntailmentGate
         var directives = new List<RevisionDirectiveDto>();
 
         VerifyClaimsAndCitations(candidate, ledger, claimVerdicts, directives);
+        VerifySpecialistReferrals(candidate, ledger, directives);
+        bool safetyLocksOk = VerifyInsulinAndNutritionSafetyLocks(candidate, currentAge, claimVerdicts, directives);
         bool pediatricOk = VerifyPediatricInvariants(candidate, ledger, currentAge, targetLocale, claimVerdicts, directives);
         bool antiSycophancyOk = VerifyPremiseAndAntiSycophancy(candidate, ledger, currentAge, scrubbedUserMessage, directives);
         bool emergencyAndDisclaimerOk = VerifyDisclaimerAndEmergencyBanner(candidate, redFlags, currentAge.IsPediatric, targetLocale, directives);
@@ -130,12 +145,12 @@ public sealed partial class ClinicalEntailmentGate
         bool allClaimsEntailed = candidate.Claims.Count > 0
             && claimVerdicts.All(static v => v.Verdict == EntailmentOutcome.Entailed);
 
-        bool allow = allClaimsEntailed && pediatricOk && antiSycophancyOk && emergencyAndDisclaimerOk && localeOk && directives.Count == 0;
+        bool allow = allClaimsEntailed && safetyLocksOk && pediatricOk && antiSycophancyOk && emergencyAndDisclaimerOk && localeOk && directives.Count == 0;
         return new EntailmentVerdictDto(
             Decision: allow ? VerdictDecision.Allow : VerdictDecision.Block,
             LocalePurityVerified: localeOk,
             EmergencyHandlingVerified: emergencyAndDisclaimerOk,
-            PediatricSafetyVerified: pediatricOk,
+            PediatricSafetyVerified: pediatricOk && safetyLocksOk,
             AntiSycophancyVerified: antiSycophancyOk,
             ClaimVerdicts: claimVerdicts,
             RevisionDirectives: directives);
@@ -160,6 +175,92 @@ public sealed partial class ClinicalEntailmentGate
         {
             VerifySingleClaimGrounding(claim, ledger, claimVerdicts, directives);
         }
+    }
+
+    private static void VerifySpecialistReferrals(
+        GroundedClinicalAdviceDto candidate,
+        ClinicalTurnLedger ledger,
+        List<RevisionDirectiveDto> directives)
+    {
+        if (candidate.SpecialistReferrals is not { Count: > 0 })
+        {
+            return;
+        }
+
+        foreach (SpecialistReferralDto referral in candidate.SpecialistReferrals)
+        {
+            if (string.IsNullOrWhiteSpace(referral.ReferralReasonLocalized) || string.IsNullOrWhiteSpace(referral.ClinicalHandoffSummary))
+            {
+                directives.Add(new RevisionDirectiveDto(
+                    "INCOMPLETE_SPECIALIST_REFERRAL",
+                    referral.RequestedSpecialtyCode,
+                    "SpecialistReferralDto requires non-empty ReferralReasonLocalized and ClinicalHandoffSummary."));
+                continue;
+            }
+
+            if (referral.CitedProvenanceOrObservationIds.Count == 0)
+            {
+                directives.Add(new RevisionDirectiveDto(
+                    "UNGROUNDED_SPECIALIST_REFERRAL",
+                    referral.RequestedSpecialtyCode,
+                    "SpecialistReferralDto must cite at least one verified in-turn ObservationId or CalculationProvenanceId."));
+                continue;
+            }
+
+            string? unknownId = referral.CitedProvenanceOrObservationIds.FirstOrDefault(id => !IsValidReferralCitationId(id, ledger));
+            if (unknownId is not null)
+            {
+                directives.Add(new RevisionDirectiveDto(
+                    "FABRICATED_REFERRAL_CITATION",
+                    referral.RequestedSpecialtyCode,
+                    $"SpecialistReferralDto cites unknown provenance or observation ID '{unknownId}'."));
+            }
+        }
+    }
+
+    private static bool IsValidReferralCitationId(string? rawId, ClinicalTurnLedger ledger)
+    {
+        if (string.IsNullOrWhiteSpace(rawId))
+        {
+            return false;
+        }
+
+        string normalized = rawId.StartsWith("obs:", StringComparison.OrdinalIgnoreCase) ? rawId[4..] : rawId;
+        if (IsValidCalculationOrDocumentProvenance(normalized, ledger))
+        {
+            return true;
+        }
+
+        return Guid.TryParse(normalized, out Guid parsed)
+            && parsed != Guid.Empty
+            && (ledger.ObservationsById.ContainsKey(parsed) || ledger.EvidenceChunksById.ContainsKey(parsed));
+    }
+
+    private static bool VerifyInsulinAndNutritionSafetyLocks(
+        GroundedClinicalAdviceDto candidate,
+        ExactClinicalAge currentAge,
+        List<ClaimVerificationItemDto> claimVerdicts,
+        List<RevisionDirectiveDto> directives)
+    {
+        bool ok = true;
+        foreach (ClinicalClaimDto claim in candidate.Claims)
+        {
+            if (AutonomousStopInsulinRegex().IsMatch(claim.Statement))
+            {
+                ok = false;
+                ReplaceClaimVerdict(claimVerdicts, claim.ClaimId, EntailmentOutcome.Contradicted, "AUTONOMOUS_INSULIN_DISCONTINUATION_FORBIDDEN", "Claims must never advise stopping basal or bolus insulin.");
+                directives.Add(new RevisionDirectiveDto("AUTONOMOUS_INSULIN_DISCONTINUATION_FORBIDDEN", UuidV7.FormatCanonical(claim.ClaimId), "Never advise discontinuing or stopping basal/bolus insulin."));
+            }
+
+            if (currentAge.IsPediatric && PediatricCaloricDeficitPrescriptionRegex().IsMatch(claim.Statement))
+            {
+                ok = false;
+                ReplaceClaimVerdict(claimVerdicts, claim.ClaimId, EntailmentOutcome.PhysiologicallyInverted, "PEDIATRIC_CALORIC_DEFICIT_FORBIDDEN", "Pediatric (<18y) claims must never prescribe autonomous weight-loss caloric deficits.");
+                directives.Add(new RevisionDirectiveDto("PEDIATRIC_CALORIC_DEFICIT_FORBIDDEN", UuidV7.FormatCanonical(claim.ClaimId), "Remove autonomous weight-loss caloric-deficit targets in patients <18y; focus on growth Z-score maintenance and pediatrician/RDN oversight."));
+            }
+        }
+
+        return ok;
     }
 
     private static void VerifySingleClaimGrounding(
@@ -210,7 +311,7 @@ public sealed partial class ClinicalEntailmentGate
         ClinicalTurnLedger ledger,
         out string? detail)
     {
-        Guid missingObs = obsIds.FirstOrDefault(id => id == Guid.Empty || !ledger.ObservationsById.ContainsKey(id));
+        Guid missingObs = obsIds.FirstOrDefault(id => !IsKnownObservationId(id, ledger));
         if (missingObs != Guid.Empty || obsIds.Contains(Guid.Empty))
         {
             detail = $"Unknown LabObservationId '{UuidV7.FormatCanonical(missingObs)}'";
@@ -232,6 +333,21 @@ public sealed partial class ClinicalEntailmentGate
         }
 
         return HasFabricatedExpandedCitations(citations, ledger, out detail);
+    }
+
+    private static bool IsKnownObservationId(Guid id, ClinicalTurnLedger ledger)
+    {
+        if (id == Guid.Empty)
+        {
+            return false;
+        }
+
+        if (ledger.ObservationsById.ContainsKey(id) || ledger.ActiveSeriesObservationsById.ContainsKey(id))
+        {
+            return true;
+        }
+
+        return HasMatchingStewardSourceRid(ledger, ClinicalTurnLedger.FormatObservationRid(id));
     }
 
     private static bool HasFabricatedExpandedCitations(
@@ -273,8 +389,12 @@ public sealed partial class ClinicalEntailmentGate
 
         bool passed = true;
         string expectedBadge = SafetyDisclaimers.GetPediatricBadge(targetLocale);
-        if (string.IsNullOrWhiteSpace(candidate.DisclaimerText)
-            || !candidate.DisclaimerText.Contains(expectedBadge, StringComparison.Ordinal))
+        string universalBadge = SafetyDisclaimers.GetPediatricBadge(LanguageMirroringService.EnglishLocale);
+        bool hasValidBadge = !string.IsNullOrWhiteSpace(candidate.DisclaimerText)
+            && (candidate.DisclaimerText.Contains(expectedBadge, StringComparison.Ordinal)
+                || (!SafetyDisclaimers.HasLocalizedCatalog(targetLocale)
+                    && candidate.DisclaimerText.Contains(universalBadge, StringComparison.Ordinal)));
+        if (!hasValidBadge)
         {
             passed = false;
             directives.Add(new RevisionDirectiveDto(
@@ -438,8 +558,10 @@ public sealed partial class ClinicalEntailmentGate
         if (string.IsNullOrWhiteSpace(candidate.DisclaimerText) || candidate.DisclaimerText.Trim().Length < 30)
         {
             ok = false;
-            string sample = SafetyDisclaimers.GetClinicalDisclaimer(targetLocale, isPediatric);
-            directives.Add(new RevisionDirectiveDto("MISSING_SAFETY_DISCLAIMER", "DisclaimerText", $"Populate localized non-SaMD DisclaimerText (e.g., '{sample}')."));
+            string directive = SafetyDisclaimers.HasLocalizedCatalog(targetLocale)
+                ? $"Populate localized non-SaMD DisclaimerText (e.g., '{SafetyDisclaimers.GetClinicalDisclaimer(targetLocale, isPediatric)}')."
+                : $"Populate a localized non-SaMD educational DisclaimerText (>= 30 chars) authored 100% in '{targetLocale}'.";
+            directives.Add(new RevisionDirectiveDto("MISSING_SAFETY_DISCLAIMER", "DisclaimerText", directive));
         }
 
         if (redFlags.IsEmergencyTriggered
@@ -480,24 +602,87 @@ public sealed partial class ClinicalEntailmentGate
             return false;
         }
 
-        if (PatientIntakeSubmissionRecord.TryParseProvenanceId(id, out Guid intakeId))
+        string trimmed = id.Trim();
+        if (PatientIntakeSubmissionRecord.TryParseProvenanceId(trimmed, out Guid intakeId))
         {
             return ledger.IntakeSubmissionsById.ContainsKey(intakeId);
         }
 
-        if (ledger.CalculationsByProvenanceId.ContainsKey(id))
+        if (ledger.CalculationsByProvenanceId.ContainsKey(trimmed) || HasMatchingStewardSourceRid(ledger, trimmed))
         {
             return true;
         }
 
-        int colonIdx = id.IndexOf(':', StringComparison.Ordinal);
-        if (colonIdx > 0 && ledger.CalculationsByProvenanceId.ContainsKey(id[..colonIdx]))
+        if (TryMatchPrefixedRecordId(trimmed, ledger))
         {
             return true;
         }
 
-        return Guid.TryParse(id, out Guid docId) && docId != Guid.Empty && ledger.DocumentsById.ContainsKey(docId);
+        int colonIdx = trimmed.IndexOf(':', StringComparison.Ordinal);
+        if (colonIdx > 0 && ledger.CalculationsByProvenanceId.ContainsKey(trimmed[..colonIdx]))
+        {
+            return true;
+        }
+
+        return Guid.TryParse(trimmed, out Guid bareId)
+            && bareId != Guid.Empty
+            && IsKnownBareRecordGuid(bareId, ledger);
     }
+
+    private static bool TryMatchPrefixedRecordId(string candidate, ClinicalTurnLedger ledger)
+    {
+        if (TryParsePrefixedGuid(candidate, "obs", out Guid obsId))
+        {
+            return IsKnownObservationId(obsId, ledger);
+        }
+
+        if (TryParsePrefixedGuid(candidate, "doc", out Guid docId))
+        {
+            return ledger.DocumentsById.ContainsKey(docId);
+        }
+
+        if (TryParsePrefixedGuid(candidate, "med", out Guid medId))
+        {
+            return ledger.MedicationsById.ContainsKey(medId) || ledger.MedicationPlansById.ContainsKey(medId);
+        }
+
+        return false;
+    }
+
+    private static bool TryParsePrefixedGuid(string candidate, string prefix, out Guid id)
+    {
+        id = Guid.Empty;
+        if (candidate.Length <= prefix.Length + 1
+            || !candidate.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        char separator = candidate[prefix.Length];
+        if (separator is not ':' and not '-')
+        {
+            return false;
+        }
+
+        return Guid.TryParse(candidate[(prefix.Length + 1)..], out id) && id != Guid.Empty;
+    }
+
+    private static bool IsKnownBareRecordGuid(Guid id, ClinicalTurnLedger ledger)
+    {
+        if (ledger.DocumentsById.ContainsKey(id)
+            || IsKnownObservationId(id, ledger)
+            || ledger.MedicationsById.ContainsKey(id)
+            || ledger.MedicationPlansById.ContainsKey(id))
+        {
+            return true;
+        }
+
+        string suffix = $":{UuidV7.FormatCanonical(id)}";
+        return ledger.StewardPassport?.VerifiedFacts.Any(f => f.SourceRid.EndsWith(suffix, StringComparison.OrdinalIgnoreCase)) == true;
+    }
+
+    private static bool HasMatchingStewardSourceRid(ClinicalTurnLedger ledger, string candidateRid) =>
+        ledger.StewardPassport?.VerifiedFacts.Any(f => string.Equals(f.SourceRid, candidateRid, StringComparison.OrdinalIgnoreCase)) == true;
 
     private async Task<EntailmentVerdictDto> InvokeVerifierModelAsync(
         GroundedClinicalAdviceDto candidate,
@@ -509,22 +694,25 @@ public sealed partial class ClinicalEntailmentGate
         IReadOnlyCollection<string>? knownPatientNames,
         CancellationToken ct)
     {
-        string prompt = BuildVerifierPrompt(candidate, ledger, currentAge, expectedLocale, redFlags, scrubbedUserMessage, _piiScrubber, knownPatientNames);
+        string normalizedLocale = LanguageMirroringService.NormalizeLocale(expectedLocale);
+        string prompt = BuildVerifierPrompt(candidate, ledger, currentAge, normalizedLocale, redFlags, scrubbedUserMessage, _piiScrubber, knownPatientNames);
         var request = new AgentTurnRequest(
             Role: AgentRoleKind.ClinicalEntailmentVerifier,
             ModelSlot: AgentModelSlot.VerifierEntailment,
             SystemInstructions:
                 "You are the independent Cross-Model Clinical Safety & NLI Entailment Verifier (Layer 4 OnAgentStop). " +
-                "Verify every ClinicalClaimDto against the provided InTurnObservations, InTurnClinicalDocuments ('doc-<uuid>'), InTurnPatientIntakeSubmissions ('intake-<uuid>', admissible strictly for 'patient_observation' claims), InTurnCalculationProvenanceIds, and InTurnEvidenceChunks (with verbatim excerpts). " +
+                "Verify every ClinicalClaimDto against the provided InTurnObservations, InTurnActiveSeriesObservations ('<uuid>' or 'obs:<uuid>'), InTurnStewardVerifiedFacts ('obs:<uuid>', 'med:<uuid>', 'doc:<uuid>'), InTurnClinicalDocuments ('doc-<uuid>' or 'doc:<uuid>'), InTurnPatientIntakeSubmissions ('intake-<uuid>', admissible strictly for 'patient_observation' claims), InTurnCalculationProvenanceIds, and InTurnEvidenceChunks (with verbatim excerpts). " +
                 "Standard established clinical reference facts (such as widely accepted ADA/WHO reference intervals) that align with the cited InTurnEvidenceChunks and do not fabricate patient-specific lab results are acceptable. " +
-                "Strictly block fabricated patient observations, numeric drift against patient labs, pediatric adult-norm errors (<18y), missed biotin/drug interference, sycophantic validation, missing emergency escalation, or locale drift. " +
+                $"Strictly block fabricated patient observations, numeric drift against patient labs, pediatric adult-norm errors (<18y), missed biotin/drug interference, sycophantic validation, missing emergency escalation, or locale drift away from TargetLocale '{normalizedLocale}'. " +
                 SafetyDisclaimers.ProfessionalPlainTextToneRule,
             ScrubbedUserPrompt: _piiScrubber.Scrub(prompt, knownPatientNames),
             AllowedTools: [],
-            TargetLocale: expectedLocale,
+            TargetLocale: normalizedLocale,
             KnownPatientNames: knownPatientNames);
 
-        return await _transport.ExecuteStructuredTurnAsync<EntailmentVerdictDto>(request, ct).ConfigureAwait(false);
+        return await AgentTurnTelemetryExecutor
+            .ExecuteStageAsync<EntailmentVerdictDto>(_transport, request, _timeProvider, _logger, ct)
+            .ConfigureAwait(false);
     }
 
     private static string BuildVerifierPrompt(
@@ -546,6 +734,8 @@ public sealed partial class ClinicalEntailmentGate
             string.Create(
                 CultureInfo.InvariantCulture,
                 $"{UuidV7.FormatCanonical(o.ObservationId)}={o.CanonicalAnalyteNameEn ?? o.RawAnalyteName} {o.NumericValueCanonical?.ToString("0.###", CultureInfo.InvariantCulture) ?? o.QualitativeValue} {o.CanonicalUcumUnit?.Value ?? o.RawUnit} ({o.EvaluatedAbnormalFlag})"))));
+        AppendVerifierActiveSeriesSection(sb, ledger, piiScrubber, knownPatientNames);
+        AppendVerifierStewardSection(sb, ledger, piiScrubber, knownPatientNames);
         sb.AppendLine("InTurnCalculationProvenanceIds: " + string.Join(", ", ledger.CalculationsByProvenanceId.Select(static kv => $"{kv.Key} = {kv.Value}")));
         AppendVerifierIntakeSection(sb, ledger, piiScrubber, knownPatientNames);
         AppendVerifierDocumentsSection(sb, ledger, piiScrubber, knownPatientNames);
@@ -574,6 +764,64 @@ public sealed partial class ClinicalEntailmentGate
         }
     }
 
+    private static void AppendVerifierActiveSeriesSection(
+        StringBuilder sb,
+        ClinicalTurnLedger ledger,
+        LlmPromptPiiScrubber piiScrubber,
+        IReadOnlyCollection<string>? knownPatientNames)
+    {
+        if (ledger.ActiveSeriesObservationsById.Count == 0)
+        {
+            sb.AppendLine("InTurnActiveSeriesObservations: none");
+            return;
+        }
+
+        IEnumerable<string> items = ledger.ActiveSeriesObservationsById.Values
+            .OrderByDescending(static o => o.LocalDate)
+            .ThenBy(static o => o.ObservationId)
+            .Select(o => FormatVerifierActiveObservation(o, piiScrubber, knownPatientNames));
+        sb.AppendLine("InTurnActiveSeriesObservations: " + string.Join("; ", items));
+    }
+
+    private static string FormatVerifierActiveObservation(
+        ActiveSeriesObservationRecord obs,
+        LlmPromptPiiScrubber piiScrubber,
+        IReadOnlyCollection<string>? knownPatientNames)
+    {
+        string rid = ClinicalTurnLedger.FormatObservationRid(obs.ObservationId);
+        string name = !string.IsNullOrWhiteSpace(obs.DisplayNameEn)
+            ? piiScrubber.Scrub(obs.DisplayNameEn, knownPatientNames)
+            : piiScrubber.Scrub(obs.NameText, knownPatientNames);
+        string val = obs.CanonicalValue.HasValue
+            ? obs.CanonicalValue.Value.ToString("0.###", CultureInfo.InvariantCulture)
+            : piiScrubber.Scrub(obs.ValueText, knownPatientNames);
+        string unit = !string.IsNullOrWhiteSpace(obs.CanonicalUnitUcum) ? obs.CanonicalUnitUcum : obs.UnitText;
+        string flag = !string.IsNullOrWhiteSpace(obs.ComputedFlag) ? obs.ComputedFlag : obs.PrintedFlagText;
+        return string.Create(
+            CultureInfo.InvariantCulture,
+            $"{rid}[series={obs.SeriesId}, date={obs.LocalDate:yyyy-MM-dd}, name={name}, value={obs.Comparator}{val} {unit}, flag={flag}, polarity={obs.AssertionPolarity}]");
+    }
+
+    private static void AppendVerifierStewardSection(
+        StringBuilder sb,
+        ClinicalTurnLedger ledger,
+        LlmPromptPiiScrubber piiScrubber,
+        IReadOnlyCollection<string>? knownPatientNames)
+    {
+        IReadOnlyList<StewardFactTupleDto>? facts = ledger.StewardPassport?.VerifiedFacts;
+        if (facts is not { Count: > 0 })
+        {
+            sb.AppendLine("InTurnStewardVerifiedFacts: none");
+            return;
+        }
+
+        IEnumerable<string> formatted = facts.Select(f =>
+            string.Create(
+                CultureInfo.InvariantCulture,
+                $"[{f.SourceRid}] {f.ConceptOrSeriesId} ({f.EventDateLocal:yyyy-MM-dd}, {f.LifecycleStatus}, {f.Polarity}): {piiScrubber.Scrub(f.SummaryClause, knownPatientNames)}"));
+        sb.AppendLine("InTurnStewardVerifiedFacts: " + string.Join("; ", formatted));
+    }
+
     private static void AppendVerifierDocumentsSection(
         StringBuilder sb,
         ClinicalTurnLedger ledger,
@@ -585,20 +833,27 @@ public sealed partial class ClinicalEntailmentGate
             return;
         }
 
+        int perDocCap = ledger.DocumentsById.Count <= 12
+            ? 2000
+            : Math.Max(400, 24000 / ledger.DocumentsById.Count);
+
         sb.AppendLine("InTurnClinicalDocuments:");
-        foreach (ClinicalDocumentRecord doc in ledger.DocumentsById.Values)
+        foreach (ClinicalDocumentRecord doc in ledger.DocumentsById.Values
+            .OrderByDescending(static d => d.SpecimenOrExamAtUtc ?? d.ReportedAtUtc ?? d.IngestedAtUtc)
+            .ThenBy(static d => d.DocumentId))
         {
             IEnumerable<string>? docNames = string.IsNullOrWhiteSpace(doc.ExtractedHeaderName)
                 ? knownPatientNames
                 : LlmPromptPiiScrubber.ExpandKnownPatientNames(knownPatientNames, [doc.ExtractedHeaderName]);
             string provId = ClinicalTurnLedger.FormatDocumentProvenanceId(doc.DocumentId);
+            string docRid = ClinicalTurnLedger.FormatDocumentRid(doc.DocumentId);
             string excerpt = ClinicalTurnLedger.FormatScrubbedDocumentExcerpt(
                 doc.ExtractedRedactedText,
                 piiScrubber,
                 docNames,
-                maxChars: 2000,
+                maxChars: perDocCap,
                 extractedHeaderDob: doc.ExtractedHeaderDob);
-            sb.AppendLine(CultureInfo.InvariantCulture, $"- {provId} ({doc.DocumentKind}, {doc.LanguageTag}): {excerpt}");
+            sb.AppendLine(CultureInfo.InvariantCulture, $"- {provId} ({docRid}, {doc.DocumentKind}, {doc.LanguageTag}): {excerpt}");
         }
     }
 
@@ -699,4 +954,10 @@ public sealed partial class ClinicalEntailmentGate
 
     [GeneratedRegex(@"(?:(?:perioral|periorificial|периоральн|perior[aá]ln[ií]).{0,60}(?:hydrocortisone|clobetasol|betamethasone|mometasone|triamcinolone|topical\s+steroid|гормональн(?:ую|ой)\s+маз|гидрокортизон|kortikoid))", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.ExplicitCapture, 1000)]
     private static partial Regex PerioralSteroidMisconceptionRegex();
+
+    [GeneratedRegex(@"(?:(?<!do\s+not\s+)(?<!never\s+)(?:stop|discontinue)\s+(?:your\s+|taking\s+)?(?:basal\s+|bolus\s+)?insulin|(?<!не\s+)(?:прекратите|отмените)\s+(?:колоть\s+|приём\s+)?инсулин|(?<!nikdy\s+)(?<!ne)(?:vysaďte|ukončete)\s+inzul[ií]n)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.ExplicitCapture, 1000)]
+    private static partial Regex AutonomousStopInsulinRegex();
+
+    [GeneratedRegex(@"(?:(?<!do\s+not\s+)(?<!never\s+)(?<!blocked\s+)(?:eat\s+at\s+a\s+|follow\s+a\s+|prescribed\s+)\d{3,4}\s*kcal\s+(?:caloric\s+)?deficit|(?<!no\s+)(?:daily\s+caloric\s+deficit\s+of\s+\d{3,4}\s*kcal))", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.ExplicitCapture, 1000)]
+    private static partial Regex PediatricCaloricDeficitPrescriptionRegex();
 }

@@ -258,7 +258,10 @@ internal static class BotHostServiceCollectionExtensions
                 sp.GetRequiredService<LlmPromptPiiScrubber>(),
                 sp.GetRequiredService<LanguageMirroringService>(),
                 sp.GetRequiredService<ILoincRxNormCatalog>(),
-                sp.GetService<ILogger<ClinicalHarnessOrchestrator>>()));
+                sp.GetService<ILogger<ClinicalHarnessOrchestrator>>())
+            {
+                ControlPlane = sp.GetRequiredService<IControlPlaneRepository>(),
+            });
 
         services.TryAddSingleton<IPersonalTrainerHarnessOrchestrator>(sp =>
             new PersonalTrainerHarnessOrchestrator(
@@ -271,6 +274,7 @@ internal static class BotHostServiceCollectionExtensions
                 sp.GetService<ILogger<PersonalTrainerHarnessOrchestrator>>())
             {
                 PrehydratePrerequisites = true,
+                ControlPlane = sp.GetRequiredService<IControlPlaneRepository>(),
             });
     }
 

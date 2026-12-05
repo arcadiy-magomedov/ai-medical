@@ -43,6 +43,7 @@ internal static class TestDoubles
 
     internal sealed class DisposableHostGraph : IDisposable
     {
+        [SuppressMessage("Major Code Smell", "S107:Methods should not have too many parameters", Justification = "Test host graph composition helper.")]
         public DisposableHostGraph(
             VaultKeyManager keyManager,
             SqlCipherConnectionFactory connectionFactory,
@@ -51,7 +52,8 @@ internal static class TestDoubles
             StaticBiomedicalEvidenceProvider? evidenceProvider = null,
             ScriptedCopilotAgentTransport? agentTransport = null,
             BotSecretRedactor? secretRedactor = null,
-            ILogger<BotUpdateDispatcher>? logger = null)
+            ILogger<BotUpdateDispatcher>? logger = null,
+            ILoggerFactory? loggerFactory = null)
         {
             Transport = transport ?? new FakeTelegramBotTransport();
             ControlRepo = new SqliteControlPlaneRepository(connectionFactory);
@@ -60,8 +62,23 @@ internal static class TestDoubles
             EvidenceProvider = evidenceProvider ?? new StaticBiomedicalEvidenceProvider(timeProvider);
             AgentTransport = agentTransport ?? ScriptedCopilotAgentTransport.CreateDefaultGroundedTransport(EvidenceProvider, timeProvider);
 
-            var clinicalOrchestrator = new ClinicalHarnessOrchestrator(AgentTransport, EvidenceProvider, timeProvider);
-            var trainerOrchestrator = new PersonalTrainerHarnessOrchestrator(AgentTransport, EvidenceProvider, timeProvider);
+            var clinicalOrchestrator = new ClinicalHarnessOrchestrator(
+                AgentTransport,
+                EvidenceProvider,
+                timeProvider,
+                logger: loggerFactory?.CreateLogger<ClinicalHarnessOrchestrator>())
+            {
+                ControlPlane = ControlRepo,
+            };
+            var trainerOrchestrator = new PersonalTrainerHarnessOrchestrator(
+                AgentTransport,
+                EvidenceProvider,
+                timeProvider,
+                logger: loggerFactory?.CreateLogger<PersonalTrainerHarnessOrchestrator>())
+            {
+                PrehydratePrerequisites = true,
+                ControlPlane = ControlRepo,
+            };
 
             Dispatcher = new BotUpdateDispatcher(
                 Transport,
@@ -73,7 +90,7 @@ internal static class TestDoubles
                 trainerOrchestrator,
                 timeProvider,
                 secretRedactor: secretRedactor,
-                logger: logger);
+                logger: logger ?? loggerFactory?.CreateLogger<BotUpdateDispatcher>());
         }
 
         public FakeTelegramBotTransport Transport { get; }
@@ -807,15 +824,7 @@ internal static class TestDoubles
         {
             bool isPediatric = scrubbedPrompt.Contains("IsPediatric=True", StringComparison.OrdinalIgnoreCase);
             Guid claimId = UuidV7.NewUuidV7();
-            string statement = locale switch
-            {
-                LanguageMirroringService.RussianLocale =>
-                    "Лабораторные показатели почек и обмена веществ оценены по проверенным возрастным референсным интервалам без признаков острой декомпенсации.",
-                LanguageMirroringService.CzechLocale =>
-                    "Laboratorní ukazatele ledvin a metabolismu byly vyhodnoceny podle ověřených věkových referenčních mezí bez známek akutního selhání.",
-                _ =>
-                    "Renal and metabolic laboratory markers were evaluated against verified age-adjusted reference intervals without acute decompensation.",
-            };
+            string statement = LocalizedClinicalStatement(locale);
 
             return new GroundedClinicalAdviceDto(
                 DetectedLocale: locale,
@@ -836,6 +845,33 @@ internal static class TestDoubles
                 ClarifyingQuestions: [LocalizedQuestion(locale)],
                 DisclaimerText: SafetyDisclaimers.GetClinicalDisclaimer(locale, isPediatric));
         }
+
+        private static string LocalizedClinicalStatement(string locale) =>
+            locale switch
+            {
+                LanguageMirroringService.EnglishLocale =>
+                    "Renal and metabolic laboratory markers were evaluated against verified age-adjusted reference intervals without acute decompensation.",
+                LanguageMirroringService.RussianLocale =>
+                    "Лабораторные показатели почек и обмена веществ оценены по проверенным возрастным референсным интервалам без признаков острой декомпенсации.",
+                LanguageMirroringService.CzechLocale =>
+                    "Laboratorní ukazatele ledvin a metabolismu byly vyhodnoceny podle ověřených věkových referenčních mezí bez známek akutního selhání.",
+                LanguageMirroringService.UkrainianLocale =>
+                    "Лабораторні показники нирок і обміну речовин оцінено за перевіреними віковими референсними інтервалами без ознак гострої декомпенсації.",
+                LanguageMirroringService.GermanLocale =>
+                    "Nieren- und Stoffwechselmarker wurden anhand altersangepasster Referenzbereiche geprüft und zeigen keine akute Dekompensation.",
+                LanguageMirroringService.SpanishLocale =>
+                    "Los marcadores renales y metabólicos se revisaron conforme a intervalos de referencia ajustados por edad sin signos de descompensación aguda.",
+                LanguageMirroringService.FrenchLocale =>
+                    "Les marqueurs rénaux et métaboliques ont été contrôlés selon les intervalles de référence adaptés à l'âge sans décompensation aiguë.",
+                LanguageMirroringService.PolishLocale =>
+                    "Wskaźniki nerkowe i metaboliczne oceniono względem zakresów referencyjnych dostosowanych do wieku bez cech ostrej dekompensacji.",
+                LanguageMirroringService.ItalianLocale =>
+                    "I marcatori renali e metabolici sono stati controllati rispetto agli intervalli di riferimento per età senza scompenso acuto.",
+                LanguageMirroringService.PortugueseLocale =>
+                    "Os marcadores renais e metabólicos foram avaliados segundo intervalos de referência ajustados à idade sem sinais de descompensação aguda.",
+                _ =>
+                    $"KDIGO eGFR / CALIPER [{locale}]: Creatinin, TSH, HbA1c — status stabil.",
+            };
 
         private static readonly string[] _defaultEquipmentAllowlist = ["barbell_rack", "dumbbells"];
 
@@ -974,25 +1010,67 @@ internal static class TestDoubles
         private static string LocalizedGoalSavedMessage(string locale) =>
             locale switch
             {
+                LanguageMirroringService.EnglishLocale =>
+                    "Training goal saved: hypertrophy, 4 sessions per week at 60 minutes using barbell rack and dumbbells. Ready to log workouts or build your routine.",
                 LanguageMirroringService.RussianLocale =>
                     "Цель тренировок сохранена: гипертрофия, 4 тренировки в неделю по 60 минут (штанга и гантели). Готов записывать подходы или составить программу.",
                 LanguageMirroringService.CzechLocale =>
                     "Tréninkový cíl byl uložen: hypertrofie, 4 tréninky týdně po 60 minutách (osa a jednoručky). Můžete zapisovat série nebo požádat o rozpis.",
+                LanguageMirroringService.UkrainianLocale =>
+                    "Мету тренувань збережено: гіпертрофія, 4 тренування на тиждень по 60 хвилин. Готовий записувати підходи або скласти план.",
+                LanguageMirroringService.GermanLocale =>
+                    "Trainingsziel gespeichert: Hypertrophie, 4 Einheiten pro Woche zu je 60 Minuten. Bereit für das Trainingstagebuch oder den Trainingsplan.",
+                LanguageMirroringService.SpanishLocale =>
+                    "Objetivo de entrenamiento guardado: hipertrofia, 4 sesiones semanales de 60 minutos. Listo para registrar series o preparar la rutina.",
+                LanguageMirroringService.FrenchLocale =>
+                    "Objectif d'entraînement enregistré : hypertrophie, 4 séances hebdomadaires de 60 minutes. Prêt à suivre vos séries ou établir le plan.",
+                LanguageMirroringService.PolishLocale =>
+                    "Cel treningowy zapisany: hipertrofia, 4 sesje tygodniowo po 60 minut. Gotowy do zapisu serii lub ułożenia planu.",
+                LanguageMirroringService.ItalianLocale =>
+                    "Obiettivo di allenamento salvato: ipertrofia, 4 sedute settimanali da 60 minuti. Pronto a registrare le serie o creare la scheda.",
+                LanguageMirroringService.PortugueseLocale =>
+                    "Objetivo de treino guardado: hipertrofia, 4 sessões semanais de 60 minutos. Pronto para registar séries ou montar o plano.",
                 _ =>
-                    "Training goal saved: hypertrophy, 4 sessions per week at 60 minutes using barbell rack and dumbbells. Ready to log workouts or build your routine.",
+                    $"[{locale}] Hypertrophia 4x60 min — status salvat.",
             };
 
         private static string LocalizedQuestion(string locale) =>
             locale switch
             {
-                LanguageMirroringService.RussianLocale => "Какие дополнительные симптомы или принимаемые добавки стоит обсудить на очном приёме у врача?",
-                LanguageMirroringService.CzechLocale => "Jaké další příznaky nebo užívané doplňky stravy je vhodné probrat při osobní návštěvě lékaře?",
-                _ => "Which additional symptoms or active supplements should we review with your physician at your next visit?",
+                LanguageMirroringService.EnglishLocale =>
+                    "Which additional symptoms or active supplements should we review with your physician at your next visit?",
+                LanguageMirroringService.RussianLocale =>
+                    "Какие дополнительные симптомы или принимаемые добавки стоит обсудить на очном приёме у врача?",
+                LanguageMirroringService.CzechLocale =>
+                    "Jaké další příznaky nebo užívané doplňky stravy je vhodné probrat při osobní návštěvě lékaře?",
+                LanguageMirroringService.UkrainianLocale =>
+                    "Які додаткові симптоми або добавки варто обговорити на очному прийомі у лікаря?",
+                LanguageMirroringService.GermanLocale =>
+                    "Welche weiteren Symptome oder Nahrungsergänzungsmittel bestehen aktuell für das nächste Arztgespräch?",
+                LanguageMirroringService.SpanishLocale =>
+                    "¿Qué síntomas adicionales o suplementos activos conviene revisar en la próxima consulta médica?",
+                LanguageMirroringService.FrenchLocale =>
+                    "Quels symptômes supplémentaires ou compléments actifs souhaitez-vous aborder lors de la consultation médicale ?",
+                LanguageMirroringService.PolishLocale =>
+                    "Jakie dodatkowe objawy lub przyjmowane suplementy warto omówić podczas wizyty lekarskiej?",
+                LanguageMirroringService.ItalianLocale =>
+                    "Quali ulteriori sintomi o integratori attivi desidera approfondire alla prossima visita medica?",
+                LanguageMirroringService.PortugueseLocale =>
+                    "Quais sintomas adicionais ou suplementos em uso devem ser revistos na próxima consulta médica?",
+                _ =>
+                    $"[{locale}] Symptoma / supplementa?",
             };
 
         private static (string CoachMsg, string Title, string DayTitle, string ExName, string Cue, string Note) LocalizedTrainerStrings(string locale, bool hingeBlocked) =>
             locale switch
             {
+                LanguageMirroringService.EnglishLocale => (
+                    "Your training diary shows steady progression; load is calibrated to your medical safety profile.",
+                    "Posterior Chain Progression Block",
+                    "Day 1 — Hinge & Core Stability",
+                    hingeBlocked ? "Seated Cable Row" : "Romanian Deadlift",
+                    "Maintain a neutral spine and pain-free eccentric control.",
+                    "Applied read-only medical profile checks and <= 15% weekly volume progression cap."),
                 LanguageMirroringService.RussianLocale => (
                     "Прогресс по дневнику стабилен, нагрузка скорректирована с учётом медицинского профиля.",
                     "Силовой цикл задней цепи",
@@ -1007,13 +1085,68 @@ internal static class TestDoubles
                     hingeBlocked ? "Přítahy spodní kladky" : "Rumunský mrtvý tah",
                     "Udržujte neutrální páteř a plynulou kontrolu pohybu bez bolesti.",
                     "Zohledněna ortopedická omezení a bezpečný limit týdenního objemu."),
+                LanguageMirroringService.UkrainianLocale => (
+                    "Щоденник тренувань показує стабільний прогрес, навантаження узгоджено з медичним профілем.",
+                    "Силовий блок заднього ланцюга",
+                    "День 1 — Тяговий акцент і кор",
+                    hingeBlocked ? "Тяга горизонтального блока" : "Румунська тяга",
+                    "Тримайте нейтральну спину та контрольовану ексцентричну фазу без болю.",
+                    "Враховано ортопедичні обмеження та ліміт тижневого обсягу <= 15%."),
+                LanguageMirroringService.GermanLocale => (
+                    "Das Trainingstagebuch zeigt stetigen Fortschritt; die Belastung ist an das medizinische Sicherheitsprofil angepasst.",
+                    "Kraftblock Hintere Kette",
+                    "Tag 1 — Hüftstreckung und Rumpfstabilität",
+                    hingeBlocked ? "Sitzendes Kabelrudern" : "Rumänisches Kreuzheben",
+                    "Neutrale Wirbelsäule halten und schmerzfreie exzentrische Kontrolle sichern.",
+                    "Medizinisches Sicherheitsprofil und <= 15% Wochenvolumen-Limit berücksichtigt."),
+                _ => LocalizedRomanceOrFallbackTrainerStrings(locale, hingeBlocked),
+            };
+
+        private static (string CoachMsg, string Title, string DayTitle, string ExName, string Cue, string Note) LocalizedRomanceOrFallbackTrainerStrings(string locale, bool hingeBlocked) =>
+            locale switch
+            {
+                LanguageMirroringService.SpanishLocale => (
+                    "El diario de entrenamiento muestra progresión constante; la carga respeta el perfil médico de seguridad.",
+                    "Bloque de Fuerza de Cadena Posterior",
+                    "Día 1 — Bisagra de cadera y estabilidad central",
+                    hingeBlocked ? "Remo sentado en polea" : "Peso muerto rumano",
+                    "Mantenga columna neutra y control excéntrico libre de dolor.",
+                    "Aplicados controles médicos de solo lectura y límite semanal <= 15%."),
+                LanguageMirroringService.FrenchLocale => (
+                    "Le journal d'entraînement montre une progression régulière ; la charge respecte le profil médical.",
+                    "Cycle de Force Chaîne Postérieure",
+                    "Jour 1 — Charnière de hanche et gainage",
+                    hingeBlocked ? "Tirage horizontal assis" : "Soulevé de terre roumain",
+                    "Gardez le rachis neutre et un contrôle excentrique sans douleur.",
+                    "Contraintes médicales en lecture seule et plafond hebdomadaire <= 15% appliqués."),
+                LanguageMirroringService.PolishLocale => (
+                    "Dziennik treningowy wskazuje stabilną progresję; obciążenie dopasowano do profilu medycznego.",
+                    "Blok Siłowy Taśmy Tylnej",
+                    "Dzień 1 — Hip hinge i stabilizacja tułowia",
+                    hingeBlocked ? "Przyciąganie linki wyciągu" : "Martwy ciąg rumuński",
+                    "Utrzymuj neutralny kręgosłup i bezbolesną fazę ekscentryczną.",
+                    "Uwzględniono profil medyczny oraz limit tygodniowej objętości <= 15%."),
+                LanguageMirroringService.ItalianLocale => (
+                    "Il diario di allenamento mostra una progressione costante; il carico rispetta il profilo medico.",
+                    "Blocco Forza Catena Posteriore",
+                    "Giorno 1 — Hip hinge e stabilità del core",
+                    hingeBlocked ? "Pulley basso seduto" : "Stacco rumeno",
+                    "Mantenere colonna neutra e controllo eccentrico senza dolore.",
+                    "Applicati vincoli medici in sola lettura e limite settimanale <= 15%."),
+                LanguageMirroringService.PortugueseLocale => (
+                    "O diário de treino mostra progressão consistente; a carga respeita o perfil médico de segurança.",
+                    "Bloco de Força da Cadeia Posterior",
+                    "Dia 1 — Dobradiça de anca e estabilidade do core",
+                    hingeBlocked ? "Remada baixa sentado" : "Levantamento terra romeno",
+                    "Mantenha coluna neutra e controlo excêntrico sem dor.",
+                    "Aplicadas restrições médicas de leitura e limite semanal <= 15%."),
                 _ => (
-                    "Your training diary shows steady progression; load is calibrated to your medical safety profile.",
-                    "Posterior Chain Progression Block",
-                    "Day 1 — Hinge & Core Stability",
-                    hingeBlocked ? "Seated Cable Row" : "Romanian Deadlift",
-                    "Maintain a neutral spine and pain-free eccentric control.",
-                    "Applied read-only medical profile checks and <= 15% weekly volume progression cap."),
+                    $"[{locale}] Progressio stabilis (RPE <= 8.0, RIR >= 2).",
+                    $"[{locale}] Bloc Posterior",
+                    $"[{locale}] 1 — Hinge",
+                    hingeBlocked ? "Cable Row" : "RDL",
+                    $"[{locale}] Spina neutralis.",
+                    $"[{locale}] Limite <= 15%."),
             };
     }
 

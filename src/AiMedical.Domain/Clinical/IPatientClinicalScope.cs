@@ -170,6 +170,17 @@ public interface IPatientClinicalScope
     Task<CopilotSessionBinding?> GetActiveCopilotSessionAsync(CancellationToken ct);
 
     /// <summary>
+    /// Retrieves the active purpose-isolated <see cref="CopilotSessionBinding"/> (<c>clinical</c>, <c>nutritionist</c>, <c>diabetologist</c>, or <c>personal_trainer</c>) for the bound patient (<c>SPEC-14</c>).
+    /// </summary>
+    /// <param name="sessionPurpose">Target specialist session purpose.</param>
+    /// <param name="ct">Cancellation token.</param>
+    /// <returns>The active <see cref="CopilotSessionBinding"/> for <paramref name="sessionPurpose"/>, or <see langword="null"/>.</returns>
+    Task<CopilotSessionBinding?> GetActiveCopilotSessionAsync(TopicPurpose sessionPurpose, CancellationToken ct) =>
+        sessionPurpose == TopicPurpose.Clinical
+            ? GetActiveCopilotSessionAsync(ct)
+            : Task.FromResult<CopilotSessionBinding?>(null);
+
+    /// <summary>
     /// Creates or rotates the clinical <see cref="CopilotSessionBinding"/> (<c>session_purpose = 'clinical'</c>) for the bound patient.
     /// </summary>
     /// <param name="copilotSessionId">New <c>Microsoft.Copilot.SDK</c> session identifier.</param>
@@ -184,6 +195,52 @@ public interface IPatientClinicalScope
         string lastUserLanguageTag,
         DateTimeOffset timestampUtc,
         CancellationToken ct);
+
+    /// <summary>
+    /// Creates or rotates a purpose-isolated <see cref="CopilotSessionBinding"/> (<c>UNIQUE (patient_id, session_purpose)</c>) for the bound patient (<c>SPEC-14</c>).
+    /// </summary>
+    /// <param name="sessionPurpose">Target specialist session purpose.</param>
+    /// <param name="copilotSessionId">New <c>Microsoft.Copilot.SDK</c> session identifier.</param>
+    /// <param name="clinicalModeSnapshot">Current pediatric/adult mode snapshot.</param>
+    /// <param name="lastUserLanguageTag">Detected BCP-47 user turn language tag.</param>
+    /// <param name="timestampUtc">UTC operation timestamp.</param>
+    /// <param name="ct">Cancellation token.</param>
+    /// <returns>The persisted <see cref="CopilotSessionBinding"/>.</returns>
+    Task<CopilotSessionBinding> UpsertCopilotSessionAsync(
+        TopicPurpose sessionPurpose,
+        string copilotSessionId,
+        ClinicalMode clinicalModeSnapshot,
+        string lastUserLanguageTag,
+        DateTimeOffset timestampUtc,
+        CancellationToken ct) =>
+        sessionPurpose == TopicPurpose.Clinical
+            ? UpsertCopilotSessionAsync(copilotSessionId, clinicalModeSnapshot, lastUserLanguageTag, timestampUtc, ct)
+            : Task.FromResult(new CopilotSessionBinding(
+                SessionBindingId: UuidV7.NewUuidV7(timestampUtc),
+                PatientId: ExecutionScope.PatientId,
+                SessionPurpose: sessionPurpose,
+                CopilotSessionId: copilotSessionId,
+                PreviousCopilotSessionId: null,
+                SessionState: CopilotSessionState.Active,
+                ClinicalModeSnapshot: clinicalModeSnapshot,
+                LastUserLanguageTag: lastUserLanguageTag,
+                CreatedAtUtc: timestampUtc,
+                LastTurnAtUtc: timestampUtc,
+                RotatedAtUtc: null,
+                ClosedAtUtc: null));
+
+    /// <summary>
+    /// Reads a strictly read-only summary of logged Personal Trainer sessions and active training goals for Clinical Nutritionist fueling alignment (<c>SPEC-14</c>).
+    /// </summary>
+    /// <param name="lookbackDays">Number of lookback days (<c>7..90</c>).</param>
+    /// <param name="asOfUtc">Reference UTC timestamp.</param>
+    /// <param name="ct">Cancellation token.</param>
+    /// <returns>Read-only <see cref="NutritionTrainingLoadSummaryDto"/> for the bound patient.</returns>
+    Task<NutritionTrainingLoadSummaryDto> GetTrainingLoadSummaryAsync(
+        int lookbackDays,
+        DateTimeOffset asOfUtc,
+        CancellationToken ct) =>
+        Task.FromResult(NutritionTrainingLoadSummaryDto.Empty(lookbackDays));
 
     /// <summary>
     /// Queries active unified series observations from <c>v_active_observations</c> for the bound patient (<c>SPEC-09</c> &amp; <c>SPEC-11</c>).

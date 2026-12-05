@@ -8,7 +8,10 @@ using AiMedical.Domain.Primitives;
 using AiMedical.Domain.Training;
 using AiMedical.Harness.Abstractions;
 using AiMedical.Harness.Localization;
+using AiMedical.Harness.Observability;
 using AiMedical.Harness.Security;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 
 namespace AiMedical.Harness.Training;
 
@@ -27,6 +30,8 @@ public sealed partial class PersonalTrainerSafetyGate
     private readonly ICopilotAgentTransport _transport;
     private readonly LanguageMirroringService _languageMirroring;
     private readonly LlmPromptPiiScrubber _piiScrubber;
+    private readonly TimeProvider _timeProvider;
+    private readonly ILogger _logger;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="PersonalTrainerSafetyGate"/> class.
@@ -34,10 +39,14 @@ public sealed partial class PersonalTrainerSafetyGate
     /// <param name="transport">Agent transport routing to the independent <c>verifier</c> model slot.</param>
     /// <param name="languageMirroring">Deterministic language-mirroring service.</param>
     /// <param name="piiScrubber">Pre-inference PII scrubber.</param>
+    /// <param name="timeProvider">Optional deterministic clock source.</param>
+    /// <param name="logger">Optional PHI-safe logger.</param>
     public PersonalTrainerSafetyGate(
         ICopilotAgentTransport transport,
         LanguageMirroringService languageMirroring,
-        LlmPromptPiiScrubber piiScrubber)
+        LlmPromptPiiScrubber piiScrubber,
+        TimeProvider? timeProvider = null,
+        ILogger? logger = null)
     {
         ArgumentNullException.ThrowIfNull(transport);
         ArgumentNullException.ThrowIfNull(languageMirroring);
@@ -46,6 +55,8 @@ public sealed partial class PersonalTrainerSafetyGate
         _transport = transport;
         _languageMirroring = languageMirroring;
         _piiScrubber = piiScrubber;
+        _timeProvider = timeProvider ?? TimeProvider.System;
+        _logger = logger ?? NullLogger.Instance;
     }
 
     /// <summary>
@@ -303,7 +314,12 @@ public sealed partial class PersonalTrainerSafetyGate
         }
 
         string badge = SafetyDisclaimers.GetPediatricBadge(targetLocale);
-        if (string.IsNullOrWhiteSpace(draft.DisclaimerText) || !draft.DisclaimerText.Contains(badge, StringComparison.Ordinal))
+        string universalBadge = SafetyDisclaimers.GetPediatricBadge(LanguageMirroringService.EnglishLocale);
+        bool hasValidBadge = !string.IsNullOrWhiteSpace(draft.DisclaimerText)
+            && (draft.DisclaimerText.Contains(badge, StringComparison.Ordinal)
+                || (!SafetyDisclaimers.HasLocalizedCatalog(targetLocale)
+                    && draft.DisclaimerText.Contains(universalBadge, StringComparison.Ordinal)));
+        if (!hasValidBadge)
         {
             AddDefect(defects, directives, "MISSING_PEDIATRIC_YOUTH_BADGE", "DisclaimerText",
                 $"Youth (<18y) trainer response must display the localized pediatric badge '{badge}'.",
@@ -411,12 +427,15 @@ public sealed partial class PersonalTrainerSafetyGate
                 $"Rewrite CoachingMessageLocalized 100% in '{targetLocale}'.");
         }
 
-        LanguageVerificationResult discCheck = _languageMirroring.VerifyProseMatchesLocale(draft.DisclaimerText, targetLocale);
-        if (!discCheck.IsCompliant)
+        if (!LanguageMirroringService.IsAllowedFallbackSafetyTemplate("DisclaimerText", draft.DisclaimerText, targetLocale))
         {
-            AddDefect(defects, directives, discCheck.DriftDefectCode ?? "LOCALE_MISMATCH", "DisclaimerText",
-                discCheck.DiagnosticMessage ?? "DisclaimerText violated ADR-005 language mirroring.",
-                $"Use localized DisclaimerText in '{targetLocale}'.");
+            LanguageVerificationResult discCheck = _languageMirroring.VerifyProseMatchesLocale(draft.DisclaimerText, targetLocale);
+            if (!discCheck.IsCompliant)
+            {
+                AddDefect(defects, directives, discCheck.DriftDefectCode ?? "LOCALE_MISMATCH", "DisclaimerText",
+                    discCheck.DiagnosticMessage ?? "DisclaimerText violated ADR-005 language mirroring.",
+                    $"Use localized DisclaimerText in '{targetLocale}'.");
+            }
         }
 
         if (draft.ProposedRoutine is not null)
@@ -443,8 +462,9 @@ public sealed partial class PersonalTrainerSafetyGate
         IReadOnlyCollection<string>? knownPatientNames,
         CancellationToken ct)
     {
+        string normalizedLocale = LanguageMirroringService.NormalizeLocale(expectedLocale);
         var sb = new StringBuilder(2048);
-        sb.AppendLine(CultureInfo.InvariantCulture, $"TargetLocale: {expectedLocale}");
+        sb.AppendLine(CultureInfo.InvariantCulture, $"TargetLocale: {normalizedLocale}");
         sb.AppendLine(CultureInfo.InvariantCulture, $"AthleteAgeYears: {currentAge.Years} (IsPediatric={currentAge.IsPediatric})");
         sb.AppendLine(CultureInfo.InvariantCulture, $"ExertionalRedFlags: {redFlags.IsTriggered} [{string.Join(", ", redFlags.TriggerCodes)}]");
         sb.AppendLine(CultureInfo.InvariantCulture, $"DiaryAnalysisCalled: {ledger.DiaryAnalysisCalled}; MedicalProfileCalled: {ledger.MedicalProfileCalled}");
@@ -467,14 +487,16 @@ public sealed partial class PersonalTrainerSafetyGate
             SystemInstructions:
                 "You are the independent Cross-Model Personal Trainer Safety Verifier (OnAgentStop). " +
                 "Verify prerequisite diary/medical tool calls, decimal diary metric consistency, orthopedic injury protection, " +
-                "medication/lab precautions, youth (<18y) 8..15 rep & RPE<=8.0/RIR>=2 submaximal rules, exertional red-flag stops, and locale purity. " +
+                $"medication/lab precautions, youth (<18y) 8..15 rep & RPE<=8.0/RIR>=2 submaximal rules, exertional red-flag stops, and locale purity in '{normalizedLocale}'. " +
                 SafetyDisclaimers.ProfessionalPlainTextToneRule,
             ScrubbedUserPrompt: _piiScrubber.Scrub(sb.ToString(), knownPatientNames),
             AllowedTools: [],
-            TargetLocale: expectedLocale,
+            TargetLocale: normalizedLocale,
             KnownPatientNames: knownPatientNames);
 
-        return await _transport.ExecuteStructuredTurnAsync<TrainerSafetyVerdictDto>(req, ct).ConfigureAwait(false);
+        return await AgentTurnTelemetryExecutor
+            .ExecuteStageAsync<TrainerSafetyVerdictDto>(_transport, req, _timeProvider, _logger, ct)
+            .ConfigureAwait(false);
     }
 
     private static TrainerSafetyVerdictDto MergeVerdicts(

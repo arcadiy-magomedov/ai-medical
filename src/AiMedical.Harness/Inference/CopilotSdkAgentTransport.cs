@@ -3,6 +3,7 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using AiMedical.Domain.Configuration;
 using AiMedical.Harness.Abstractions;
+using AiMedical.Harness.Observability;
 using Microsoft.Copilot;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.Logging;
@@ -59,6 +60,13 @@ public sealed partial class CopilotSdkAgentTransport : ICopilotAgentTransport
         where TResponse : class
     {
         ArgumentNullException.ThrowIfNull(request);
+        if (AgentTurnTelemetryExecutor.Current is null)
+        {
+            return await AgentTurnTelemetryExecutor
+                .ExecuteStageAsync<TResponse>(this, request, TimeProvider.System, _logger, ct)
+                .ConfigureAwait(false);
+        }
+
         ObjectDisposedException.ThrowIf(!TryAcquireLifecycleLease(), this);
 
         try
@@ -283,6 +291,7 @@ public sealed partial class CopilotSdkAgentTransport : ICopilotAgentTransport
         CancellationToken ct)
         where TResponse : class
     {
+        AgentTurnTelemetryExecutor.Current?.MarkSchemaFallbackUsed();
         CreateSessionOptions fallbackOptions = CreateAttemptSessionOptions(request, forceNullModel, ct);
         JsonElement schemaElement = AIJsonUtilities.CreateJsonSchema(typeof(TResponse), serializerOptions: _schemaGeneratorOptions);
         string fallbackPrompt = BuildRawJsonFallbackPrompt(request.ScrubbedUserPrompt, schemaElement);

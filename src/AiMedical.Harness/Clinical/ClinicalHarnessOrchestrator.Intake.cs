@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Text;
 using AiMedical.Domain.Clinical;
+using AiMedical.Domain.Observability;
 using AiMedical.Domain.Primitives;
 using AiMedical.Domain.Steward;
 using AiMedical.Domain.Ui;
@@ -72,8 +73,7 @@ public sealed partial class ClinicalHarnessOrchestrator
 
             if (postIntakeFlags.HasAcuteSymptomRedFlag)
             {
-                LogEmergencyShortCircuit(_logger, postIntakeFlags.TriggerCodes.Count, detectedLocale);
-                terminalOrParkedResult = BuildEmergencyShortCircuitResult(postIntakeFlags, ctx.Ledger, currentAge, detectedLocale);
+                terminalOrParkedResult = RecordAndBuildEmergencyResult(postIntakeFlags, ctx.Ledger, currentAge, detectedLocale);
                 return true;
             }
 
@@ -83,6 +83,19 @@ public sealed partial class ClinicalHarnessOrchestrator
 
         terminalOrParkedResult = BuildParkedIntakeTurnResult(captured, triage, ctx.Ledger, redFlags, currentAge, detectedLocale);
         return true;
+    }
+
+    private ClinicalTurnResultDto RecordAndBuildEmergencyResult(
+        ClinicalRedFlagDetectionResult redFlags,
+        ClinicalTurnLedger ledger,
+        ExactClinicalAge currentAge,
+        string detectedLocale)
+    {
+        LogEmergencyShortCircuit(_logger, redFlags.TriggerCodes.Count, detectedLocale);
+        AiMedicalTelemetry.RecordClaimGroundingRatio(1.0);
+        AiMedicalTelemetry.RecordClinicalGateVerdict("emergency", "allow", AiMedicalTelemetry.OutcomeEmergencyShortCircuit);
+        LogClinicalGateVerdict(_logger, "emergency", "allow", AiMedicalTelemetry.OutcomeEmergencyShortCircuit, 1.0, "NONE");
+        return BuildEmergencyShortCircuitResult(redFlags, ledger, currentAge, detectedLocale);
     }
 
     private ClinicalTurnResultDto BuildParkedIntakeTurnResult(

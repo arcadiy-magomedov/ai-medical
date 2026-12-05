@@ -5,6 +5,7 @@ using AiMedical.Bot.Host.Transport;
 using AiMedical.Domain.Clinical;
 using AiMedical.Domain.ControlPlane;
 using AiMedical.Domain.Ingestion;
+using AiMedical.Domain.Observability;
 using AiMedical.Domain.Ports;
 using AiMedical.Domain.Primitives;
 using AiMedical.Harness.Abstractions;
@@ -37,10 +38,12 @@ internal sealed partial class BotUpdateDispatcher
         byte[] rawBytes,
         string detectedLocale,
         DateTimeOffset nowUtc,
+        long ingestStartTs,
         CancellationToken ct)
     {
         if (!PreEgressVisionPrivacyGate.TryStripMetadataInMemory(rawBytes, out byte[] sanitizedBytes, out string cleanMimeType))
         {
+            RecordUploadCompletion("unsupported_mime", "application/octet-stream", "not_evaluated", 0, ingestStartTs);
             await SendUnsupportedAttachmentReplyAsync(update.ChatId, update.MessageThreadId, detectedLocale, ct).ConfigureAwait(false);
             return;
         }
@@ -52,6 +55,7 @@ internal sealed partial class BotUpdateDispatcher
             if (string.IsNullOrWhiteSpace(captionText)
                 && await IsDuplicateDocumentAsync(clinicalScope, sha256Hex, update.ChatId, update.MessageThreadId, activePatient.DisplayName, detectedLocale, ct).ConfigureAwait(false))
             {
+                RecordUploadCompletion("duplicate_skipped", cleanMimeType, "duplicate", 0, ingestStartTs);
                 return;
             }
 
@@ -77,11 +81,12 @@ internal sealed partial class BotUpdateDispatcher
             if (IsDocumentOrDeviceExtraction(intake))
             {
                 await CommitOrQuarantineVisionDocumentAsync(
-                    update, senderUserId, account, activePatient, savedBlob, cleanMimeType, safeDisplayName, intake, [imageAttachment], detectedLocale, nowUtc, ct)
+                    update, senderUserId, account, activePatient, savedBlob, cleanMimeType, safeDisplayName, intake, [imageAttachment], detectedLocale, nowUtc, "clinical_image_document", ingestStartTs, ct)
                     .ConfigureAwait(false);
                 return;
             }
 
+            RecordUploadCompletion("clinical_image_finding", cleanMimeType, "physical_finding", 1, ingestStartTs);
             await CommitVisualFindingAndRunConsultationAsync(
                 update, senderUserId, account, activePatient, savedBlob, cleanMimeType, safeDisplayName, intake, imageAttachment, detectedLocale, nowUtc, ct)
                 .ConfigureAwait(false);
@@ -105,6 +110,7 @@ internal sealed partial class BotUpdateDispatcher
         ExtractedClinicalPdfDocument textExtracted,
         string detectedLocale,
         DateTimeOffset nowUtc,
+        long ingestStartTs,
         CancellationToken ct)
     {
         if (textExtracted.LabRows.Count > 0
@@ -125,6 +131,7 @@ internal sealed partial class BotUpdateDispatcher
                 return false;
             }
 
+            RecordUploadCompletion("unreadable_scan", "application/pdf", "not_evaluated", 0, ingestStartTs);
             await SendUnreadableScanReplyAsync(update.ChatId, update.MessageThreadId, detectedLocale, ct).ConfigureAwait(false);
             return true;
         }
@@ -144,7 +151,7 @@ internal sealed partial class BotUpdateDispatcher
             string safeFilename = string.IsNullOrWhiteSpace(attachment.FileName) ? "scanned-document.pdf" : attachment.FileName.Trim();
 
             await CommitOrQuarantineVisionDocumentAsync(
-                update, senderUserId, account, activePatient, savedBlob, "application/pdf", safeFilename, intake, attachments, detectedLocale, nowUtc, ct)
+                update, senderUserId, account, activePatient, savedBlob, "application/pdf", safeFilename, intake, attachments, detectedLocale, nowUtc, "scanned_pdf_vision", ingestStartTs, ct)
                 .ConfigureAwait(false);
             return true;
         }
@@ -262,6 +269,8 @@ internal sealed partial class BotUpdateDispatcher
         IReadOnlyList<AgentImageAttachment> attachments,
         string detectedLocale,
         DateTimeOffset nowUtc,
+        string ingestionRoute,
+        long ingestStartTs,
         CancellationToken ct)
     {
         ExtractedClinicalPdfDocument syntheticExtracted = ToExtractedDocumentMetadata(intake, detectedLocale, nowUtc);
@@ -272,8 +281,11 @@ internal sealed partial class BotUpdateDispatcher
                 .ConfigureAwait(false);
             DocumentIdentityCheckResult idCheck = PdfPatientIdentityEvaluator.Evaluate(
                 activePatient, household, syntheticExtracted.ExtractedHeaderName, syntheticExtracted.ExtractedHeaderDateOfBirth);
+            string branchTag = FormatIdentityGuardBranchTag(idCheck.Branch);
+            AiMedicalTelemetry.RecordIdentityGuardBranch(branchTag);
             if (!idCheck.CanCommitDirectlyToActivePatient)
             {
+                RecordUploadCompletion("quarantined", mimeType, branchTag, 0, ingestStartTs);
                 await QuarantineUploadAndPromptResolutionAsync(
                     update, senderUserId, account, activePatient, household, savedBlob, mimeType, safeFilename, syntheticExtracted, idCheck, detectedLocale, nowUtc, ct)
                     .ConfigureAwait(false);
@@ -284,12 +296,14 @@ internal sealed partial class BotUpdateDispatcher
         Guid documentId = UuidV7.NewUuidV7(nowUtc);
         List<TableExtractedReadingDraft> readings = MapVisionTableReadings(intake.TableReadings);
         List<ProseExtractedFactDraft> facts = MapVisionProseFacts(intake.ProseFacts);
+        int totalExtracted = readings.Count + facts.Count;
         ClinicalDocumentRecord docRecord = BuildVerifiedDocumentRecord(
-            documentId, activePatient.PatientId, savedBlob, mimeType, safeFilename, syntheticExtracted, readings.Count + facts.Count, DocumentIdentityMatchMode.ExactMatch, nowUtc);
+            documentId, activePatient.PatientId, savedBlob, mimeType, safeFilename, syntheticExtracted, totalExtracted, DocumentIdentityMatchMode.ExactMatch, nowUtc);
 
         await _medicalVault.CommitVerifiedDocumentWithObservationsAsync(account.UserId, docRecord, [], ct).ConfigureAwait(false);
         await AppendDocumentVerifiedAuditAsync(account.UserId, update.ChatId, update.MessageThreadId, activePatient.PatientId, DocumentIdentityMatchMode.ExactMatch, nowUtc, ct)
             .ConfigureAwait(false);
+        RecordUploadCompletion(ingestionRoute, mimeType, "verified_match", totalExtracted, ingestStartTs);
 
         await StageVisionDraftOrSendSummaryAsync(account, activePatient, update.ChatId, update.MessageThreadId, documentId, syntheticExtracted, readings, facts, detectedLocale, nowUtc, ct)
             .ConfigureAwait(false);
@@ -500,14 +514,31 @@ internal sealed partial class BotUpdateDispatcher
             return trimmed;
         }
 
-        return LanguageMirroringService.NormalizeLocale(locale) switch
+        string normalized = LanguageMirroringService.NormalizeLocale(locale);
+        return normalized switch
         {
+            LanguageMirroringService.EnglishLocale =>
+                "Please examine the attached photo, describe any clinically relevant visible findings or limitations of the image, ask clarifying questions about symptoms and onset, and advise on safe next steps.",
             LanguageMirroringService.RussianLocale =>
                 "Пожалуйста, осмотрите прикреплённое фото, опишите клинически значимые видимые изменения или ограничения снимка, задайте уточняющие вопросы о симптомах и давности и подскажите безопасные дальнейшие шаги.",
             LanguageMirroringService.CzechLocale =>
                 "Prosím prohlédněte přiloženou fotografii, popište klinicky významné viditelné nálezy nebo omezení snímku, položte doplňující otázky k příznakům a trvání a doporučte bezpečný další postup.",
+            LanguageMirroringService.UkrainianLocale =>
+                "Будь ласка, огляньте прикріплене фото, опишіть клінічно значущі видимі зміни або обмеження знімка, поставте уточнювальні запитання про симптоми та порадьте безпечні подальші кроки.",
+            LanguageMirroringService.GermanLocale =>
+                "Bitte prüfen Sie das beigefügte Foto, beschreiben Sie klinisch relevante sichtbare Befunde sowie Bildgrenzen, stellen Sie Rückfragen zu Symptomen und empfehlen Sie sichere nächste Schritte.",
+            LanguageMirroringService.SpanishLocale =>
+                "Por favor examine la foto adjunta, describa los hallazgos visibles clínicamente relevantes y las limitaciones de la imagen, formule preguntas sobre los síntomas e indique los siguientes pasos seguros.",
+            LanguageMirroringService.FrenchLocale =>
+                "Veuillez examiner la photo jointe, décrire les éléments cliniques visibles et les limites de l'image, poser des questions sur les symptômes et indiquer les prochaines étapes sûres.",
+            LanguageMirroringService.PolishLocale =>
+                "Proszę ocenić załączone zdjęcie, opisać istotne klinicznie widoczne zmiany oraz ograniczenia obrazu, zadać pytania o objawy i wskazać bezpieczne dalsze kroki.",
+            LanguageMirroringService.ItalianLocale =>
+                "Per favore esamini la foto allegata, descriva i reperti visibili clinicamente rilevanti e i limiti dell'immagine, ponga domande sui sintomi e indichi i passi successivi sicuri.",
+            LanguageMirroringService.PortugueseLocale =>
+                "Por favor examine a foto anexada, descreva os achados visíveis clinicamente relevantes e as limitações da imagem, faça perguntas sobre os sintomas e oriente próximos passos seguros.",
             _ =>
-                "Please examine the attached photo, describe any clinically relevant visible findings or limitations of the image, ask clarifying questions about symptoms and onset, and advise on safe next steps.",
+                $"\"Examine attached clinical photo and advise safe next steps in '{normalized}'.\"",
         };
     }
 
@@ -523,13 +554,24 @@ internal sealed partial class BotUpdateDispatcher
         return string.Create(CultureInfo.InvariantCulture, $"clinical-image-{index}.{ext}");
     }
 
-    private static string MapLocaleToBcp47(string locale) =>
-        LanguageMirroringService.NormalizeLocale(locale) switch
+    private static string MapLocaleToBcp47(string locale)
+    {
+        string normalized = LanguageMirroringService.NormalizeLocale(locale);
+        return normalized switch
         {
+            LanguageMirroringService.EnglishLocale => "en-US",
             LanguageMirroringService.RussianLocale => "ru-RU",
             LanguageMirroringService.CzechLocale => "cs-CZ",
-            _ => "en-US",
+            LanguageMirroringService.UkrainianLocale => "uk-UA",
+            LanguageMirroringService.GermanLocale => "de-DE",
+            LanguageMirroringService.SpanishLocale => "es-ES",
+            LanguageMirroringService.FrenchLocale => "fr-FR",
+            LanguageMirroringService.PolishLocale => "pl-PL",
+            LanguageMirroringService.ItalianLocale => "it-IT",
+            LanguageMirroringService.PortugueseLocale => "pt-PT",
+            _ => normalized,
         };
+    }
 
     private Task<int> SendUnreadableScanReplyAsync(long chatId, int threadId, string locale, CancellationToken ct)
     {

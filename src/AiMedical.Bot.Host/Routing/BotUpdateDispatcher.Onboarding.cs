@@ -286,31 +286,16 @@ internal sealed partial class BotUpdateDispatcher
                 continue;
             }
 
-            if (persona.Purpose == TopicPurpose.PersonalTrainer)
-            {
-                string trainerTitle = persona.FormatTopicTitle(selfProfile);
-                (int trainerThreadId, bool createdNew) = await EnsurePersonalTrainerTopicRouteAsync(
-                    chatId,
-                    userId,
-                    selfProfile,
-                    trainerTitle,
-                    nowUtc,
-                    ct).ConfigureAwait(false);
-
-                if (createdNew)
-                {
-                    await SendAndPinTrainerWelcomeCardAsync(
-                        chatId,
-                        userId,
-                        selfProfile,
-                        trainerThreadId,
-                        pinMessage: true,
-                        locale,
-                        ct).ConfigureAwait(false);
-                }
-
-                provisionedTopics.Add((trainerTitle, trainerThreadId));
-            }
+            string topicTitle = persona.ResolveTopicTitle(selfProfile, locale);
+            int threadId = await EnsureSelfSpecialistTopicRouteAsync(
+                chatId,
+                userId,
+                selfProfile,
+                persona,
+                locale,
+                nowUtc,
+                ct).ConfigureAwait(false);
+            provisionedTopics.Add((topicTitle, threadId));
         }
     }
 

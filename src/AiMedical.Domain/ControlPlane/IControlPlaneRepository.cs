@@ -69,6 +69,21 @@ public interface IControlPlaneRepository
         CancellationToken ct);
 
     /// <summary>
+    /// Updates an account's persisted preferred BCP-47 language tag (<c>2..16</c> characters) in <c>control.db.accounts</c>
+    /// so subsequent captionless document/photo uploads and slash commands mirror the user's active conversation language.
+    /// </summary>
+    /// <param name="userId">Target account UUIDv7 identifier.</param>
+    /// <param name="preferredLanguageTag">Normalized BCP-47 language tag (<c>2..16</c> characters).</param>
+    /// <param name="updatedAtUtc">UTC timestamp supplied by <see cref="TimeProvider"/>.</param>
+    /// <param name="ct">Cancellation token.</param>
+    /// <returns>The updated <see cref="AccountRecord"/>.</returns>
+    Task<AccountRecord> UpdateAccountPreferredLanguageAsync(
+        Guid userId,
+        string preferredLanguageTag,
+        DateTimeOffset updatedAtUtc,
+        CancellationToken ct);
+
+    /// <summary>
     /// Invalidates any pending invites for <paramref name="userId"/> and issues a fresh single-use 32-byte SHA-256 invite within <c>[5, 1440]</c> minutes.
     /// </summary>
     /// <param name="userId">Target account UUIDv7 identifier.</param>
@@ -285,4 +300,34 @@ public interface IControlPlaneRepository
         InboundInboxRelayStatus newStatus,
         DateTimeOffset updatedAtUtc,
         CancellationToken ct);
+
+    /// <summary>
+    /// Appends a single PHI-free operational or quality telemetry event to <c>control.db.telemetry_events</c>.
+    /// </summary>
+    /// <param name="telemetryEvent">Non-PHI telemetry event payload.</param>
+    /// <param name="ct">Cancellation token.</param>
+    /// <returns>The assigned <c>telemetry_id</c>.</returns>
+    Task<long> AppendTelemetryEventAsync(
+        NewTelemetryEvent telemetryEvent,
+        CancellationToken ct = default);
+
+    /// <summary>
+    /// Atomically appends a batch of PHI-free telemetry events to <c>control.db.telemetry_events</c> in a single transaction.
+    /// </summary>
+    /// <param name="telemetryEvents">Batch of non-PHI telemetry events.</param>
+    /// <param name="ct">Cancellation token.</param>
+    /// <returns>A task representing the asynchronous batch insert.</returns>
+    Task AppendTelemetryEventsBatchAsync(
+        IReadOnlyList<NewTelemetryEvent> telemetryEvents,
+        CancellationToken ct = default);
+
+    /// <summary>
+    /// Queries PHI-free telemetry events recorded at or after <paramref name="sinceUtc"/> ordered chronologically.
+    /// </summary>
+    /// <param name="sinceUtc">Inclusive UTC lower bound.</param>
+    /// <param name="ct">Cancellation token.</param>
+    /// <returns>Matching <see cref="TelemetryEventRecord"/> rows.</returns>
+    Task<IReadOnlyList<TelemetryEventRecord>> ListTelemetryEventsSinceAsync(
+        DateTimeOffset sinceUtc,
+        CancellationToken ct = default);
 }
