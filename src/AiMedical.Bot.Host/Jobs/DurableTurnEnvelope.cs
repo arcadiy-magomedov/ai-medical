@@ -18,6 +18,9 @@ namespace AiMedical.Bot.Host.Jobs;
 /// <param name="PromptText">User turn prompt text.</param>
 /// <param name="ForceTrainerOrchestrator">True when invoked from explicit <c>/trainer</c> subcommands.</param>
 /// <param name="ReceivedAtUtc">UTC acceptance timestamp.</param>
+/// <param name="AttachedBlobId">Optional encrypted vault blob ID when replaying a multimodal image consultation.</param>
+/// <param name="AttachedBlobSha256Hex">Optional SHA-256 hex digest of the sanitized attached image blob.</param>
+/// <param name="AttachedBlobMimeType">Optional MIME type of the sanitized attached image blob.</param>
 internal sealed record DurableTurnEnvelope(
     long SourceUpdateId,
     Guid UserId,
@@ -31,4 +34,7 @@ internal sealed record DurableTurnEnvelope(
     string DetectedLocale,
     string PromptText,
     bool ForceTrainerOrchestrator,
-    DateTimeOffset ReceivedAtUtc);
+    DateTimeOffset ReceivedAtUtc,
+    Guid? AttachedBlobId = null,
+    string? AttachedBlobSha256Hex = null,
+    string? AttachedBlobMimeType = null);

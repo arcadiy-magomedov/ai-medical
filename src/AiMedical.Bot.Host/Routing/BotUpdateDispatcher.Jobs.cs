@@ -207,40 +207,110 @@ internal sealed partial class BotUpdateDispatcher
 
         if (claimed.JobKind == BackgroundJobKind.TrainerCoaching)
         {
-            SqliteTrainerPatientScope trainerScope = CreateTrainerScope(
-                account.UserId, patient, envelope.TelegramChatId, envelope.MessageThreadId, envelope.DetectedLocale);
-            IReadOnlySet<string> names = await ResolveKnownPatientNamesAsync(account.UserId, patient, ct).ConfigureAwait(false);
-            PersonalTrainerTurnResultDto result = await _trainerOrchestrator
-                .ExecuteTurnAsync(trainerScope, envelope.PromptText, elicitationBridge: null, names, consultationBroker: null, progressSink: null, ct)
-                .ConfigureAwait(false);
-            ExactClinicalAge age = patient.GetCurrentAge(_timeProvider);
-            string markdown = RichMessageFormatter.FormatTrainerTurnMarkdown(patient, age, result, [], envelope.DetectedLocale);
-            var outbox = new DurableOutboxPayload(markdown, []);
-            return await StageAndDeliverOutboxAsync(account.UserId, claimed, outbox, draft: null, ct).ConfigureAwait(false);
+            return await ReplayTrainerJobAsync(account, claimed, patient, envelope, ct).ConfigureAwait(false);
         }
 
+        return await ReplayClinicalJobAsync(account, claimed, patient, envelope, ct).ConfigureAwait(false);
+    }
+
+    private async Task<bool> ReplayTrainerJobAsync(
+        AccountRecord account,
+        BackgroundJobRecord claimed,
+        PatientProfile patient,
+        DurableTurnEnvelope envelope,
+        CancellationToken ct)
+    {
+        SqliteTrainerPatientScope trainerScope = CreateTrainerScope(
+            account.UserId, patient, envelope.TelegramChatId, envelope.MessageThreadId, envelope.DetectedLocale);
+        IReadOnlySet<string> names = await ResolveKnownPatientNamesAsync(account.UserId, patient, ct).ConfigureAwait(false);
+        PersonalTrainerTurnResultDto result = await _trainerOrchestrator
+            .ExecuteTurnAsync(trainerScope, envelope.PromptText, elicitationBridge: null, names, consultationBroker: null, progressSink: null, ct)
+            .ConfigureAwait(false);
+        ExactClinicalAge age = patient.GetCurrentAge(_timeProvider);
+        string markdown = RichMessageFormatter.FormatTrainerTurnMarkdown(patient, age, result, [], envelope.DetectedLocale);
+        return await StageAndDeliverOutboxAsync(account.UserId, claimed, new DurableOutboxPayload(markdown, []), draft: null, ct)
+            .ConfigureAwait(false);
+    }
+
+    private async Task<bool> ReplayClinicalJobAsync(
+        AccountRecord account,
+        BackgroundJobRecord claimed,
+        PatientProfile patient,
+        DurableTurnEnvelope envelope,
+        CancellationToken ct)
+    {
         SqlitePatientClinicalScope clinicalScope = CreateClinicalScope(
             account.UserId, patient, envelope.TelegramChatId, envelope.MessageThreadId, envelope.DetectedLocale);
         IReadOnlySet<string> clinNames = await ResolveKnownPatientNamesAsync(account.UserId, patient, ct).ConfigureAwait(false);
-        ClinicalTurnResultDto clinResult = await _clinicalOrchestrator
-            .ExecuteTurnAsync(clinicalScope, envelope.PromptText, elicitationBridge: null, clinNames, envelope.ActivePersona, consultationBroker: null, progressSink: null, ct)
+        byte[]? recoveredImageBytes = await TryLoadEncryptedAttachmentBytesAsync(account.UserId, patient.PatientId, envelope, ct)
             .ConfigureAwait(false);
-        PatientProfile latestPatient = await clinicalScope.GetPatientProfileAsync(ct).ConfigureAwait(false);
-        ExactClinicalAge latestAge = latestPatient.GetCurrentAge(_timeProvider);
-        string clinMarkdown = RichMessageFormatter.FormatClinicalTurnMarkdown(
-            envelope.ActivePersona, latestPatient, latestAge, clinResult, [], envelope.DetectedLocale);
-        string[] chartLoincs = clinResult.Advice.RequestedCharts?
-            .Select(static c => c.LoincCode?.Value)
-            .OfType<string>()
-            .Where(static v => !string.IsNullOrWhiteSpace(v))
-            .ToArray() ?? [];
+        try
+        {
+            IReadOnlyList<AiMedical.Harness.Abstractions.AgentImageAttachment>? recoveredAttachments =
+                recoveredImageBytes is { Length: > 0 } && !string.IsNullOrWhiteSpace(envelope.AttachedBlobMimeType)
+                    ? [new AiMedical.Harness.Abstractions.AgentImageAttachment("clinical-image", envelope.AttachedBlobMimeType, recoveredImageBytes)]
+                    : null;
 
-        return await StageAndDeliverOutboxAsync(
-            account.UserId,
-            claimed,
-            new DurableOutboxPayload(clinMarkdown, chartLoincs),
-            draft: null,
-            ct).ConfigureAwait(false);
+            ClinicalTurnResultDto clinResult = await _clinicalOrchestrator
+                .ExecuteTurnAsync(
+                    clinicalScope,
+                    envelope.PromptText,
+                    elicitationBridge: null,
+                    clinNames,
+                    envelope.ActivePersona,
+                    consultationBroker: null,
+                    progressSink: null,
+                    recoveredAttachments,
+                    ct)
+                .ConfigureAwait(false);
+            PatientProfile latestPatient = await clinicalScope.GetPatientProfileAsync(ct).ConfigureAwait(false);
+            ExactClinicalAge latestAge = latestPatient.GetCurrentAge(_timeProvider);
+            string clinMarkdown = RichMessageFormatter.FormatClinicalTurnMarkdown(
+                envelope.ActivePersona, latestPatient, latestAge, clinResult, [], envelope.DetectedLocale);
+            string[] chartLoincs = clinResult.Advice.RequestedCharts?
+                .Select(static c => c.LoincCode?.Value)
+                .OfType<string>()
+                .Where(static v => !string.IsNullOrWhiteSpace(v))
+                .ToArray() ?? [];
+
+            return await StageAndDeliverOutboxAsync(
+                account.UserId,
+                claimed,
+                new DurableOutboxPayload(clinMarkdown, chartLoincs),
+                draft: null,
+                ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            if (recoveredImageBytes is not null)
+            {
+                System.Security.Cryptography.CryptographicOperations.ZeroMemory(recoveredImageBytes);
+            }
+        }
+    }
+
+    private async Task<byte[]?> TryLoadEncryptedAttachmentBytesAsync(
+        Guid userId,
+        Guid patientId,
+        DurableTurnEnvelope envelope,
+        CancellationToken ct)
+    {
+        if (envelope.AttachedBlobId is not Guid blobId
+            || string.IsNullOrWhiteSpace(envelope.AttachedBlobSha256Hex)
+            || string.IsNullOrWhiteSpace(envelope.AttachedBlobMimeType))
+        {
+            return null;
+        }
+
+        Stream decrypted = await _blobStore
+            .OpenDecryptedReadAsync(userId, patientId, blobId, envelope.AttachedBlobSha256Hex, ct)
+            .ConfigureAwait(false);
+        await using (decrypted.ConfigureAwait(false))
+        {
+            using MemoryStream ms = new();
+            await decrypted.CopyToAsync(ms, ct).ConfigureAwait(false);
+            return ms.ToArray();
+        }
     }
 
     private async Task<BackgroundJobRecord?> AcceptRelayAndClaimLiveTurnJobAsync(

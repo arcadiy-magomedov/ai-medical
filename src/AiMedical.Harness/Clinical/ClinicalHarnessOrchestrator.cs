@@ -90,7 +90,7 @@ public sealed partial class ClinicalHarnessOrchestrator : IClinicalHarnessOrches
 
     /// <inheritdoc />
     [System.Diagnostics.CodeAnalysis.SuppressMessage("Major Code Smell", "S107:Methods should not have too many parameters", Justification = "Explicit persona, local consultation broker, and streaming progress sink options on clinical turn orchestration.")]
-    public async Task<ClinicalTurnResultDto> ExecuteTurnAsync(
+    public Task<ClinicalTurnResultDto> ExecuteTurnAsync(
         IPatientClinicalScope scope,
         string userMessage,
         IElicitationBridge? elicitationBridge,
@@ -98,6 +98,29 @@ public sealed partial class ClinicalHarnessOrchestrator : IClinicalHarnessOrches
         SpecialistPersonaKind activePersona,
         ISpecialistConsultationBroker? consultationBroker = null,
         ITurnProgressSink? progressSink = null,
+        CancellationToken ct = default) =>
+        ExecuteTurnAsync(
+            scope,
+            userMessage,
+            elicitationBridge,
+            knownPatientNames,
+            activePersona,
+            consultationBroker,
+            progressSink,
+            imageAttachments: null,
+            ct);
+
+    /// <inheritdoc />
+    [System.Diagnostics.CodeAnalysis.SuppressMessage("Major Code Smell", "S107:Methods should not have too many parameters", Justification = "Explicit persona, local consultation broker, streaming progress sink, and multimodal image attachments on clinical turn orchestration.")]
+    public async Task<ClinicalTurnResultDto> ExecuteTurnAsync(
+        IPatientClinicalScope scope,
+        string userMessage,
+        IElicitationBridge? elicitationBridge,
+        IReadOnlyCollection<string>? knownPatientNames,
+        SpecialistPersonaKind activePersona,
+        ISpecialistConsultationBroker? consultationBroker,
+        ITurnProgressSink? progressSink,
+        IReadOnlyList<AgentImageAttachment>? imageAttachments,
         CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(scope);
@@ -137,6 +160,7 @@ public sealed partial class ClinicalHarnessOrchestrator : IClinicalHarnessOrches
             ProgressSink = progressSink,
             AvailableDataDomains = dataAvailability,
             StewardPassport = stewardPassport,
+            ImageAttachments = imageAttachments,
         };
 
         return await RunMarcPipelineAsync(
@@ -172,20 +196,14 @@ public sealed partial class ClinicalHarnessOrchestrator : IClinicalHarnessOrches
         PatientProfile activeProfile = ctx.Ledger.LatestPatientProfile ?? initialProfile;
         ExactClinicalAge currentAge = activeProfile.GetCurrentAge(_timeProvider);
 
-        bool hasVaultLabsOrDocs = ctx.Ledger.ObservationsById.Count > 0 || ctx.Ledger.DocumentsById.Count > 0;
-        Task<LabAnalystReportDto> labTask = hasVaultLabsOrDocs
-            ? RunLabAnalystStageAsync(ctx, currentAge, detectedLocale, enrichedPrompt, ct)
-            : Task.FromResult(new LabAnalystReportDto([], [], [], [], []));
-        Task triageEvidenceTask = PrefetchSafeEvidenceAsync(triage.CanonicalEvidenceQueries, currentAge, ctx, ct);
-        if (hasVaultLabsOrDocs)
-        {
-            await ReportClinicalStageAsync(ctx.ProgressSink, detectedLocale, ctx.ActivePersona, "labs", ct).ConfigureAwait(false);
-        }
+        LabAnalystReportDto labReport = await RunLabAndInitialEvidenceStageAsync(ctx, triage, currentAge, detectedLocale, enrichedPrompt, ct)
+            .ConfigureAwait(false);
 
-        await Task.WhenAll(labTask, triageEvidenceTask).ConfigureAwait(false);
-        LabAnalystReportDto labReport = await labTask.ConfigureAwait(false);
-
-        List<ClinicalSpecialistKind> specialists = ResolveSpecialists(triage.SelectedSpecialists, currentAge, ctx.ActivePersona);
+        List<ClinicalSpecialistKind> specialists = ResolveSpecialists(
+            triage.SelectedSpecialists,
+            currentAge,
+            ctx.ActivePersona,
+            hasImageAttachments: ctx.ImageAttachments is { Count: > 0 });
         IEnumerable<string> remainingQueries = labReport.CanonicalEvidenceQueries
             .Except(triage.CanonicalEvidenceQueries, StringComparer.OrdinalIgnoreCase);
         await PrefetchSafeEvidenceAsync(remainingQueries, currentAge, ctx, ct).ConfigureAwait(false);
@@ -198,30 +216,35 @@ public sealed partial class ClinicalHarnessOrchestrator : IClinicalHarnessOrches
 
         await ReportClinicalStageAsync(ctx.ProgressSink, detectedLocale, ctx.ActivePersona, "synthesis", ct).ConfigureAwait(false);
         GroundedClinicalAdviceDto candidate = SanitizeClinicalAdviceEmojis(await RunSynthesisStageAsync(
-            ctx,
-            activeProfile,
-            currentAge,
-            detectedLocale,
-            enrichedPrompt,
-            redFlags,
-            labReport,
-            opinions,
-            revisionDirectives: null,
-            ct).ConfigureAwait(false));
+            ctx, activeProfile, currentAge, detectedLocale, enrichedPrompt, redFlags, labReport, opinions, revisionDirectives: null, ct)
+            .ConfigureAwait(false));
 
         await ReportClinicalStageAsync(ctx.ProgressSink, detectedLocale, ctx.ActivePersona, "verify", ct).ConfigureAwait(false);
         return await VerifyWithBoundedRevisionOrFallbackAsync(
-            candidate,
-            ctx,
-            activeProfile,
-            currentAge,
-            detectedLocale,
-            enrichedPrompt,
-            redFlags,
-            labReport,
-            opinions,
-            specialists,
-            ct).ConfigureAwait(false);
+            candidate, ctx, activeProfile, currentAge, detectedLocale, enrichedPrompt, redFlags, labReport, opinions, specialists, ct)
+            .ConfigureAwait(false);
+    }
+
+    private async Task<LabAnalystReportDto> RunLabAndInitialEvidenceStageAsync(
+        ClinicalScopedToolContext ctx,
+        ClinicalTriagePlanDto triage,
+        ExactClinicalAge currentAge,
+        string detectedLocale,
+        string enrichedPrompt,
+        CancellationToken ct)
+    {
+        bool hasVaultLabsOrDocs = ctx.Ledger.ObservationsById.Count > 0 || ctx.Ledger.DocumentsById.Count > 0;
+        Task<LabAnalystReportDto> labTask = hasVaultLabsOrDocs
+            ? RunLabAnalystStageAsync(ctx, currentAge, detectedLocale, enrichedPrompt, ct)
+            : Task.FromResult(new LabAnalystReportDto([], [], [], [], []));
+        Task triageEvidenceTask = PrefetchSafeEvidenceAsync(triage.CanonicalEvidenceQueries, currentAge, ctx, ct);
+        if (hasVaultLabsOrDocs)
+        {
+            await ReportClinicalStageAsync(ctx.ProgressSink, detectedLocale, ctx.ActivePersona, "labs", ct).ConfigureAwait(false);
+        }
+
+        await Task.WhenAll(labTask, triageEvidenceTask).ConfigureAwait(false);
+        return await labTask.ConfigureAwait(false);
     }
 
     private async Task<ClinicalTurnResultDto> VerifyWithBoundedRevisionOrFallbackAsync(
@@ -435,14 +458,19 @@ public sealed partial class ClinicalHarnessOrchestrator : IClinicalHarnessOrches
             : "If the user shares their birth date, age, biological sex, allergies, or chronic conditions in conversation, call 'update_patient_demographics'. ";
         string demographicGuidance = BuildDemographicGuidance(profile.IsDemographicsConfirmed);
         string personaFraming = SpecialistPersonaPromptCatalog.GetPersonaSystemFraming(ctx.ActivePersona);
+        bool hasImages = ctx.ImageAttachments is { Count: > 0 };
+        string visionTriageRule = hasImages
+            ? "An image is attached: inspect the visible clinical features directly (never perform biometric facial recognition or guess personal identity), include 'dermatology_trichology' when skin, facial, or mucocutaneous findings are evaluated, and ask one concise localized clarifying question if symptom onset, pruritus/pain, fever, or new exposures/topicals are missing. "
+            : string.Empty;
         var req = new AgentTurnRequest(
             Role: AgentRoleKind.ClinicalTriageRouter,
-            ModelSlot: AgentModelSlot.PrimaryReasoning,
+            ModelSlot: hasImages ? AgentModelSlot.PrimaryVision : AgentModelSlot.PrimaryReasoning,
             SystemInstructions:
                 string.Create(CultureInfo.InvariantCulture, $"You are MARC Stage 1 Clinical Intake & Triage Router. Patient mode: {currentAge.Mode} (Age={currentAge.Years}y, DemographicsConfirmed={profile.IsDemographicsConfirmed}). ") +
                 personaFraming +
                 $"User locale: '{locale}'. Identify required domain specialists, any user hypothesis requiring non-sycophantic verification, " +
                 "canonical English PHI-free evidence search terms, and whether one concise localized clarifying question is essential. " +
+                visionTriageRule +
                 demographicToolRule +
                 demographicGuidance +
                 SafetyDisclaimers.ProfessionalPlainTextToneRule,
@@ -451,7 +479,8 @@ public sealed partial class ClinicalHarnessOrchestrator : IClinicalHarnessOrches
             TargetLocale: locale,
             ElicitationBridge: elicitationBridge,
             KnownPatientNames: ctx.KnownPatientNames,
-            ProgressSink: ctx.ProgressSink);
+            ProgressSink: ctx.ProgressSink,
+            ImageAttachments: ctx.ImageAttachments);
 
         return await _transport.ExecuteStructuredTurnAsync<ClinicalTriagePlanDto>(req, ct).ConfigureAwait(false);
     }
@@ -530,9 +559,15 @@ public sealed partial class ClinicalHarnessOrchestrator : IClinicalHarnessOrches
     private static List<ClinicalSpecialistKind> ResolveSpecialists(
         IReadOnlyList<ClinicalSpecialistKind> requested,
         ExactClinicalAge currentAge,
-        SpecialistPersonaKind activePersona)
+        SpecialistPersonaKind activePersona,
+        bool hasImageAttachments = false)
     {
         var list = requested.Distinct().ToList();
+        if (hasImageAttachments && !list.Contains(ClinicalSpecialistKind.DermatologyTrichology))
+        {
+            list.Add(ClinicalSpecialistKind.DermatologyTrichology);
+        }
+
         if (currentAge.IsPediatric && !list.Contains(ClinicalSpecialistKind.Pediatrics))
         {
             list.Add(ClinicalSpecialistKind.Pediatrics);
@@ -655,14 +690,16 @@ public sealed partial class ClinicalHarnessOrchestrator : IClinicalHarnessOrches
         CancellationToken ct)
     {
         (AgentRoleKind role, string instructions) = GetSpecialistRoleAndInstructions(kind);
+        bool hasImages = ctx.ImageAttachments is { Count: > 0 };
         var req = new AgentTurnRequest(
             Role: role,
-            ModelSlot: AgentModelSlot.PrimaryReasoning,
+            ModelSlot: hasImages ? AgentModelSlot.PrimaryVision : AgentModelSlot.PrimaryReasoning,
             SystemInstructions: instructions,
             ScrubbedUserPrompt: sharedContext,
             AllowedTools: ClinicalScopedToolFactory.CreateToolsForRole(role, ctx),
             TargetLocale: locale,
-            KnownPatientNames: ctx.KnownPatientNames);
+            KnownPatientNames: ctx.KnownPatientNames,
+            ImageAttachments: ctx.ImageAttachments);
 
         return _transport.ExecuteStructuredTurnAsync<SpecialistOpinionDto>(req, ct);
     }
@@ -680,7 +717,7 @@ public sealed partial class ClinicalHarnessOrchestrator : IClinicalHarnessOrches
                 SafetyDisclaimers.ProfessionalPlainTextToneRule),
             ClinicalSpecialistKind.DermatologyTrichology => (
                 AgentRoleKind.SpecialistDermatology,
-                "Dermatology & Trichology Specialist: differentiate perioral dermatitis (topical/inhaled steroid rebound hazard) vs rosacea/acne, telogen effluvium vs AGA, and Biotin lab hold warnings. " +
+                "Dermatology & Trichology Specialist: inspect attached skin/facial/lesion photos for primary morphology, anatomical distribution, borders, scaling/vesicles/crusting, and lighting/2D photo limitations without claiming definitive visual diagnosis or biometric identity; differentiate contact/atopic dermatitis, urticaria/angioedema, infectious eruptions (impetigo, cellulitis, tinea, HSV/VZV ophthalmic warning), drug exanthems against ActiveMedications/KnownAllergies, perioral dermatitis (topical/inhaled steroid rebound hazard) vs rosacea/acne, telogen effluvium vs AGA, and Biotin lab hold warnings; flag mucosal, airway, purpuric, or periorbital red flags for urgent care. " +
                 SafetyDisclaimers.ProfessionalPlainTextToneRule),
             _ => (
                 AgentRoleKind.SpecialistPediatrics,
@@ -719,13 +756,18 @@ public sealed partial class ClinicalHarnessOrchestrator : IClinicalHarnessOrches
 
         string demographicGuidance = BuildDemographicGuidance(activeProfile.IsDemographicsConfirmed);
         string personaFraming = SpecialistPersonaPromptCatalog.GetPersonaSystemFraming(ctx.ActivePersona);
+        bool hasImages = ctx.ImageAttachments is { Count: > 0 };
+        string visionSynthesisRule = hasImages
+            ? "When describing visible features from an attached clinical photo, ground those visual observation claims by citing the corresponding 'doc-<uuid>' from VerifiedClinicalDocuments in CalculationProvenanceIds, state 2D photograph limitations clearly, never attempt facial identity recognition, and highlight when in-person or urgent dermatologic/medical evaluation is warranted. "
+            : string.Empty;
         var req = new AgentTurnRequest(
             Role: AgentRoleKind.ClinicalSynthesis,
-            ModelSlot: AgentModelSlot.PrimaryReasoning,
+            ModelSlot: hasImages ? AgentModelSlot.PrimaryVision : AgentModelSlot.PrimaryReasoning,
             SystemInstructions:
                 $"You are MARC Stage 4 Clinical Synthesis Communicator. Output 100% in locale '{locale}'. " +
                 personaFraming +
                 "Every ClinicalClaimDto MUST cite valid in-turn LabObservationIds, CalculationProvenanceIds (including 'doc-<uuid>' IDs when grounding claims in VerifiedClinicalDocuments text), and/or EvidenceChunkIds from the ledger. " +
+                visionSynthesisRule +
                 "Address contradicted user misconceptions non-sycophantically via PremiseEvaluation. " +
                 "Never mention slash commands or multi-step wizards. " +
                 demographicGuidance +
@@ -735,7 +777,8 @@ public sealed partial class ClinicalHarnessOrchestrator : IClinicalHarnessOrches
             TargetLocale: locale,
             Timeout: TimeSpan.FromMinutes(5),
             KnownPatientNames: ctx.KnownPatientNames,
-            ProgressSink: ctx.ProgressSink);
+            ProgressSink: ctx.ProgressSink,
+            ImageAttachments: ctx.ImageAttachments);
 
         return _transport.ExecuteStructuredTurnAsync<GroundedClinicalAdviceDto>(req, ct);
     }

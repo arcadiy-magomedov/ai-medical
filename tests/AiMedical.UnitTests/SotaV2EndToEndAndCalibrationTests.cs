@@ -221,6 +221,40 @@ public sealed partial class SotaV2EndToEndAndCalibrationTests : IDisposable
     }
 
     [Fact]
+    public async Task ActiveSeriesQuery_UnboundedModeRetainsHistoryBeyondDefaultWindow_Async()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        (Guid userId, _, PatientProfile patient, SqlCipherConnectionFactory factory, _) =
+            await ProvisionSinglePatientVaultAsync(ct).ConfigureAwait(true);
+        PatientExecutionScope exec = new(userId, patient.PatientId, PatientRelationship.Self, 100L, 0, patient.DateOfBirth, patient.SexAtBirth, "en", true);
+        SqlitePatientClinicalScope scope = new(exec, factory, _workspace.Clock);
+        StandardizationEngine engine = new(TerminologyBundle.Default);
+        StandardizedReadingResult standardized = engine.Standardize(new StandardizationDraftInput(
+            "ALT", "24", "U/L", "<41", LocalDate: new DateOnly(2020, 1, 1)));
+
+        List<WriteSeriesObservationRequest> batch = new(2_001);
+        for (int i = 0; i < 2_001; i++)
+        {
+            DateOnly date = new DateOnly(2020, 1, 1).AddDays(i);
+            DateTimeOffset observedAt = new(date.ToDateTime(new TimeOnly(12, 0)), TimeSpan.Zero);
+            batch.Add(new WriteSeriesObservationRequest(
+                UuidV7.NewUuidV7(observedAt),
+                standardized,
+                ObservationKind.Measurement,
+                "lab_report",
+                observedAt,
+                date));
+        }
+
+        _ = await scope.AppendSeriesObservationsAsync(batch, ct).ConfigureAwait(true);
+        IReadOnlyList<ActiveSeriesObservationRecord> all = await scope
+            .QueryActiveSeriesObservationsAsync(null, null, null, int.MaxValue, ct)
+            .ConfigureAwait(true);
+
+        Assert.Equal(2_001, all.Count);
+    }
+
+    [Fact]
     [Trait("Tier", "Unit")]
     public void LongitudinalMath_DetectsIntraReferenceDrift_AndEnforcesPediatricHoldoutAndMultiplicityGates()
     {

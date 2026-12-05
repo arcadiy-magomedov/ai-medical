@@ -1,4 +1,4 @@
-# 12 — SOTA v2 Phased Implementation Roadmap, Lossless Vault Migration & Evaluation Gates
+# 12 — SOTA v2 Phased Implementation Roadmap, Fresh-Install Initialization & Evaluation Gates
 
 - **Document ID:** `SPEC-12`
 - **Status:** Target v2 Execution Plan
@@ -8,11 +8,13 @@
 
 ## 1. Six-Wave Rollout Sequence (`v0.1.5` -> `v0.6.0`)
 
-Delivery is structured into six independently shippable release waves: **Wave 0** immediately resolves live production timeout and shutdown defects, while **Waves 1–5** layer the standardization engine, longitudinal biomarker dynamics, multimodal ingestion, `Steward 2.0` + `code_exec`, and the full longitudinal evaluation gate without losing existing patient data.
+Delivery is structured into six implementation waves: **Wave 0** resolves runtime timeout and shutdown defects, while **Waves 1–5** layer the standardization engine, longitudinal biomarker dynamics, multimodal ingestion, `Steward 2.0` + `code_exec`, and the full longitudinal evaluation gate.
+
+**Deployment decision (2026-12-05):** The next version starts from an empty data root; the operator removes the previous installation's data separately. Legacy vault upgrades, data backfills, and backward compatibility are out of scope. This supersedes earlier migration requirements; fresh schema initialization and safe restarts remain mandatory. No startup path may automatically delete an existing data root.
 
 ```mermaid
 flowchart LR
-    W0["Wave 0 (v0.1.5)<br/>Durable async jobs,<br/>Trainer upfront hydration &amp;<br/>shutdown crash fix"] --> W1["Wave 1 (v0.2.0)<br/>C# Standardization (LOINC/UCUM/ICPC-3),<br/>molar bridge, series_id &amp;<br/>medical.db Schema v3 migration"]
+    W0["Wave 0 (v0.1.5)<br/>Durable async jobs,<br/>Trainer upfront hydration &amp;<br/>shutdown crash fix"] --> W1["Wave 1 (v0.2.0)<br/>C# Standardization (LOINC/UCUM/ICPC-3),<br/>molar bridge, series_id &amp;<br/>fresh medical.db initialization"]
     W1 --> W2["Wave 2 (v0.3.0)<br/>Longitudinal math (Setpoint, prRI, RCV),<br/>Temporal Event Graph &amp;<br/>prRI-annotated PNG charts"]
     W1 --> W3["Wave 3 (v0.4.0)<br/>Hybrid PDF + VLM scan/photo/prose ingest,<br/>Telegram review cards &amp;<br/>negation-aware journal parser"]
     W2 --> W4["Wave 4 (v0.5.0)<br/>Steward 2.0 clinical passport,<br/>4 flat query tools &amp;<br/>sandboxed code_exec"]
@@ -32,11 +34,11 @@ flowchart LR
 
 ---
 
-### Wave 1 (`v0.2.0`) — `Mirobody` Terminology Port in C#, `medical.db` Schema v3 & Unified Repository Cutover
+### Wave 1 (`v0.2.0`) — `Mirobody` Terminology Port in C#, Fresh Schema & Unified Repositories
 - **`W1-1` Bundled Open-Licensed Vocabulary Assets & `Cli -> ClinicalEngine` DAG Rule (`H23`, `H24`):** Package unmodified `ucum-essence.xml` (v2.2, SHA-256 verified), molar-mass tables (`166` analytes / `4,156` codes), `LOINC 2.83` clinical cut (`63,416` codes), verbatim `ICPC-3` (`1,218` codes, CC BY-ND), `dose_forms.tsv`, open-licensed `open_biological_variation.tsv` (per-row DOI & license tags; zero proprietary EFLM scraping), and curated EN / RU / CS `resolver_overrides.tsv`, `panel_terms.tsv`, and `symptoms_{en,ru,cs}.tsv` into a zero-GC `BinaryStringTable` bundle; permit `AiMedical.Cli -> AiMedical.ClinicalEngine` in `LayerDependencyTests.cs`.
 - **`W1-2` Deterministic `StandardizationEngine` (`AiMedical.ClinicalEngine`):** Implement `NameFold`, comparator-preserving value parser, UCUM unit repair & dimensional converter, timing/specimen-aware lexical resolver, mass/molar sibling switcher, `SeriesKeyBuilder`, and exact `decimal` `MolarMassBridge`.
-- **`W1-3` Step-Indexed Lossless `Schema v2 -> v3` Migration & Atomic Reader/Writer Cutover (`H11`, `H12`):** Refactor `MedicalVaultSchemaMigrator` to use an immutable step-version array (`[(1, ...), (2, ...), (3, ...)]` rather than querying mutable `CurrentVersion`), create composite-FK `STRICT` v3 tables (`washout_window_hours REAL`), backfill all v2 rows, **and atomically switch `SqlitePatientClinicalScope`, `SqliteMedicalVaultRepository`, and `SqliteTrainerPatientScope` to read/write v3 `observations` / `v_active_observations` / `medication_plans` in Wave 1** (eliminating any split-brain across Waves 1–4 and fencing older v0.1.x binaries via `schema_migrations` version `3`).
-- **Exit Criteria:** Pass `>= 800` multilingual (EN / RU / CS) golden lab-slip resolution cases (`0` false category merges, `100%` exact `mmol/L <-> mg/dL` series unification); populated v2 vault fixture (including fractional `0.5`h washouts, dependants, and workouts) upgrades cleanly and serves existing + new turns from v3 tables.
+- **`W1-3` Fresh Schema Initialization & Single-Authority Repositories:** Create the current composite-FK `STRICT` schema directly for empty vaults (`washout_window_hours REAL`). All clinical and trainer readers/writers must use the same authoritative `observations` / `v_active_observations` / `medication_plans` data model. Do not retain legacy dual-writing or implement v2 backfills for this release. Initialization must be atomic, versioned, and idempotent.
+- **Exit Criteria:** Pass `>= 800` multilingual (EN / RU / CS) golden lab-slip resolution cases (`0` false category merges, `100%` exact `mmol/L <-> mg/dL` series unification); an empty data root supports provisioning, onboarding, document ingestion, dependants, and workouts, and preserves all newly created records across restarts.
 
 ---
 
@@ -67,17 +69,19 @@ flowchart LR
 
 ### Wave 5 (`v0.6.0`) — Full Longitudinal, Multimodal & Calibration Evaluation Gate
 - **`W5-1` Automated Longitudinal, Multimodal & Multi-Panel Calibration Benchmark Suite:** End-to-end synthetic multi-year cohorts (EN / RU / CS), stationary negative-control panels, pediatric growth controls, and crash/revocation resilience gates executed in CI before every release tag.
+- **`W5-2` Command-Free Conversational & Multimodal Vision Workflows:** Implement the [SPEC-04 natural-language interaction override](./04-telegram-bot-and-cli-contracts.md#v2-override--natural-language-interaction-2026-12-05) and direct `AttachmentBlob` multimodal consultations for dermatologic/clinical photos and photographed/scanned lab reports. Remove mandatory slash-command activation and command-based guidance; route ordinary messages to patient-scoped tools, support conversational clarification/confirmation/cancellation, and preserve the original request across specialist routing.
 
 ---
 
-## 3. Lossless Vault Migration & Single-Authority Cutover (`Schema v2 -> v3`; `H11`, `H12`)
+## 3. Fresh-Install Initialization & Single-Authority Storage
 
-On startup against an existing v2 vault, `MedicalVaultMigrator` executes inside a single atomic SQLCipher transaction per user:
+The release targets a clean installation, not an upgrade of existing v1/v2 data:
 
-1. **Step-Indexed Migration Bookkeeping (`H12-A`):** Historical migration steps (`v1`, `v2`) pin literal version numbers (`1`, `2`) when checking `schema_migrations` rather than referencing `CurrentVersion` (`3`), preventing `UNIQUE constraint failed: schema_migrations.name` on upgrade.
-2. **Lossless Backfill (`H12-B`):** Existing `lab_observations`, `clinical_documents`, `medications_and_supplements` (preserving fractional `REAL` `washout_window_hours`), `anthropometrics_timeseries`, and `symptom_episodes` rows migrate into `extractions`, `observations` (`revision_seq = 1`, `lineage_root_id = observation_id`), `observation_codings`, `medication_plans`, and `clinical_timeline_events`.
-3. **Immediate Single-Authority Repository Cutover (`H11`):** In the same Wave 1 release, all clinical and trainer repository readers/writers switch atomically to `v_active_observations` and `medication_plans` (legacy v2 tables are retained frozen for rollback inspection and guarded by read-only triggers so no stale code path can dual-write). Older binaries (`< v0.2.0`) fail fast on startup upon seeing `MAX(schema_migrations.version) > 2`.
-4. **Native Linux ABI Verification (`H22`):** CI executes real container smoke tests on both `linux-x64` and `linux-arm64` verifying `PdfPig` character boxes and `PDFium` / `SkiaSharp.NativeAssets.Linux.NoDependencies` rendering on Cyrillic and Czech PDFs.
+1. **Empty-Root Provisioning:** Initialize encryption keys, `control.db`, and per-account SQLCipher vaults through the normal provisioning flow. Create the current schema atomically without first creating historical schemas and backfilling them.
+2. **Safe Repeated Startup:** Record the schema version and leave an already initialized compatible vault and its records intact. Reject unsupported existing schemas explicitly; never reset or delete data automatically.
+3. **Single-Authority Repositories:** Clinical ingestion, physician tools, trainer safety context, and longitudinal calculations read and write the same current tables. A fresh start does not justify split-brain storage or duplicate legacy writes.
+4. **Fresh-Install Acceptance:** Exercise provisioning, invitation redemption, conversational onboarding, first upload, first clinical/trainer request, and restart with persisted records. Legacy-data migration is not a release gate.
+5. **Native Linux ABI Verification (`H22`):** CI executes real container smoke tests on both `linux-x64` and `linux-arm64` verifying `PdfPig` character boxes and `PDFium` / `SkiaSharp.NativeAssets.Linux.NoDependencies` rendering on Cyrillic and Czech PDFs.
 
 ---
 
@@ -85,6 +89,8 @@ On startup against an existing v2 vault, `MedicalVaultMigrator` executes inside 
 
 | Benchmark / Gate | Required Release Target |
 | :--- | :--- |
+| **Fresh Installation & Restart** | Empty-root provisioning and onboarding succeed; first clinical/trainer workflows persist data; repeated startup preserves records; unsupported schemas produce an explicit error without automatic deletion |
+| **Command-Free Telegram Workflows** | Training without activation, workout logging, chart requests, specialist consultation, patient clarification, extraction confirmation/correction, and cancellation complete through natural-language messages in EN / RU / CS; no user-authored slash commands, cross-patient side effects, or stale-confirmation commits |
 | **Offline `LOINC` / `UCUM` Resolution Accuracy (EN / RU / CS)** | `>= 95%` recall on standard checkup panels; `0%` cross-specimen or category collisions |
 | **Longitudinal Drift Sensitivity & Panel Calibration (`Setpoint` / `RCV`; `M6`)** | `>= 95%` sensitivity on true intra-reference drift cohorts **paired with `<= 5%` panel-wide false-positive rate** on stationary 20-analyte noise cohorts, and **`0%` false alarms** on pediatric growth, lab-method switches (`ranges_differ`), and post-treatment stabilization windows |
 | **Pre-Egress Pixel & Identity Privacy (`H1`)** | `0` external Vision-LLM calls prior to local header quarantine check or without loopback / explicit ZDR consent; `100%` EXIF/metadata stripped |

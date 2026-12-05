@@ -118,25 +118,25 @@ internal sealed partial class BotUpdateDispatcher
         {
             LanguageMirroringService.RussianLocale =>
                 "### Справка — Локальные специалисты\n\n" +
-                "- **General Physician** — анализы, загрузка PDF/снимков, клиническая история и графики (`/chart`).\n" +
+                "- **General Physician** — анализы, загрузка PDF/снимков, клиническая история и графики.\n" +
                 "- **Personal Trainer** — программы тренировок, дневник подходов и графики прогресса.\n" +
                 "- **Nutritionist** — рацион и нутритивная поддержка с учётом анализов и нагрузок.\n" +
                 "- **Diabetologist** — гликемический профиль, HbA1c, инсулинорезистентность и риски.\n\n" +
-                "Команды: `/topics` (панель тем), `/agents` (управляемые боты), `/consult <специалист> <вопрос>`, `/patients`, `/chart`, `/whoami`, `/cancel`.",
+                "Напишите, что хотите узнать или сделать. Можно попросить совета другого специалиста, показать динамику показателя или остановить текущую задачу обычным сообщением.",
             LanguageMirroringService.CzechLocale =>
                 "### Nápověda — Lokální specialisté\n\n" +
-                "- **General Physician** — laboratorní zprávy (PDF/snímky), anamnéza a grafy (`/chart`).\n" +
+                "- **General Physician** — laboratorní zprávy (PDF/snímky), anamnéza a grafy.\n" +
                 "- **Personal Trainer** — tréninkové plány, deník sérií a grafy pokroku.\n" +
                 "- **Nutritionist** — výživa a makra sladěná s laboratorními nálezy a tréninkem.\n" +
                 "- **Diabetologist** — glykemické trendy, HbA1c a kardiometabolická rizika.\n\n" +
-                "Příkazy: `/topics` (přehled vláken), `/agents` (spravovaní boti), `/consult <specialista> <dotaz>`, `/patients`, `/chart`, `/whoami`, `/cancel`.",
+                "Napište, co potřebujete. Můžete požádat o názor jiného specialisty, zobrazit vývoj hodnoty nebo zastavit probíhající úlohu běžnou zprávou.",
             _ =>
                 "### Care Team Help — Local Specialists\n\n" +
-                "- **General Physician** — clinical consultation, lab PDF/image analysis, history, and charts (`/chart`).\n" +
+                "- **General Physician** — clinical consultation, lab PDF/image analysis, history, and charts.\n" +
                 "- **Personal Trainer** — strength programming, workout logging, and progression charts.\n" +
                 "- **Nutritionist** — evidence-based nutrition aligned with lab markers and training load.\n" +
                 "- **Diabetologist** — glycemic control, HbA1c trends, insulin resistance, and cardiometabolic risk.\n\n" +
-                "Commands: `/topics` (private-chat topics workspace), `/agents` (managed specialist bots), `/consult <specialist> <question>`, `/patients`, `/chart`, `/whoami`, `/cancel`.",
+                "Tell me what you need in an ordinary message. You can ask for another specialist's opinion, request a biomarker trend, or stop a running task conversationally.",
         };
 
         _ = await ActiveTransport

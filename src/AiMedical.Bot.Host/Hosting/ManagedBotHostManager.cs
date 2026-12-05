@@ -67,7 +67,7 @@ internal sealed partial class ManagedBotHostManager : IManagedBotHostManager
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         Volatile.Write(ref _coordinatorIdentity, coordinatorIdentity);
 
-        await RegisterLocalizedMenuCommandsAsync(_coordinatorTransport, isDedicatedSpecialistBot: false, stoppingToken).ConfigureAwait(false);
+        await ClearLocalizedMenuCommandsAsync(_coordinatorTransport, stoppingToken).ConfigureAwait(false);
 
         IReadOnlyList<ManagedSpecialistBotRecord> activeBots = await _controlPlane
             .ListManagedSpecialistBotsAsync(userId: null, activeOnly: true, stoppingToken)
@@ -110,7 +110,7 @@ internal sealed partial class ManagedBotHostManager : IManagedBotHostManager
 
         ITelegramBotTransport managedTransport = _transportFactory.CreateTransportForToken(managedToken);
         await managedTransport.DeleteWebhookAsync(dropPendingUpdates: false, ct).ConfigureAwait(false);
-        await RegisterLocalizedMenuCommandsAsync(managedTransport, isDedicatedSpecialistBot: true, ct).ConfigureAwait(false);
+        await ClearLocalizedMenuCommandsAsync(managedTransport, ct).ConfigureAwait(false);
 
         CancellationToken workerToken = _shutdownCts.Token;
         Task loopTask = Task.Run(
@@ -156,25 +156,13 @@ internal sealed partial class ManagedBotHostManager : IManagedBotHostManager
         _shutdownCts.Dispose();
     }
 
-    private static async Task RegisterLocalizedMenuCommandsAsync(
+    private static async Task ClearLocalizedMenuCommandsAsync(
         ITelegramBotTransport transport,
-        bool isDedicatedSpecialistBot,
         CancellationToken ct)
     {
-        await transport.SetMyCommandsAsync(
-            RichMessageFormatter.BuildMenuCommands(LanguageMirroringService.EnglishLocale, isDedicatedSpecialistBot),
-            languageCode: null,
-            ct).ConfigureAwait(false);
-
-        await transport.SetMyCommandsAsync(
-            RichMessageFormatter.BuildMenuCommands(LanguageMirroringService.RussianLocale, isDedicatedSpecialistBot),
-            languageCode: "ru",
-            ct).ConfigureAwait(false);
-
-        await transport.SetMyCommandsAsync(
-            RichMessageFormatter.BuildMenuCommands(LanguageMirroringService.CzechLocale, isDedicatedSpecialistBot),
-            languageCode: "cs",
-            ct).ConfigureAwait(false);
+        await transport.DeleteMyCommandsAsync(languageCode: null, ct).ConfigureAwait(false);
+        await transport.DeleteMyCommandsAsync(languageCode: "ru", ct).ConfigureAwait(false);
+        await transport.DeleteMyCommandsAsync(languageCode: "cs", ct).ConfigureAwait(false);
     }
 
     [SuppressMessage("Design", "CA1031:Do not catch general exception types", Justification = "Long-polling worker for a managed bot must survive transient network failures with backoff.")]

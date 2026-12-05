@@ -59,7 +59,7 @@ public static class StewardPassportCompiler
         DateTimeOffset nowUtc,
         CancellationToken ct)
     {
-        IReadOnlyList<ActiveSeriesObservationRecord> observations = await scope.QueryActiveSeriesObservationsAsync(null, null, null, 500, ct).ConfigureAwait(false);
+        IReadOnlyList<ActiveSeriesObservationRecord> observations = await scope.QueryActiveSeriesObservationsAsync(null, null, null, int.MaxValue, ct).ConfigureAwait(false);
         IReadOnlyList<MedicationPlanRecord> medications = await scope.QueryMedicationPlansAsync(null, null, activeInWindowOnly: false, ct).ConfigureAwait(false);
         IReadOnlyList<ClinicalDocumentRecord> documents = await scope.GetClinicalDocumentsAsync(25, ct).ConfigureAwait(false);
 

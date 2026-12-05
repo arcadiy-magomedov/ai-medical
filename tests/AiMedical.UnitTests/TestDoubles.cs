@@ -357,6 +357,7 @@ internal static class TestDoubles
         private readonly ConcurrentQueue<(long ChatId, int MessageId)> _pinnedMessages = new();
         private readonly ConcurrentQueue<(long ChatId, int MessageThreadId)> _sentChatActions = new();
         private readonly ConcurrentQueue<(string? LanguageCode, IReadOnlyList<BotMenuCommand> Commands)> _registeredCommands = new();
+        private readonly ConcurrentQueue<string?> _deletedCommandMenus = new();
         private readonly ConcurrentQueue<(long ManagedBotUserId, bool IsAccessRestricted)> _accessUpdates = new();
         private int _nextMessageId = 1000;
         private int _nextForumThreadId = 100;
@@ -398,6 +399,8 @@ internal static class TestDoubles
         public IReadOnlyList<(long ChatId, int MessageThreadId)> SentChatActions => _sentChatActions.ToArray();
 
         public IReadOnlyList<(string? LanguageCode, IReadOnlyList<BotMenuCommand> Commands)> RegisteredCommands => _registeredCommands.ToArray();
+
+        public IReadOnlyList<string?> DeletedCommandMenus => _deletedCommandMenus.ToArray();
 
         public IReadOnlyList<(long ManagedBotUserId, bool IsAccessRestricted)> ManagedBotAccessUpdates => _accessUpdates.ToArray();
 
@@ -551,6 +554,13 @@ internal static class TestDoubles
         {
             ct.ThrowIfCancellationRequested();
             _registeredCommands.Enqueue((languageCode, commands));
+            return Task.CompletedTask;
+        }
+
+        public Task DeleteMyCommandsAsync(string? languageCode = null, CancellationToken ct = default)
+        {
+            ct.ThrowIfCancellationRequested();
+            _deletedCommandMenus.Enqueue(languageCode);
             return Task.CompletedTask;
         }
 
@@ -780,6 +790,10 @@ internal static class TestDoubles
                     new SpecialistOpinionDto(ClinicalSpecialistKind.EndocrinologyMetabolic, ["Aligned with KDIGO and CALIPER intervals."], [], [], [], [evidenceProvider.ConfiguredChunks[0].ChunkId], [LocalizedQuestion(locale)]),
                 AgentRoleKind.ClinicalSynthesis => BuildDefaultGroundedClinicalAdvice(evidenceProvider.ConfiguredChunks[0], locale, req.ScrubbedUserPrompt),
                 AgentRoleKind.ClinicalEntailmentVerifier => new EntailmentVerdictDto(VerdictDecision.Allow, true, true, true, true, [], []),
+                AgentRoleKind.ClinicalVisionIntake => new ClinicalVisionIntakeResultDto(
+                    ClinicalVisionImageKind.PhysicalFindingOrSkin,
+                    "Localized erythematous papular skin eruption on facial skin without mucosal blistering or gross angioedema; 2D ambient lighting limits induration assessment.",
+                    HasVisibleUrgentWarningSign: false),
                 AgentRoleKind.PersonalTrainerCoach => await BuildDefaultTrainerDraftViaToolsAsync(req, locale, timeProvider, ct).ConfigureAwait(false),
                 AgentRoleKind.PersonalTrainerSafetyVerifier => new TrainerSafetyVerdictDto(VerdictDecision.Allow, true, true, true, true, true, true, true, [], []),
                 _ => throw new InvalidOperationException($"Unexpected role {req.Role} in test transport."),

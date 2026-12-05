@@ -1621,7 +1621,7 @@ public sealed class TelegramBotEndToEndEvaluationTests : IDisposable
         Assert.Equal(SpecialistPersonaKind.Diabetologist, stored.PersonaKind);
         Assert.Contains((555001L, true), coordinatorTransport.ManagedBotAccessUpdates);
         Assert.DoesNotContain(syntheticManagedToken, redactor.Redact($"token={syntheticManagedToken}"), StringComparison.Ordinal);
-        Assert.NotEmpty(managedBotTransport.RegisteredCommands);
+        Assert.Equal(3, managedBotTransport.DeletedCommandMenus.Count);
 
         await graph.Dispatcher.DispatchUpdateAsync(
             new BotInboundUpdate(4, 7981L, true, 7981L, 0, "Analyze my HbA1c trajectory", DedicatedBotPersona: SpecialistPersonaKind.Diabetologist),

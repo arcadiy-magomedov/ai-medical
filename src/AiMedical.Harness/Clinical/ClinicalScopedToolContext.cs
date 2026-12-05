@@ -57,4 +57,9 @@ public sealed record ClinicalScopedToolContext(
     /// Gets or initializes the verified <c>Steward 2.0</c> clinical passport hydrated for the turn.
     /// </summary>
     public StewardClinicalPassportDto? StewardPassport { get; init; }
+
+    /// <summary>
+    /// Gets or initializes optional metadata-stripped images attached to the current multimodal clinical turn.
+    /// </summary>
+    public IReadOnlyList<AgentImageAttachment>? ImageAttachments { get; init; }
 }

@@ -931,13 +931,6 @@ public static class MedicalVaultSchemaMigrator
                 await ddlCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
             }
 
-            using (SqliteCommand backfillCmd = connection.CreateCommand())
-            {
-                backfillCmd.Transaction = sqliteTx;
-                backfillCmd.CommandText = MedicalVaultSchemaV3Sql.BackfillLegacyV2RowsSql;
-                await backfillCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
-            }
-
             using (SqliteCommand recordCmd = connection.CreateCommand())
             {
                 recordCmd.Transaction = sqliteTx;

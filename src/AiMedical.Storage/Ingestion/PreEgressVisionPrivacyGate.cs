@@ -15,6 +15,10 @@ namespace AiMedical.Storage.Ingestion;
 public static class PreEgressVisionPrivacyGate
 {
     private static ReadOnlySpan<byte> PngSignature => [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+    private static ReadOnlySpan<byte> RiffSignature => "RIFF"u8;
+    private static ReadOnlySpan<byte> WebpSignature => "WEBP"u8;
+    private static ReadOnlySpan<byte> TiffLittleEndianSignature => [0x49, 0x49, 0x2A, 0x00];
+    private static ReadOnlySpan<byte> TiffBigEndianSignature => [0x4D, 0x4D, 0x00, 0x2A];
 
     /// <summary>
     /// Evaluates whether an image/page raster may be sent to a configured Vision-LLM endpoint and strips metadata in RAM.
@@ -139,9 +143,84 @@ public static class PreEgressVisionPrivacyGate
             return TryStripJpegAppAndCommentSegments(raw, out sanitized);
         }
 
+        if (raw.Length >= 12 && raw[..4].SequenceEqual(RiffSignature) && raw.Slice(8, 4).SequenceEqual(WebpSignature))
+        {
+            mimeType = "image/webp";
+            return TryStripWebpMetadataChunks(raw, out sanitized);
+        }
+
+        if (raw.Length >= 8 && (raw[..4].SequenceEqual(TiffLittleEndianSignature) || raw[..4].SequenceEqual(TiffBigEndianSignature)))
+        {
+            mimeType = "image/tiff";
+            sanitized = raw.ToArray();
+            return true;
+        }
+
         sanitized = [];
         mimeType = string.Empty;
         return false;
+    }
+
+    private static bool TryStripWebpMetadataChunks(ReadOnlySpan<byte> raw, out byte[] sanitized)
+    {
+        using MemoryStream payload = new(raw.Length);
+        payload.Write(WebpSignature);
+        int pos = 12;
+        bool sawImagePayload = false;
+
+        while (pos + 8 <= raw.Length)
+        {
+            string fourCc = Encoding.ASCII.GetString(raw.Slice(pos, 4));
+            uint chunkSize = BinaryPrimitives.ReadUInt32LittleEndian(raw.Slice(pos + 4, 4));
+            long paddedSize = chunkSize + (chunkSize & 1U);
+            if (paddedSize > raw.Length - pos - 8)
+            {
+                sanitized = [];
+                return false;
+            }
+
+            if (fourCc is not ("EXIF" or "XMP "))
+            {
+                WriteSanitizedWebpChunk(raw.Slice(pos, (int)(8 + paddedSize)), fourCc, chunkSize, payload);
+                if (fourCc is "VP8 " or "VP8L" or "VP8X")
+                {
+                    sawImagePayload = true;
+                }
+            }
+
+            pos += (int)(8 + paddedSize);
+        }
+
+        if (!sawImagePayload)
+        {
+            sanitized = [];
+            return false;
+        }
+
+        byte[] body = payload.ToArray();
+        sanitized = new byte[8 + body.Length];
+        RiffSignature.CopyTo(sanitized);
+        BinaryPrimitives.WriteUInt32LittleEndian(sanitized.AsSpan(4, 4), (uint)body.Length);
+        body.CopyTo(sanitized.AsSpan(8));
+        return true;
+    }
+
+    private static void WriteSanitizedWebpChunk(
+        ReadOnlySpan<byte> fullChunk,
+        string fourCc,
+        uint chunkSize,
+        MemoryStream destination)
+    {
+        if (string.Equals(fourCc, "VP8X", StringComparison.Ordinal) && chunkSize >= 10 && fullChunk.Length >= 18)
+        {
+            byte[] copy = fullChunk.ToArray();
+            // Clear EXIF (0x08) and XMP (0x04) feature flags in VP8X header byte 0.
+            copy[8] &= unchecked((byte)~0x0C);
+            destination.Write(copy);
+            return;
+        }
+
+        destination.Write(fullChunk);
     }
 
     private static bool TryStripPngAncillaryMetadata(ReadOnlySpan<byte> raw, out byte[] sanitized)

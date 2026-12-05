@@ -54,4 +54,9 @@ public enum AgentRoleKind
     /// Independent cross-model <c>OnAgentStop</c> Personal Trainer safety verifier.
     /// </summary>
     PersonalTrainerSafetyVerifier = 9,
+
+    /// <summary>
+    /// Multimodal clinical visual inspection and photographed/scanned document extraction agent.
+    /// </summary>
+    ClinicalVisionIntake = 10,
 }

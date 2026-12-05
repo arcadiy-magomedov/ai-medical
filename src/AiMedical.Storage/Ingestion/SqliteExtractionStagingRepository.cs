@@ -124,6 +124,55 @@ public sealed class SqliteExtractionStagingRepository
     }
 
     /// <summary>
+    /// Retrieves the newest extraction awaiting confirmation for a patient.
+    /// </summary>
+    public async Task<StagedExtractionDraftRecord?> GetLatestPendingDraftAsync(
+        Guid userId,
+        ReadOnlyMemory<byte> kdfSalt,
+        Guid patientId,
+        CancellationToken ct)
+    {
+        string patId = VaultKeyManager.ValidateAndFormatUuidV7(patientId, nameof(patientId));
+        SqliteConnection conn = await _connectionFactory.OpenMedicalVaultConnectionAsync(userId, kdfSalt, ct).ConfigureAwait(false);
+        await using (conn.ConfigureAwait(false))
+        {
+            using SqliteCommand cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                SELECT extraction_id, source_document_id, extractor_tag, raw_draft_json, created_at_utc
+                FROM extractions
+                WHERE patient_id = $pat_id AND review_state = 'awaiting_user_confirmation'
+                ORDER BY created_at_utc DESC, extraction_id DESC
+                LIMIT 1;
+                """;
+            cmd.Parameters.AddWithValue("$pat_id", patId);
+            SqliteDataReader reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+            await using (reader.ConfigureAwait(false))
+            {
+                if (!await reader.ReadAsync(ct).ConfigureAwait(false))
+                {
+                    return null;
+                }
+
+                Guid extractionId = Guid.ParseExact(reader.GetString(0), "D");
+                Guid? documentId = await reader.IsDBNullAsync(1, ct).ConfigureAwait(false)
+                    ? null
+                    : Guid.ParseExact(reader.GetString(1), "D");
+                DraftEnvelope envelope = JsonSerializer.Deserialize<DraftEnvelope>(reader.GetString(3)) ?? new DraftEnvelope([], []);
+                return new StagedExtractionDraftRecord(
+                    extractionId,
+                    patientId,
+                    documentId,
+                    reader.GetString(2),
+                    "awaiting_user_confirmation",
+                    true,
+                    envelope.TableReadings,
+                    envelope.ProseFacts,
+                    SqliteValueCodec.ParseUtc(reader.GetString(4)));
+            }
+        }
+    }
+
+    /// <summary>
     /// Atomically commits an <c>awaiting_user_confirmation</c> extraction through <see cref="IStandardizationEngine"/> into <see cref="IPatientClinicalScope"/>.
     /// </summary>
     public async Task<int> ConfirmAndCommitDraftAsync(

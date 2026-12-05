@@ -74,27 +74,56 @@ internal sealed partial class BotUpdateDispatcher
             return;
         }
 
-        SqliteExtractionStagingRepository repo = new(_connectionFactory, _timeProvider);
-        if (string.Equals(parts[1], "drop", StringComparison.Ordinal))
+        bool discard = string.Equals(parts[1], "drop", StringComparison.Ordinal);
+        if (!discard && !string.Equals(parts[1], "ok", StringComparison.Ordinal))
         {
-            await repo.DiscardDraftAsync(account.UserId, account.VaultKdfSalt, patient.PatientId, extractionId, ct).ConfigureAwait(false);
-            _ = await _transport.SendTextMessageAsync(update.ChatId, update.MessageThreadId, LocalizeHitlDiscardedReply(locale), protectContent: true, ct: ct)
-                .ConfigureAwait(false);
             return;
         }
 
-        if (string.Equals(parts[1], "ok", StringComparison.Ordinal))
-        {
-            SqlitePatientClinicalScope scope = CreateClinicalScope(account.UserId, patient, update.ChatId, update.MessageThreadId, locale);
-            StandardizationEngine engine = new(TerminologyBundle.Default);
-            DateOnly fallbackDate = DateOnly.FromDateTime(nowUtc.UtcDateTime);
-            int count = await repo.ConfirmAndCommitDraftAsync(
-                account.UserId, account.VaultKdfSalt, scope, patient.PatientId, extractionId, engine, fallbackDate, ct).ConfigureAwait(false);
+        await ProcessExtractionDecisionAsync(update, account, patient, locale, discard, extractionId, nowUtc, ct)
+            .ConfigureAwait(false);
+    }
 
+    private async Task ProcessExtractionDecisionAsync(
+        BotInboundUpdate update,
+        AccountRecord account,
+        PatientProfile patient,
+        string locale,
+        bool discard,
+        Guid extractionId,
+        DateTimeOffset nowUtc,
+        CancellationToken ct)
+    {
+        SqliteExtractionStagingRepository repo = new(_connectionFactory, _timeProvider);
+        if (discard)
+        {
+            await repo.DiscardDraftAsync(account.UserId, account.VaultKdfSalt, patient.PatientId, extractionId, ct).ConfigureAwait(false);
             _ = await _transport.SendTextMessageAsync(
-                update.ChatId, update.MessageThreadId, LocalizeHitlConfirmedReply(locale, count, patient.DisplayName), protectContent: true, ct: ct)
-                .ConfigureAwait(false);
+                update.ChatId,
+                update.MessageThreadId,
+                LocalizeHitlDiscardedReply(locale),
+                protectContent: true,
+                ct: ct).ConfigureAwait(false);
+            return;
         }
+
+        SqlitePatientClinicalScope scope = CreateClinicalScope(account.UserId, patient, update.ChatId, update.MessageThreadId, locale);
+        StandardizationEngine engine = new(TerminologyBundle.Default);
+        int committed = await repo.ConfirmAndCommitDraftAsync(
+            account.UserId,
+            account.VaultKdfSalt,
+            scope,
+            patient.PatientId,
+            extractionId,
+            engine,
+            DateOnly.FromDateTime(nowUtc.UtcDateTime),
+            ct).ConfigureAwait(false);
+        _ = await _transport.SendTextMessageAsync(
+            update.ChatId,
+            update.MessageThreadId,
+            LocalizeHitlConfirmedReply(locale, committed, patient.DisplayName),
+            protectContent: true,
+            ct: ct).ConfigureAwait(false);
     }
 
     private static string FormatHitlCardBody(string patientName, StagedExtractionDraftRecord draft, string locale)

@@ -73,5 +73,60 @@ public interface IClinicalHarnessOrchestrator
         SpecialistPersonaKind activePersona,
         ISpecialistConsultationBroker? consultationBroker = null,
         ITurnProgressSink? progressSink = null,
+        CancellationToken ct = default) =>
+        ExecuteTurnAsync(
+            scope,
+            userMessage,
+            elicitationBridge,
+            knownPatientNames,
+            activePersona,
+            consultationBroker,
+            progressSink,
+            imageAttachments: null,
+            ct);
+
+    /// <summary>
+    /// Executes a complete, PII-scrubbed, citation-verified clinical/specialty turn with optional sanitized in-memory image attachments
+    /// (for example, a dermatologic skin rash photo or clinical physical finding).
+    /// </summary>
+    /// <param name="scope">Server-verified patient clinical scope.</param>
+    /// <param name="userMessage">Raw user message or visual consultation prompt.</param>
+    /// <param name="elicitationBridge">Optional interactive clarification callback.</param>
+    /// <param name="knownPatientNames">Optional household and verified document header names to scrub and blocklist.</param>
+    /// <param name="activePersona">Active local specialist persona framing the consultation.</param>
+    /// <param name="consultationBroker">Optional bounded local specialist-to-specialist consultation broker.</param>
+    /// <param name="progressSink">Optional real-time draft streaming progress sink.</param>
+    /// <param name="imageAttachments">Optional metadata-stripped images inspected directly by vision-capable clinical roles.</param>
+    /// <param name="ct">Cancellation token.</param>
+    /// <returns>A verified <see cref="ClinicalTurnResultDto"/> ready for localized presentation.</returns>
+    [System.Diagnostics.CodeAnalysis.SuppressMessage("Major Code Smell", "S107:Methods should not have too many parameters", Justification = "Explicit persona, consultation broker, progress sink, and multimodal image attachments on clinical turn orchestration.")]
+    Task<ClinicalTurnResultDto> ExecuteTurnAsync(
+        IPatientClinicalScope scope,
+        string userMessage,
+        IElicitationBridge? elicitationBridge,
+        IReadOnlyCollection<string>? knownPatientNames,
+        SpecialistPersonaKind activePersona,
+        ISpecialistConsultationBroker? consultationBroker,
+        ITurnProgressSink? progressSink,
+        IReadOnlyList<AgentImageAttachment>? imageAttachments,
+        CancellationToken ct = default);
+
+    /// <summary>
+    /// Inspects one or more metadata-stripped clinical photos or scanned document pages via <see cref="AgentModelSlot.PrimaryVision"/>,
+    /// classifying physical/dermatologic findings vs photographed lab/clinical documents and scrubbing civil PII.
+    /// </summary>
+    /// <param name="scope">Server-verified patient clinical scope.</param>
+    /// <param name="imageAttachments">Sanitized in-memory image buffers.</param>
+    /// <param name="userCaption">Optional user message/caption accompanying the upload.</param>
+    /// <param name="knownPatientNames">Optional household patient names for PII scrubbing.</param>
+    /// <param name="progressSink">Optional streaming progress sink.</param>
+    /// <param name="ct">Cancellation token.</param>
+    /// <returns>Sanitized <see cref="ClinicalVisionIntakeResultDto"/>.</returns>
+    Task<ClinicalVisionIntakeResultDto> AnalyzeUploadedImagesAsync(
+        IPatientClinicalScope scope,
+        IReadOnlyList<AgentImageAttachment> imageAttachments,
+        string? userCaption = null,
+        IReadOnlyCollection<string>? knownPatientNames = null,
+        ITurnProgressSink? progressSink = null,
         CancellationToken ct = default);
 }

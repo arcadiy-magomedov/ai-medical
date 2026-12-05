@@ -60,7 +60,7 @@ public static partial class ClinicalScopedToolFactory
 
                 IReadOnlyCollection<string>? seriesFilter = indicators is { Length: > 0 } ? indicators : null;
                 IReadOnlyList<ActiveSeriesObservationRecord> allRows = await ctx.Scope
-                    .QueryActiveSeriesObservationsAsync(seriesFilter, startDate, endDate, 500, ct)
+                    .QueryActiveSeriesObservationsAsync(seriesFilter, startDate, endDate, int.MaxValue, ct)
                     .ConfigureAwait(false);
 
                 string mode = string.IsNullOrWhiteSpace(view) ? "catalogue" : NameKeyFolder.ToLowerInvariantFast(view.Trim());
@@ -365,7 +365,7 @@ public static partial class ClinicalScopedToolFactory
                 }
 
                 IReadOnlyList<ActiveSeriesObservationRecord> rows = await ctx.Scope
-                    .QueryActiveSeriesObservationsAsync([seriesId.Trim()], null, null, 500, ct)
+                    .QueryActiveSeriesObservationsAsync([seriesId.Trim()], null, null, int.MaxValue, ct)
                     .ConfigureAwait(false);
                 List<SeriesDataPoint> pts = ToSeriesDataPoints(rows);
                 SeriesComparisonResult cmp = CohortComparisonCalculator.CompareWindows(seriesId.Trim(), pts, a0.Value, a1.Value, b0.Value, b1.Value);

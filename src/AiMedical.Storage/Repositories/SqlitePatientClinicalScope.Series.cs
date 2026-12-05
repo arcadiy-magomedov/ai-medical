@@ -22,7 +22,12 @@ public sealed partial class SqlitePatientClinicalScope
         int maxResults,
         CancellationToken ct)
     {
-        int clamped = Math.Clamp(maxResults <= 0 ? 100 : maxResults, 1, 2000);
+        int clamped = maxResults;
+        if (maxResults != int.MaxValue)
+        {
+            int requestedResults = maxResults <= 0 ? 100 : maxResults;
+            clamped = Math.Clamp(requestedResults, 1, 2000);
+        }
         HashSet<string>? filterSet = seriesFilter is { Count: > 0 }
             ? new HashSet<string>(seriesFilter, StringComparer.OrdinalIgnoreCase)
             : null;
