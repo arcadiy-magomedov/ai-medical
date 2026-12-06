@@ -43,7 +43,7 @@ internal static class BotHostServiceCollectionExtensions
     /// <param name="hostOptions">Configured <see cref="AiMedHostOptions"/>.</param>
     /// <param name="inferenceOptions">Configured <see cref="LlmInferenceOptions"/>.</param>
     /// <param name="timeProvider">Optional deterministic <see cref="TimeProvider"/>.</param>
-    /// <param name="miniAppOptions">Optional Two-Phase E2EE <see cref="MiniAppOptions"/>.</param>
+    /// <param name="miniAppOptions">Optional static Telegram Mini App <see cref="MiniAppOptions"/>.</param>
     /// <returns>The configured <see cref="IServiceCollection"/>.</returns>
     public static IServiceCollection AddAiMedicalBotHost(
         this IServiceCollection services,

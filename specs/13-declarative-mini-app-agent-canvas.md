@@ -247,10 +247,8 @@ CREATE TABLE IF NOT EXISTS patient_intake_submissions (
 `deploy/digitalocean/app.yaml` defines **only** a `static_sites` entry (`source_dir: web/miniapp`, `deploy_on_push: true` on `main`, `$0/month` Starter Static tier — **zero** `services`, **zero** `workers`, **zero** `databases`):
 - **`Content-Security-Policy`:** `default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors https://web.telegram.org https://*.telegram.org;` (**zero `connect-src`** because the SPA makes zero network calls!).
 - **`Referrer-Policy`:** `no-referrer` + `X-Content-Type-Options: nosniff`.
-- **`MiniAppOptions` (`AIMED__MINIAPP__*`):**
-  - `AIMED__MINIAPP__ENABLED` (`bool`, default `false`)
-  - `AIMED__MINIAPP__PUBLICBASEURL` (`https://...` static CDN origin, required when `Enabled = true`)
-  - `AIMED__MINIAPP__SESSIONTTLMINUTES` (`int`, `5..10080`, default `1440`)
+- **`MiniAppOptions` (`AIMED__MINIAPP__PUBLICBASEURL`):**
+  - `AIMED__MINIAPP__PUBLICBASEURL` (`https://...` static CDN origin — Mini Apps are enabled automatically whenever set, with a fixed 24-hour session TTL; falls back cleanly to plain chat when unset)
 
 ### 7.2 Clean Architecture Layer Placement
 

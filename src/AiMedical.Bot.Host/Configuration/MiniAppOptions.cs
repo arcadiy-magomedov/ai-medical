@@ -1,8 +1,8 @@
 namespace AiMedical.Bot.Host.Configuration;
 
 /// <summary>
-/// Typed configuration bound to <c>AIMED__MINIAPP__*</c> governing the optional <c>$0/month</c> pure static Telegram Mini App
-/// canvas (<c>ADR-013</c>, <c>SPEC-13</c>).
+/// Typed configuration bound to <c>AIMED__MINIAPP__PUBLICBASEURL</c> governing the <c>$0/month</c> pure static Telegram Mini App
+/// canvas (<c>ADR-013</c>, <c>SPEC-13</c>). Mini Apps are active automatically whenever <see cref="PublicBaseUrl"/> is set.
 /// </summary>
 internal sealed record MiniAppOptions
 {
@@ -12,9 +12,9 @@ internal sealed record MiniAppOptions
     public const string SectionName = "AiMed:MiniApp";
 
     /// <summary>
-    /// Gets a value indicating whether Telegram Mini App UI projections are enabled.
+    /// Fixed 24-hour expiration window for static Mini App UI sessions.
     /// </summary>
-    public bool Enabled { get; init; }
+    public static readonly TimeSpan DefaultSessionTtl = TimeSpan.FromHours(24);
 
     /// <summary>
     /// Gets the public HTTPS origin hosting the static Mini App SPA (<c>AIMED__MINIAPP__PUBLICBASEURL</c>).
@@ -23,7 +23,7 @@ internal sealed record MiniAppOptions
     public string? PublicBaseUrl { get; init; }
 
     /// <summary>
-    /// Gets the default UI session time-to-live in minutes (<c>5..10080</c>, default <c>1440</c> = 24 hours).
+    /// Gets a value indicating whether Telegram Mini App UI projections are active (enabled automatically when <see cref="PublicBaseUrl"/> is configured).
     /// </summary>
-    public int SessionTtlMinutes { get; init; } = 1440;
+    public bool IsConfigured => !string.IsNullOrWhiteSpace(PublicBaseUrl);
 }

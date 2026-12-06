@@ -1,5 +1,6 @@
 using System.Diagnostics.CodeAnalysis;
 using System.Text.Json;
+using AiMedical.Bot.Host.Configuration;
 using AiMedical.Bot.Host.Jobs;
 using AiMedical.Bot.Host.MiniApp;
 using AiMedical.Bot.Host.MiniApp.Projectors;
@@ -19,8 +20,7 @@ namespace AiMedical.Bot.Host.Routing;
 
 internal sealed partial class BotUpdateDispatcher
 {
-    private bool IsMiniAppProvisioningAvailable =>
-        _miniAppOptions.Enabled && !string.IsNullOrWhiteSpace(_miniAppOptions.PublicBaseUrl);
+    private bool IsMiniAppProvisioningAvailable => _miniAppOptions.IsConfigured;
 
     private static BotWebAppKeyboardButton? BuildOptionalOutboxWebAppButton(DurableOutboxPayload payload)
     {
@@ -101,7 +101,6 @@ internal sealed partial class BotUpdateDispatcher
             return null;
         }
 
-        TimeSpan ttl = TimeSpan.FromMinutes(Math.Clamp(_miniAppOptions.SessionTtlMinutes, 5, 10080));
         UiSessionRecord created = await _uiSessionRepository.CreateSessionAsync(
             userId,
             new CreateUiSessionRequest(
@@ -120,7 +119,7 @@ internal sealed partial class BotUpdateDispatcher
                 CurrentStateJson: "{}",
                 InitialStatus: initialStatus,
                 CreatedAtUtc: nowUtc,
-                ExpiresAtUtc: nowUtc + ttl),
+                ExpiresAtUtc: nowUtc + MiniAppOptions.DefaultSessionTtl),
             ct).ConfigureAwait(false);
 
         return (created, new BotWebAppKeyboardButton(buttonLabelLocalized, launchUrl));

@@ -140,7 +140,7 @@ public sealed partial class MiniAppAgentCanvasTests
         await BindTestForumRoutesAsync(controlRepo, userId, selfPatient.PatientId, childPatient.PatientId, isSecondChild: true, now, ct)
             .ConfigureAwait(true);
 
-        var miniOpts = new MiniAppOptions { Enabled = true, PublicBaseUrl = "https://miniapp.example" };
+        var miniOpts = new MiniAppOptions { PublicBaseUrl = "https://miniapp.example" };
         using DisposableHostGraph graph = new(_keyManager, factory, _workspace.Clock, miniAppOptions: miniOpts);
         SqliteUiSessionRepository uiRepo = new(factory, controlRepo, _workspace.Clock);
         SqliteBackgroundJobRepository jobRepo = new(factory, controlRepo, _workspace.Clock);
@@ -186,7 +186,7 @@ public sealed partial class MiniAppAgentCanvasTests
         await BindTestForumRoutesAsync(controlRepo, userId, selfPatient.PatientId, selfPatient.PatientId, isSecondChild: false, now, ct)
             .ConfigureAwait(true);
 
-        var miniOpts = new MiniAppOptions { Enabled = true, PublicBaseUrl = "https://miniapp.example" };
+        var miniOpts = new MiniAppOptions { PublicBaseUrl = "https://miniapp.example" };
         using DisposableHostGraph graph = new(_keyManager, factory, _workspace.Clock, miniAppOptions: miniOpts);
         SqliteUiSessionRepository uiRepo = new(factory, controlRepo, _workspace.Clock);
 

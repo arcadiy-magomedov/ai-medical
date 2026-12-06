@@ -87,7 +87,7 @@ internal static partial class BotHostCommandLine
         IReadOnlyDictionary<string, string?> env = environmentOverride ?? SnapshotProcessEnvironment();
         List<string> bindingErrors = [];
         (TelegramOptions tgOptions, LlmInferenceOptions infOptions) = BindCredentialsAndInferenceOptions(env, bindingErrors);
-        MiniAppOptions miniAppOptions = BindMiniAppOptions(env, bindingErrors);
+        MiniAppOptions miniAppOptions = BindMiniAppOptions(env);
         BotSecretRedactor redactor = new(
             tgOptions,
             infOptions,
@@ -404,39 +404,14 @@ internal static partial class BotHostCommandLine
         return (tg, inf);
     }
 
-    internal static MiniAppOptions BindMiniAppOptions(
-        IReadOnlyDictionary<string, string?> env,
-        ICollection<string>? bindingErrors = null)
+    internal static MiniAppOptions BindMiniAppOptions(IReadOnlyDictionary<string, string?> env)
     {
         ArgumentNullException.ThrowIfNull(env);
-        List<string> sink = [];
-        ICollection<string> errors = bindingErrors ?? sink;
-
-        bool enabled = TryParseStrictBoolean(GetEnv(env, "AIMED__MINIAPP__ENABLED"), "AIMED__MINIAPP__ENABLED", fallback: false, errors);
-        int ttlMinutes = ParseOptionalInt(GetEnv(env, "AIMED__MINIAPP__SESSIONTTLMINUTES"), "AIMED__MINIAPP__SESSIONTTLMINUTES", 1440, errors);
 
         return new MiniAppOptions
         {
-            Enabled = enabled,
             PublicBaseUrl = NullIfBlank(GetEnv(env, "AIMED__MINIAPP__PUBLICBASEURL")),
-            SessionTtlMinutes = ttlMinutes,
         };
-    }
-
-    private static int ParseOptionalInt(string? raw, string envVarName, int fallback, ICollection<string> errors)
-    {
-        if (string.IsNullOrWhiteSpace(raw))
-        {
-            return fallback;
-        }
-
-        if (int.TryParse(raw.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsed))
-        {
-            return parsed;
-        }
-
-        errors.Add($"{envVarName} specifies an invalid integer value.");
-        return fallback;
     }
 
     private static TelegramOptions BindTelegramOptions(IReadOnlyDictionary<string, string?> env) =>

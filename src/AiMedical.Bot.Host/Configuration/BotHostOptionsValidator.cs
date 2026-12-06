@@ -92,25 +92,14 @@ internal sealed partial class BotHostOptionsValidator :
     public ValidateOptionsResult Validate(string? name, MiniAppOptions options)
     {
         ArgumentNullException.ThrowIfNull(options);
-        if (!options.Enabled)
+        if (!options.IsConfigured)
         {
             return ValidateOptionsResult.Success;
         }
 
-        List<string> failures = [];
-        if (!IsValidHttpsUri(options.PublicBaseUrl))
-        {
-            failures.Add("AIMED__MINIAPP__PUBLICBASEURL must be a valid absolute https:// URI when AIMED__MINIAPP__ENABLED is true.");
-        }
-
-        if (options.SessionTtlMinutes is < 5 or > 10080)
-        {
-            failures.Add("AIMED__MINIAPP__SESSIONTTLMINUTES must be between 5 and 10080 minutes.");
-        }
-
-        return failures.Count == 0
+        return IsValidHttpsUri(options.PublicBaseUrl)
             ? ValidateOptionsResult.Success
-            : ValidateOptionsResult.Fail(failures);
+            : ValidateOptionsResult.Fail("AIMED__MINIAPP__PUBLICBASEURL must be a valid absolute https:// URI.");
     }
 
     private static bool IsValidHttpsUri(string? raw) =>
