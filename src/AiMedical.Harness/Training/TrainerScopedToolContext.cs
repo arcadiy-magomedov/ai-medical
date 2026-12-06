@@ -40,6 +40,16 @@ public sealed record TrainerScopedToolContext(
     public ITurnProgressSink? ProgressSink { get; init; }
 
     /// <summary>
+    /// Gets or initializes the per-turn <see cref="IntakeFormTurnBudget"/> enforcing at most 1 <c>present_intake_form</c> call per turn.
+    /// </summary>
+    public IntakeFormTurnBudget IntakeBudget { get; init; } = new();
+
+    /// <summary>
+    /// Gets or initializes the optional <see cref="IMiniAppIntakeBridge"/> for Mini App session staging or synchronous intake resolution.
+    /// </summary>
+    public IMiniAppIntakeBridge? MiniAppIntakeBridge { get; init; }
+
+    /// <summary>
     /// Resolves the case-insensitive patient-name blocklist combining <see cref="LlmPromptPiiScrubber.BaselineKnownNames"/> and <see cref="KnownPatientNames"/>.
     /// </summary>
     /// <returns>A case-insensitive read-only set of patient name strings and name tokens.</returns>

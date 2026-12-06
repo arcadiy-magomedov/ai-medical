@@ -170,6 +170,20 @@ public interface IBackgroundJobRepository
         CancellationToken ct);
 
     /// <summary>
+    /// Transitions a running job into <see cref="BackgroundJobStatus.AwaitingUserInput"/> while releasing its active worker lease (<c>SPEC-13</c> Section 5.1, <c>F5</c>).
+    /// </summary>
+    Task<bool> TryParkAwaitingUserInputAsync(
+        Guid userId,
+        Guid jobId,
+        long expectedLeaseGeneration,
+        string nextStage,
+        string checkpointJson,
+        string pendingElicitationJson,
+        DateTimeOffset elicitationExpiresAtUtc,
+        DateTimeOffset updatedAtUtc,
+        CancellationToken ct);
+
+    /// <summary>
     /// Transitions a job to <see cref="BackgroundJobStatus.CancelledAuthRevoked"/> or <see cref="BackgroundJobStatus.Failed"/>.
     /// </summary>
     /// <param name="userId">Owning account UUIDv7 identifier.</param>

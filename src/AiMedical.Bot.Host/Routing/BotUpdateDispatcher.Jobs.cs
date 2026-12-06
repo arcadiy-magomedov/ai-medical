@@ -1,6 +1,7 @@
 using System.Diagnostics.CodeAnalysis;
 using System.Text.Json;
 using AiMedical.Bot.Host.Jobs;
+using AiMedical.Bot.Host.Transport;
 using AiMedical.Domain.Clinical;
 using AiMedical.Domain.ControlPlane;
 using AiMedical.Domain.Jobs;
@@ -251,6 +252,9 @@ internal sealed partial class BotUpdateDispatcher
                     ? [new AiMedical.Harness.Abstractions.AgentImageAttachment("clinical-image", envelope.AttachedBlobMimeType, recoveredImageBytes)]
                     : null;
 
+            (AiMedical.Domain.Ui.PatientIntakeSubmissionRecord? resumedIntake, ClinicalTriagePlanDto? resumedTriage) =
+                await TryLoadCheckpointedIntakeResumeStateAsync(account.UserId, patient.PatientId, claimed, ct).ConfigureAwait(false);
+
             ClinicalTurnResultDto clinResult = await _clinicalOrchestrator
                 .ExecuteTurnAsync(
                     clinicalScope,
@@ -261,6 +265,9 @@ internal sealed partial class BotUpdateDispatcher
                     consultationBroker: null,
                     progressSink: null,
                     recoveredAttachments,
+                    miniAppIntakeBridge: null,
+                    resolvedIntakeSubmission: resumedIntake,
+                    checkpointedTriagePlan: resumedTriage,
                     ct)
                 .ConfigureAwait(false);
             PatientProfile latestPatient = await clinicalScope.GetPatientProfileAsync(ct).ConfigureAwait(false);
@@ -430,13 +437,30 @@ internal sealed partial class BotUpdateDispatcher
             await draft.StreamVerifiedPreviewAsync(payload.FormattedMarkdown, ct).ConfigureAwait(false);
         }
 
-        int sentMessageId = await ActiveTransport.SendRichMessageAsync(
-            stagedJob.TelegramChatId,
-            stagedJob.MessageThreadId,
-            payload.FormattedMarkdown,
-            inlineKeyboard: null,
-            protectContent: payload.ProtectContent,
-            ct: ct).ConfigureAwait(false);
+        BotWebAppKeyboardButton? outboxWebAppBtn = BuildOptionalOutboxWebAppButton(payload);
+        int sentMessageId = outboxWebAppBtn is not null
+            ? await ActiveTransport.SendRichMessageAsync(
+                stagedJob.TelegramChatId,
+                stagedJob.MessageThreadId,
+                payload.FormattedMarkdown,
+                webAppReplyButton: outboxWebAppBtn,
+                removeReplyKeyboard: false,
+                protectContent: payload.ProtectContent,
+                ct: ct).ConfigureAwait(false)
+            : await ActiveTransport.SendRichMessageAsync(
+                stagedJob.TelegramChatId,
+                stagedJob.MessageThreadId,
+                payload.FormattedMarkdown,
+                inlineKeyboard: null,
+                protectContent: payload.ProtectContent,
+                ct: ct).ConfigureAwait(false);
+
+        if (payload.AttachedUiSessionId is Guid attachedUiSessionId)
+        {
+            await _uiSessionRepository
+                .AttachTelegramMessageIdAsync(userId, attachedUiSessionId, sentMessageId, ct)
+                .ConfigureAwait(false);
+        }
 
         if (payload.RequestedChartLoincCodes.Count > 0)
         {

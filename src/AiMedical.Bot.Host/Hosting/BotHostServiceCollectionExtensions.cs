@@ -1,5 +1,6 @@
 using AiMedical.Bot.Host.Configuration;
 using AiMedical.Bot.Host.Jobs;
+using AiMedical.Bot.Host.MiniApp.Reducers;
 using AiMedical.Bot.Host.Observability;
 using AiMedical.Bot.Host.Routing;
 using AiMedical.Bot.Host.Transport;
@@ -42,23 +43,27 @@ internal static class BotHostServiceCollectionExtensions
     /// <param name="hostOptions">Configured <see cref="AiMedHostOptions"/>.</param>
     /// <param name="inferenceOptions">Configured <see cref="LlmInferenceOptions"/>.</param>
     /// <param name="timeProvider">Optional deterministic <see cref="TimeProvider"/>.</param>
+    /// <param name="miniAppOptions">Optional static Telegram Mini App <see cref="MiniAppOptions"/>.</param>
     /// <returns>The configured <see cref="IServiceCollection"/>.</returns>
     public static IServiceCollection AddAiMedicalBotHost(
         this IServiceCollection services,
         TelegramOptions telegramOptions,
         AiMedHostOptions hostOptions,
         LlmInferenceOptions inferenceOptions,
-        TimeProvider? timeProvider = null)
+        TimeProvider? timeProvider = null,
+        MiniAppOptions? miniAppOptions = null)
     {
         ArgumentNullException.ThrowIfNull(services);
         ArgumentNullException.ThrowIfNull(telegramOptions);
         ArgumentNullException.ThrowIfNull(hostOptions);
         ArgumentNullException.ThrowIfNull(inferenceOptions);
 
+        MiniAppOptions effectiveMiniApp = miniAppOptions ?? new MiniAppOptions();
         services.TryAddSingleton(timeProvider ?? TimeProvider.System);
         services.AddSingleton<IValidateOptions<TelegramOptions>, BotHostOptionsValidator>();
         services.AddSingleton<IValidateOptions<AiMedHostOptions>, BotHostOptionsValidator>();
         services.AddSingleton<IValidateOptions<LlmInferenceOptions>, BotHostOptionsValidator>();
+        services.AddSingleton<IValidateOptions<MiniAppOptions>, BotHostOptionsValidator>();
 
         services.AddSingleton<IOptionsFactory<TelegramOptions>>(sp =>
             new PreboundValidatedOptionsFactory<TelegramOptions>(telegramOptions, sp.GetServices<IValidateOptions<TelegramOptions>>()));
@@ -66,10 +71,13 @@ internal static class BotHostServiceCollectionExtensions
             new PreboundValidatedOptionsFactory<AiMedHostOptions>(hostOptions, sp.GetServices<IValidateOptions<AiMedHostOptions>>()));
         services.AddSingleton<IOptionsFactory<LlmInferenceOptions>>(sp =>
             new PreboundValidatedOptionsFactory<LlmInferenceOptions>(inferenceOptions, sp.GetServices<IValidateOptions<LlmInferenceOptions>>()));
+        services.AddSingleton<IOptionsFactory<MiniAppOptions>>(sp =>
+            new PreboundValidatedOptionsFactory<MiniAppOptions>(effectiveMiniApp, sp.GetServices<IValidateOptions<MiniAppOptions>>()));
 
         services.AddOptionsWithValidateOnStart<TelegramOptions>();
         services.AddOptionsWithValidateOnStart<AiMedHostOptions>();
         services.AddOptionsWithValidateOnStart<LlmInferenceOptions>();
+        services.AddOptionsWithValidateOnStart<MiniAppOptions>();
 
         services.AddLogging();
         BotSecretRedactor redactor = new(
@@ -88,6 +96,7 @@ internal static class BotHostServiceCollectionExtensions
         RegisterStorageServices(services, hostOptions);
         RegisterHarnessAndGroundingServices(services, hostOptions, inferenceOptions);
         RegisterTelegramTransportAndWorker(services);
+        services.TryAddSingleton<MiniAppSessionReducer>();
 
         return services;
     }
@@ -186,6 +195,11 @@ internal static class BotHostServiceCollectionExtensions
         services.TryAddSingleton<SqliteMedicalVaultRepository>();
         services.TryAddSingleton<IBackgroundJobRepository>(sp =>
             new SqliteBackgroundJobRepository(
+                sp.GetRequiredService<SqlCipherConnectionFactory>(),
+                sp.GetRequiredService<IControlPlaneRepository>(),
+                sp.GetRequiredService<TimeProvider>()));
+        services.TryAddSingleton<SqliteUiSessionRepository>(sp =>
+            new SqliteUiSessionRepository(
                 sp.GetRequiredService<SqlCipherConnectionFactory>(),
                 sp.GetRequiredService<IControlPlaneRepository>(),
                 sp.GetRequiredService<TimeProvider>()));

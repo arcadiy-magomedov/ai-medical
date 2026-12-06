@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 220 320" fill="none" stroke="#1b65d4" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+  <title>Adult Anterior &amp; Posterior Silhouette</title>
+  <circle cx="62" cy="34" r="18" fill="#e8f1fd"/>
+  <path d="M46 58 h32 l12 48 l-8 66 h-8 l-6 108 h-12 l-6 -96 l-6 96 h-12 l-6 -108 h-8 z" fill="#e8f1fd"/>
+  <path d="M46 62 l-16 64 m64 -64 l16 64"/>
+  <circle cx="158" cy="34" r="18" fill="#e8f1fd"/>
+  <path d="M142 58 h32 l12 48 l-8 66 h-8 l-6 108 h-12 l-6 -96 l-6 96 h-12 l-6 -108 h-8 z" fill="#e8f1fd"/>
+  <line x1="158" y1="58" x2="158" y2="164" stroke-dasharray="4 4"/>
+</svg>

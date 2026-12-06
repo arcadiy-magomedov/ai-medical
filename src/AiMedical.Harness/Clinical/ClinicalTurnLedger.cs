@@ -7,6 +7,7 @@ using AiMedical.Domain.Clinical;
 using AiMedical.Domain.Primitives;
 using AiMedical.Domain.Standardization;
 using AiMedical.Domain.Steward;
+using AiMedical.Domain.Ui;
 using AiMedical.Harness.Security;
 
 namespace AiMedical.Harness.Clinical;
@@ -33,6 +34,7 @@ public sealed class ClinicalTurnLedger
     private readonly ConcurrentDictionary<Guid, MedicationPlanRecord> _medicationPlans = new();
     private readonly ConcurrentDictionary<Guid, AnthropometricEntry> _anthropometrics = new();
     private readonly ConcurrentDictionary<Guid, SymptomEpisodeRecord> _symptoms = new();
+    private readonly ConcurrentDictionary<Guid, PatientIntakeSubmissionRecord> _intakeSubmissions = new();
     private readonly ConcurrentBag<LabInterferenceAlert> _interferenceAlerts = [];
     private readonly ConcurrentBag<PanicThresholdEvaluation> _panicEvaluations = [];
     private readonly ConcurrentQueue<SpecialistReferralDto> _referrals = new();
@@ -195,6 +197,11 @@ public sealed class ClinicalTurnLedger
     /// Gets all symptom episodes loaded during the turn keyed by <see cref="SymptomEpisodeRecord.EpisodeId"/>.
     /// </summary>
     public IReadOnlyDictionary<Guid, SymptomEpisodeRecord> SymptomsById => _symptoms;
+
+    /// <summary>
+    /// Gets all patient-reported intake submissions registered during the turn keyed by <see cref="PatientIntakeSubmissionRecord.SubmissionId"/> (<c>SPEC-13</c> <c>F7</c>).
+    /// </summary>
+    public IReadOnlyDictionary<Guid, PatientIntakeSubmissionRecord> IntakeSubmissionsById => _intakeSubmissions;
 
     /// <summary>
     /// Gets all pre-analytical medication/supplement assay interference alerts detected during the turn.
@@ -445,6 +452,39 @@ public sealed class ClinicalTurnLedger
         {
             _interferenceAlerts.Add(alert);
         }
+    }
+
+    /// <summary>
+    /// Registers a validated <see cref="PatientIntakeSubmissionRecord"/> (<c>intake-&lt;uuid&gt;</c>) in the turn ledger,
+    /// scrubbing any free-text notes against <paramref name="knownPatientNames"/> (<c>SPEC-13</c> Section 5.3, <c>F7</c>).
+    /// </summary>
+    /// <param name="submission">Validated patient intake submission.</param>
+    /// <param name="piiScrubber">Optional pre-inference PII scrubber.</param>
+    /// <param name="knownPatientNames">Optional patient names to scrub from free-text fields.</param>
+    public void RecordIntakeSubmission(
+        PatientIntakeSubmissionRecord submission,
+        LlmPromptPiiScrubber? piiScrubber = null,
+        IEnumerable<string>? knownPatientNames = null)
+    {
+        ArgumentNullException.ThrowIfNull(submission);
+        PatientIntakeSubmissionRecord sanitized = piiScrubber is null
+            ? submission
+            : ScrubIntakeSubmission(submission, piiScrubber, knownPatientNames);
+        _intakeSubmissions[sanitized.SubmissionId] = sanitized;
+    }
+
+    private static PatientIntakeSubmissionRecord ScrubIntakeSubmission(
+        PatientIntakeSubmissionRecord submission,
+        LlmPromptPiiScrubber piiScrubber,
+        IEnumerable<string>? knownPatientNames)
+    {
+        List<ValidatedIntakeAnswerItemDto> scrubbedAnswers = submission.Payload.Answers
+            .Select(a => string.IsNullOrWhiteSpace(a.TextValue)
+                ? a
+                : a with { TextValue = piiScrubber.Scrub(a.TextValue, knownPatientNames) })
+            .ToList();
+        var scrubbedPayload = new ValidatedIntakePayloadDto(scrubbedAnswers, submission.Payload.SelectedBodyZones);
+        return submission with { Payload = scrubbedPayload };
     }
 
     /// <summary>

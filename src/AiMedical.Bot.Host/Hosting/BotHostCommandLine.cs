@@ -87,6 +87,7 @@ internal static partial class BotHostCommandLine
         IReadOnlyDictionary<string, string?> env = environmentOverride ?? SnapshotProcessEnvironment();
         List<string> bindingErrors = [];
         (TelegramOptions tgOptions, LlmInferenceOptions infOptions) = BindCredentialsAndInferenceOptions(env, bindingErrors);
+        MiniAppOptions miniAppOptions = BindMiniAppOptions(env);
         BotSecretRedactor redactor = new(
             tgOptions,
             infOptions,
@@ -101,6 +102,7 @@ internal static partial class BotHostCommandLine
             env,
             tgOptions,
             infOptions,
+            miniAppOptions,
             bindingErrors,
             redactor,
             error,
@@ -116,6 +118,7 @@ internal static partial class BotHostCommandLine
         IReadOnlyDictionary<string, string?> env,
         TelegramOptions tgOptions,
         LlmInferenceOptions infOptions,
+        MiniAppOptions miniAppOptions,
         IReadOnlyList<string> bindingErrors,
         BotSecretRedactor redactor,
         TextWriter? error,
@@ -140,6 +143,7 @@ internal static partial class BotHostCommandLine
                 env,
                 tgOptions,
                 infOptions,
+                miniAppOptions,
                 bindingErrors,
                 redactor,
                 error,
@@ -214,6 +218,7 @@ internal static partial class BotHostCommandLine
         IReadOnlyDictionary<string, string?> env,
         TelegramOptions tgOptions,
         LlmInferenceOptions infOptions,
+        MiniAppOptions miniAppOptions,
         IReadOnlyList<string> credentialAndInferenceBindingErrors,
         BotSecretRedactor redactor,
         TextWriter? error,
@@ -223,26 +228,7 @@ internal static partial class BotHostCommandLine
     {
         List<string> validationErrors = [.. credentialAndInferenceBindingErrors];
         AiMedHostOptions hostOptions = BindHostOptions(cliDataRoot, env, validationErrors);
-        BotHostOptionsValidator validator = new();
-
-        ValidateOptionsResult tgCheck = validator.Validate(Options.DefaultName, tgOptions);
-        ValidateOptionsResult hostCheck = validator.Validate(Options.DefaultName, hostOptions);
-        ValidateOptionsResult infCheck = validator.Validate(Options.DefaultName, infOptions);
-
-        if (tgCheck.Failed && tgCheck.Failures is not null)
-        {
-            validationErrors.AddRange(tgCheck.Failures);
-        }
-
-        if (hostCheck.Failed && hostCheck.Failures is not null)
-        {
-            validationErrors.AddRange(hostCheck.Failures);
-        }
-
-        if (infCheck.Failed && infCheck.Failures is not null)
-        {
-            validationErrors.AddRange(infCheck.Failures);
-        }
+        ValidateAllStartupOptions(tgOptions, hostOptions, infOptions, miniAppOptions, validationErrors);
 
         if (validationErrors.Count > 0)
         {
@@ -262,11 +248,33 @@ internal static partial class BotHostCommandLine
             options.SingleLine = true;
             options.TimestampFormat = "yyyy-MM-ddTHH:mm:ssZ ";
         });
-        builder.Services.AddAiMedicalBotHost(tgOptions, hostOptions, infOptions, timeProvider);
+        builder.Services.AddAiMedicalBotHost(tgOptions, hostOptions, infOptions, timeProvider, miniAppOptions);
         configureOverrides?.Invoke(builder.Services);
         builder.Services.UseRedactingLoggerProviders();
 
         return await RunBuiltHostUntilShutdownAsync(builder.Build(), ct).ConfigureAwait(false);
+    }
+
+    private static void ValidateAllStartupOptions(
+        TelegramOptions tgOptions,
+        AiMedHostOptions hostOptions,
+        LlmInferenceOptions infOptions,
+        MiniAppOptions miniAppOptions,
+        List<string> validationErrors)
+    {
+        BotHostOptionsValidator validator = new();
+        AppendOptionFailures(validator.Validate(Options.DefaultName, tgOptions), validationErrors);
+        AppendOptionFailures(validator.Validate(Options.DefaultName, hostOptions), validationErrors);
+        AppendOptionFailures(validator.Validate(Options.DefaultName, infOptions), validationErrors);
+        AppendOptionFailures(validator.Validate(Options.DefaultName, miniAppOptions), validationErrors);
+    }
+
+    private static void AppendOptionFailures(ValidateOptionsResult result, List<string> target)
+    {
+        if (result.Failed && result.Failures is not null)
+        {
+            target.AddRange(result.Failures);
+        }
     }
 
     private static async Task<int> RunBuiltHostUntilShutdownAsync(IHost host, CancellationToken ct)
@@ -394,6 +402,16 @@ internal static partial class BotHostCommandLine
         TelegramOptions tg = BindTelegramOptions(env);
         LlmInferenceOptions inf = BindInferenceOptions(env, bindingErrors);
         return (tg, inf);
+    }
+
+    internal static MiniAppOptions BindMiniAppOptions(IReadOnlyDictionary<string, string?> env)
+    {
+        ArgumentNullException.ThrowIfNull(env);
+
+        return new MiniAppOptions
+        {
+            PublicBaseUrl = NullIfBlank(GetEnv(env, "AIMED__MINIAPP__PUBLICBASEURL")),
+        };
     }
 
     private static TelegramOptions BindTelegramOptions(IReadOnlyDictionary<string, string?> env) =>

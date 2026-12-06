@@ -10,6 +10,7 @@ using AiMedical.Domain.Ports;
 using AiMedical.Domain.Primitives;
 using AiMedical.Domain.Standardization;
 using AiMedical.Domain.Steward;
+using AiMedical.Domain.Ui;
 using AiMedical.Grounding.Security;
 using AiMedical.Harness.Abstractions;
 using AiMedical.Harness.Localization;
@@ -120,6 +121,32 @@ public sealed partial class ClinicalHarnessOrchestrator : IClinicalHarnessOrches
 
     /// <inheritdoc />
     [System.Diagnostics.CodeAnalysis.SuppressMessage("Major Code Smell", "S107:Methods should not have too many parameters", Justification = "Explicit persona, local consultation broker, streaming progress sink, and multimodal image attachments on clinical turn orchestration.")]
+    public Task<ClinicalTurnResultDto> ExecuteTurnAsync(
+        IPatientClinicalScope scope,
+        string userMessage,
+        IElicitationBridge? elicitationBridge,
+        IReadOnlyCollection<string>? knownPatientNames,
+        SpecialistPersonaKind activePersona,
+        ISpecialistConsultationBroker? consultationBroker,
+        ITurnProgressSink? progressSink,
+        IReadOnlyList<AgentImageAttachment>? imageAttachments,
+        CancellationToken ct = default) =>
+        ExecuteTurnAsync(
+            scope,
+            userMessage,
+            elicitationBridge,
+            knownPatientNames,
+            activePersona,
+            consultationBroker,
+            progressSink,
+            imageAttachments,
+            miniAppIntakeBridge: null,
+            resolvedIntakeSubmission: null,
+            checkpointedTriagePlan: null,
+            ct);
+
+    /// <inheritdoc />
+    [System.Diagnostics.CodeAnalysis.SuppressMessage("Major Code Smell", "S107:Methods should not have too many parameters", Justification = "Explicit persona, consultation broker, progress sink, multimodal attachments, and SPEC-13 Mini App intake resumption parameters.")]
     public async Task<ClinicalTurnResultDto> ExecuteTurnAsync(
         IPatientClinicalScope scope,
         string userMessage,
@@ -129,6 +156,9 @@ public sealed partial class ClinicalHarnessOrchestrator : IClinicalHarnessOrches
         ISpecialistConsultationBroker? consultationBroker,
         ITurnProgressSink? progressSink,
         IReadOnlyList<AgentImageAttachment>? imageAttachments,
+        IMiniAppIntakeBridge? miniAppIntakeBridge,
+        PatientIntakeSubmissionRecord? resolvedIntakeSubmission = null,
+        ClinicalTriagePlanDto? checkpointedTriagePlan = null,
         CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(scope);
@@ -151,33 +181,25 @@ public sealed partial class ClinicalHarnessOrchestrator : IClinicalHarnessOrches
             CopilotSessionBinding sessionBinding = await EnsureSessionBindingCurrentAsync(scope, activePersona, currentAge, detectedLocale, nowUtc, ct).ConfigureAwait(false);
             ledger.RecordActiveCopilotSessionId(sessionBinding.CopilotSessionId);
 
+            if (resolvedIntakeSubmission is not null)
+            {
+                ledger.RecordIntakeSubmission(resolvedIntakeSubmission, _piiScrubber, knownNames);
+            }
+
             ClinicalRedFlagDetectionResult redFlags = ClinicalRedFlagDetector.Detect(
-                userMessage, currentAge, ledger.ObservationsById.Values.ToList(), profile.DateOfBirth);
+                userMessage, resolvedIntakeSubmission?.Payload, currentAge, ledger.ObservationsById.Values.ToList(), profile.DateOfBirth);
             RegisterRedFlagProvenance(redFlags, ledger);
 
             if (redFlags.HasAcuteSymptomRedFlag)
             {
-                LogEmergencyShortCircuit(_logger, redFlags.TriggerCodes.Count, detectedLocale);
-                AiMedicalTelemetry.RecordClaimGroundingRatio(1.0);
-                AiMedicalTelemetry.RecordClinicalGateVerdict("emergency", "allow", AiMedicalTelemetry.OutcomeEmergencyShortCircuit);
-                LogClinicalGateVerdict(_logger, "emergency", "allow", AiMedicalTelemetry.OutcomeEmergencyShortCircuit, 1.0, "NONE");
-                return BuildEmergencyShortCircuitResult(redFlags, ledger, currentAge, detectedLocale);
+                return RecordAndBuildEmergencyResult(redFlags, ledger, currentAge, detectedLocale);
             }
 
-            var toolContext = new ClinicalScopedToolContext(
-                scope, ledger, _evidenceProvider, _phiFirewall, _piiScrubber, knownNames, _timeProvider)
-            {
-                OntologyCatalog = _ontologyCatalog,
-                ActivePersona = activePersona,
-                ConsultationBroker = consultationBroker,
-                ProgressSink = progressSink,
-                AvailableDataDomains = dataAvailability,
-                StewardPassport = stewardPassport,
-                ImageAttachments = imageAttachments,
-            };
+            var toolContext = CreateTurnToolContext(
+                scope, ledger, knownNames, activePersona, detectedLocale, consultationBroker, progressSink, dataAvailability, stewardPassport, imageAttachments, miniAppIntakeBridge);
 
             return await RunMarcPipelineAsync(
-                toolContext, profile, currentAge, detectedLocale, scrubbedMessage, redFlags, elicitationBridge, ct).ConfigureAwait(false);
+                toolContext, profile, currentAge, detectedLocale, scrubbedMessage, redFlags, elicitationBridge, resolvedIntakeSubmission, checkpointedTriagePlan, ct).ConfigureAwait(false);
         }
     }
 
@@ -194,6 +216,7 @@ public sealed partial class ClinicalHarnessOrchestrator : IClinicalHarnessOrches
             (knownPatientNames ?? []).Concat(_piiScrubber.BaselineKnownNames));
     }
 
+    [System.Diagnostics.CodeAnalysis.SuppressMessage("Major Code Smell", "S107:Methods should not have too many parameters", Justification = "Internal MARC pipeline runner coordinating triage, post-intake resume, lab analyst, specialists, and entailment gate.")]
     private async Task<ClinicalTurnResultDto> RunMarcPipelineAsync(
         ClinicalScopedToolContext ctx,
         PatientProfile initialProfile,
@@ -202,13 +225,25 @@ public sealed partial class ClinicalHarnessOrchestrator : IClinicalHarnessOrches
         string scrubbedMessage,
         ClinicalRedFlagDetectionResult redFlags,
         IElicitationBridge? elicitationBridge,
+        PatientIntakeSubmissionRecord? resolvedIntakeSubmission,
+        ClinicalTriagePlanDto? checkpointedTriagePlan,
         CancellationToken ct)
     {
-        ClinicalTriagePlanDto triage = await RunTriageStageAsync(ctx, initialProfile, initialAge, detectedLocale, scrubbedMessage, elicitationBridge, ct).ConfigureAwait(false);
-        string enrichedPrompt = await MaybeCollectClarificationAsync(triage, scrubbedMessage, detectedLocale, ctx.KnownPatientNames, elicitationBridge, ct).ConfigureAwait(false);
+        ClinicalTriagePlanDto triage = checkpointedTriagePlan
+            ?? await RunTriageStageAsync(ctx, initialProfile, initialAge, detectedLocale, scrubbedMessage, elicitationBridge, ct).ConfigureAwait(false);
 
         PatientProfile activeProfile = ctx.Ledger.LatestPatientProfile ?? initialProfile;
         ExactClinicalAge currentAge = activeProfile.GetCurrentAge(_timeProvider);
+
+        if (TryHandleCapturedIntakeStageOutcome(
+            ctx, triage, activeProfile, currentAge, detectedLocale, scrubbedMessage, ref redFlags, out string? syncIntakeSuffix, out ClinicalTurnResultDto? parkedOrEmergency))
+        {
+            return parkedOrEmergency!;
+        }
+
+        string enrichedPrompt = await ResolveEnrichedClinicalPromptAsync(
+            triage, scrubbedMessage, detectedLocale, ctx.KnownPatientNames, elicitationBridge, resolvedIntakeSubmission, syncIntakeSuffix, ct)
+            .ConfigureAwait(false);
 
         LabAnalystReportDto labReport = await RunLabAndInitialEvidenceStageAsync(ctx, triage, currentAge, detectedLocale, enrichedPrompt, ct)
             .ConfigureAwait(false);
@@ -873,7 +908,7 @@ public sealed partial class ClinicalHarnessOrchestrator : IClinicalHarnessOrches
             SystemInstructions:
                 $"You are MARC Stage 4 Clinical Synthesis Communicator. Output 100% in locale '{locale}' and set DetectedLocale = '{locale}'. " +
                 personaFraming +
-                "Every ClinicalClaimDto MUST cite valid in-turn LabObservationIds (including v3 observation UUIDs), CalculationProvenanceIds (including 'obs:<uuid>' and 'doc-<uuid>' / 'doc:<uuid>' IDs when grounding claims in v3 observations or VerifiedClinicalDocuments text), and/or EvidenceChunkIds from the ledger. " +
+                "Every ClinicalClaimDto MUST cite valid in-turn LabObservationIds (including v3 observation UUIDs), CalculationProvenanceIds (including 'obs:<uuid>', 'doc-<uuid>' / 'doc:<uuid>' for v3 observations or VerifiedClinicalDocuments text, and 'intake-<uuid>' STRICTLY on 'patient_observation' claims restating patient-reported symptoms), and/or EvidenceChunkIds from the ledger. " +
                 visionSynthesisRule +
                 "Address contradicted user misconceptions non-sycophantically via PremiseEvaluation. " +
                 "Never mention slash commands or multi-step wizards. " +
@@ -977,6 +1012,7 @@ public sealed partial class ClinicalHarnessOrchestrator : IClinicalHarnessOrches
                 FormatSymptomLedgerSummary(s, piiScrubber, knownPatientNames))));
         }
 
+        AppendIntakeSubmissionsLedgerSection(sb, ledger, piiScrubber, knownPatientNames);
         sb.AppendLine("AvailableCalculationProvenanceIds (cite ONLY the UUID/key before ' = '): " + string.Join(", ", ledger.CalculationsByProvenanceId.Select(kv =>
             string.Create(CultureInfo.InvariantCulture, $"{kv.Key} = {piiScrubber.Scrub(kv.Value, knownPatientNames)}"))));
         AppendAvailableEvidenceChunksSection(sb, ledger, piiScrubber, knownPatientNames);

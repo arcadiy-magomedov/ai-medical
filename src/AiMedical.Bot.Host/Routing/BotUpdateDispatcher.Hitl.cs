@@ -41,8 +41,13 @@ internal sealed partial class BotUpdateDispatcher
             ],
         ];
 
-        return await _transport.SendTextMessageAsync(chatId, threadId, cardText, inlineKeyboard: rows, protectContent: true, ct: ct)
+        int cardMessageId = await _transport.SendTextMessageAsync(chatId, threadId, cardText, inlineKeyboard: rows, protectContent: true, ct: ct)
             .ConfigureAwait(false);
+
+        await MaybeSendHitlTableMiniAppReplyKeyboardAsync(
+            account, activePatient, chatId, threadId, draft, locale, _timeProvider.GetUtcNow(), ct).ConfigureAwait(false);
+
+        return cardMessageId;
     }
 
     private async Task HandleHitlExtractionCallbackAsync(

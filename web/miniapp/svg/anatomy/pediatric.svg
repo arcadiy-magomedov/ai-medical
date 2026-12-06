@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 220 280" fill="none" stroke="#1b65d4" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+  <title>Pediatric Anterior &amp; Posterior Silhouette</title>
+  <circle cx="62" cy="40" r="22" fill="#e8f1fd"/>
+  <path d="M46 66 h32 l10 42 l-6 52 h-8 l-5 82 h-11 l-4 -72 l-4 72 h-11 l-5 -82 h-8 z" fill="#e8f1fd"/>
+  <circle cx="158" cy="40" r="22" fill="#e8f1fd"/>
+  <path d="M142 66 h32 l10 42 l-6 52 h-8 l-5 82 h-11 l-4 -72 l-4 72 h-11 l-5 -82 h-8 z" fill="#e8f1fd"/>
+  <line x1="158" y1="66" x2="158" y2="154" stroke-dasharray="4 4"/>
+</svg>

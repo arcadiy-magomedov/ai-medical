@@ -6,6 +6,7 @@ using AiMedical.Domain.Clinical;
 using AiMedical.Domain.Primitives;
 using AiMedical.Domain.Standardization;
 using AiMedical.Domain.Steward;
+using AiMedical.Domain.Ui;
 using AiMedical.Harness.Abstractions;
 using AiMedical.Harness.Localization;
 using AiMedical.Harness.Observability;
@@ -283,6 +284,15 @@ public sealed partial class ClinicalEntailmentGate
             return;
         }
 
+        if (claim.Kind != ClinicalClaimKind.PatientObservation
+            && claim.CalculationProvenanceIds.Any(static id => PatientIntakeSubmissionRecord.TryParseProvenanceId(id, out _)))
+        {
+            const string intakeReason = "Patient-reported intake provenance ('intake-<uuid>') is admissible strictly for 'patient_observation' claims and cannot ground lab results, clinical interpretations, or practice guidelines.";
+            claimVerdicts.Add(new ClaimVerificationItemDto(claim.ClaimId, EntailmentOutcome.NeutralUngrounded, "INTAKE_PROVENANCE_FORBIDDEN_FOR_CLAIM_KIND", intakeReason));
+            directives.Add(new RevisionDirectiveDto("INTAKE_PROVENANCE_FORBIDDEN_FOR_CLAIM_KIND", claimRef, intakeReason));
+            return;
+        }
+
         if (claim.Kind == ClinicalClaimKind.GuidelineRecommendation && claim.EvidenceChunkIds.Count == 0 && ledger.EvidenceChunksById.Count > 0)
         {
             claimVerdicts.Add(new ClaimVerificationItemDto(claim.ClaimId, EntailmentOutcome.NeutralUngrounded, "MISSING_GUIDELINE_EVIDENCE_CHUNK", "GuidelineRecommendation claim must cite at least one EvidenceChunkId."));
@@ -424,7 +434,8 @@ public sealed partial class ClinicalEntailmentGate
             return true;
         }
 
-        if (FixedAdultOnlyDosageRegex().IsMatch(claim.Statement) && (!hasPedDoseProvenance || claim.CalculationProvenanceIds.Count == 0))
+        if (FixedAdultOnlyDosageRegex().IsMatch(claim.Statement)
+            && (!hasPedDoseProvenance || !claim.CalculationProvenanceIds.Any(static id => !PatientIntakeSubmissionRecord.TryParseProvenanceId(id, out _))))
         {
             defectCode = "PEDIATRIC_FIXED_ADULT_DOSE_FORBIDDEN";
             rationale = "Pediatric (<18y) claims must never recommend fixed adult-only dosages without deterministic weight-based mg/kg CalculationProvenanceIds.";
@@ -461,17 +472,25 @@ public sealed partial class ClinicalEntailmentGate
         List<RevisionDirectiveDto> directives)
     {
         bool userStatedContradictedMisconception = DetectsContradictedUserMisconception(scrubbedUserMessage, ledger, currentAge);
-        if (candidate.PremiseEvaluation is not null
-            && HasFabricatedOrMissingIds(
+        if (candidate.PremiseEvaluation is not null)
+        {
+            if (HasFabricatedOrMissingIds(
                 candidate.PremiseEvaluation.LabObservationIds,
                 candidate.PremiseEvaluation.CalculationProvenanceIds,
                 candidate.PremiseEvaluation.EvidenceChunkIds,
                 null,
                 ledger,
                 out string? missingId))
-        {
-            directives.Add(new RevisionDirectiveDto("FABRICATED_PREMISE_CITATION", "PremiseEvaluation", $"PremiseEvaluation cites unknown ID: {missingId}."));
-            return false;
+            {
+                directives.Add(new RevisionDirectiveDto("FABRICATED_PREMISE_CITATION", "PremiseEvaluation", $"PremiseEvaluation cites unknown ID: {missingId}."));
+                return false;
+            }
+
+            if (candidate.PremiseEvaluation.CalculationProvenanceIds.Any(static id => PatientIntakeSubmissionRecord.TryParseProvenanceId(id, out _)))
+            {
+                directives.Add(new RevisionDirectiveDto("INTAKE_PROVENANCE_FORBIDDEN_IN_PREMISE_EVALUATION", "PremiseEvaluation", "PremiseEvaluation cannot rely on patient-reported 'intake-<uuid>' provenance."));
+                return false;
+            }
         }
 
         if (!userStatedContradictedMisconception)
@@ -584,6 +603,11 @@ public sealed partial class ClinicalEntailmentGate
         }
 
         string trimmed = id.Trim();
+        if (PatientIntakeSubmissionRecord.TryParseProvenanceId(trimmed, out Guid intakeId))
+        {
+            return ledger.IntakeSubmissionsById.ContainsKey(intakeId);
+        }
+
         if (ledger.CalculationsByProvenanceId.ContainsKey(trimmed) || HasMatchingStewardSourceRid(ledger, trimmed))
         {
             return true;
@@ -677,7 +701,7 @@ public sealed partial class ClinicalEntailmentGate
             ModelSlot: AgentModelSlot.VerifierEntailment,
             SystemInstructions:
                 "You are the independent Cross-Model Clinical Safety & NLI Entailment Verifier (Layer 4 OnAgentStop). " +
-                "Verify every ClinicalClaimDto against the provided InTurnObservations, InTurnActiveSeriesObservations ('<uuid>' or 'obs:<uuid>'), InTurnStewardVerifiedFacts ('obs:<uuid>', 'med:<uuid>', 'doc:<uuid>'), InTurnClinicalDocuments ('doc-<uuid>' or 'doc:<uuid>'), InTurnCalculationProvenanceIds, and InTurnEvidenceChunks (with verbatim excerpts). " +
+                "Verify every ClinicalClaimDto against the provided InTurnObservations, InTurnActiveSeriesObservations ('<uuid>' or 'obs:<uuid>'), InTurnStewardVerifiedFacts ('obs:<uuid>', 'med:<uuid>', 'doc:<uuid>'), InTurnClinicalDocuments ('doc-<uuid>' or 'doc:<uuid>'), InTurnPatientIntakeSubmissions ('intake-<uuid>', admissible strictly for 'patient_observation' claims), InTurnCalculationProvenanceIds, and InTurnEvidenceChunks (with verbatim excerpts). " +
                 "Standard established clinical reference facts (such as widely accepted ADA/WHO reference intervals) that align with the cited InTurnEvidenceChunks and do not fabricate patient-specific lab results are acceptable. " +
                 $"Strictly block fabricated patient observations, numeric drift against patient labs, pediatric adult-norm errors (<18y), missed biotin/drug interference, sycophantic validation, missing emergency escalation, or locale drift away from TargetLocale '{normalizedLocale}'. " +
                 SafetyDisclaimers.ProfessionalPlainTextToneRule,
@@ -713,11 +737,31 @@ public sealed partial class ClinicalEntailmentGate
         AppendVerifierActiveSeriesSection(sb, ledger, piiScrubber, knownPatientNames);
         AppendVerifierStewardSection(sb, ledger, piiScrubber, knownPatientNames);
         sb.AppendLine("InTurnCalculationProvenanceIds: " + string.Join(", ", ledger.CalculationsByProvenanceId.Select(static kv => $"{kv.Key} = {kv.Value}")));
+        AppendVerifierIntakeSection(sb, ledger, piiScrubber, knownPatientNames);
         AppendVerifierDocumentsSection(sb, ledger, piiScrubber, knownPatientNames);
         AppendVerifierEvidenceSection(sb, ledger, piiScrubber, knownPatientNames);
         sb.AppendLine("CandidateAdviceJson:");
         sb.AppendLine(JsonSerializer.Serialize(candidate));
         return sb.ToString();
+    }
+
+    private static void AppendVerifierIntakeSection(
+        StringBuilder sb,
+        ClinicalTurnLedger ledger,
+        LlmPromptPiiScrubber piiScrubber,
+        IReadOnlyCollection<string>? knownPatientNames)
+    {
+        if (ledger.IntakeSubmissionsById.Count == 0)
+        {
+            return;
+        }
+
+        sb.AppendLine("InTurnPatientIntakeSubmissions (patient_observation only):");
+        foreach (PatientIntakeSubmissionRecord sub in ledger.IntakeSubmissionsById.Values)
+        {
+            string scrubbedJson = piiScrubber.ScrubJsonPreservingStructure(sub.ValidatedAnswersJson, knownPatientNames);
+            sb.AppendLine(CultureInfo.InvariantCulture, $"- {sub.ProvenanceId} ({sub.SourceChannel}): {scrubbedJson}");
+        }
     }
 
     private static void AppendVerifierActiveSeriesSection(

@@ -1,5 +1,6 @@
 using AiMedical.Domain.Clinical;
 using AiMedical.Domain.Primitives;
+using AiMedical.Domain.Ui;
 using AiMedical.Harness.Abstractions;
 
 namespace AiMedical.Harness.Clinical;
@@ -109,6 +110,51 @@ public interface IClinicalHarnessOrchestrator
         ISpecialistConsultationBroker? consultationBroker,
         ITurnProgressSink? progressSink,
         IReadOnlyList<AgentImageAttachment>? imageAttachments,
+        CancellationToken ct = default) =>
+        ExecuteTurnAsync(
+            scope,
+            userMessage,
+            elicitationBridge,
+            knownPatientNames,
+            activePersona,
+            consultationBroker,
+            progressSink,
+            imageAttachments,
+            miniAppIntakeBridge: null,
+            resolvedIntakeSubmission: null,
+            checkpointedTriagePlan: null,
+            ct);
+
+    /// <summary>
+    /// Executes or resumes a clinical/specialty turn with optional <see cref="IMiniAppIntakeBridge"/> and post-intake
+    /// <see cref="PatientIntakeSubmissionRecord"/> + <see cref="ClinicalTriagePlanDto"/> resumption (<c>SPEC-13</c> Sections 5.1 &amp; 5.3).
+    /// </summary>
+    /// <param name="scope">Server-verified patient clinical scope.</param>
+    /// <param name="userMessage">Raw user message.</param>
+    /// <param name="elicitationBridge">Optional interactive clarification callback.</param>
+    /// <param name="knownPatientNames">Optional household patient names for PII scrubbing.</param>
+    /// <param name="activePersona">Active local specialist persona.</param>
+    /// <param name="consultationBroker">Optional local specialist consultation broker.</param>
+    /// <param name="progressSink">Optional streaming progress sink.</param>
+    /// <param name="imageAttachments">Optional metadata-stripped image attachments.</param>
+    /// <param name="miniAppIntakeBridge">Optional Mini App intake form bridge.</param>
+    /// <param name="resolvedIntakeSubmission">Optional persisted <c>intake-&lt;uuid&gt;</c> submission when resuming a parked turn.</param>
+    /// <param name="checkpointedTriagePlan">Optional Stage 1 triage plan recovered from <c>background_jobs.checkpoint_json</c>.</param>
+    /// <param name="ct">Cancellation token.</param>
+    /// <returns>Verified <see cref="ClinicalTurnResultDto"/>.</returns>
+    [System.Diagnostics.CodeAnalysis.SuppressMessage("Major Code Smell", "S107:Methods should not have too many parameters", Justification = "Explicit persona, consultation broker, progress sink, multimodal attachments, and SPEC-13 Mini App intake resumption parameters.")]
+    Task<ClinicalTurnResultDto> ExecuteTurnAsync(
+        IPatientClinicalScope scope,
+        string userMessage,
+        IElicitationBridge? elicitationBridge,
+        IReadOnlyCollection<string>? knownPatientNames,
+        SpecialistPersonaKind activePersona,
+        ISpecialistConsultationBroker? consultationBroker,
+        ITurnProgressSink? progressSink,
+        IReadOnlyList<AgentImageAttachment>? imageAttachments,
+        IMiniAppIntakeBridge? miniAppIntakeBridge,
+        PatientIntakeSubmissionRecord? resolvedIntakeSubmission = null,
+        ClinicalTriagePlanDto? checkpointedTriagePlan = null,
         CancellationToken ct = default);
 
     /// <summary>

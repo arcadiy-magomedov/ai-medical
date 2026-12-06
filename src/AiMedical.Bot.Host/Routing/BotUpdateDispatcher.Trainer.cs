@@ -729,10 +729,13 @@ internal sealed partial class BotUpdateDispatcher
         }
 
         string formattedMarkdown = RichMessageFormatter.FormatTrainerTurnMarkdown(patient, currentAge, result, consultations, locale);
+        DurableOutboxPayload trainerOutbox = await BuildTrainerOutboxWithOptionalMiniAppAsync(
+            account.UserId, patient, claimedJob, result, currentAge, formattedMarkdown, locale, nowUtc, ct)
+            .ConfigureAwait(false);
         _ = await StageAndDeliverOutboxAsync(
             account.UserId,
             claimedJob,
-            new DurableOutboxPayload(formattedMarkdown, []),
+            trainerOutbox,
             draft,
             ct).ConfigureAwait(false);
     }
