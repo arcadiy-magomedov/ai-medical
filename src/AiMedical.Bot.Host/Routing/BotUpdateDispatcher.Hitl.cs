@@ -69,17 +69,7 @@ internal sealed partial class BotUpdateDispatcher
             return;
         }
 
-        TopicPatientRouteRecord? route = await _controlPlane.ResolveActiveTopicRouteAsync(update.ChatId, update.MessageThreadId, ct).ConfigureAwait(false);
-        if (route is null || route.UserId != account.UserId)
-        {
-            return;
-        }
-
-        PatientProfile? patient = await _medicalVault.GetPatientByIdAsync(account.UserId, route.PatientId, ct).ConfigureAwait(false);
-        if (patient is null)
-        {
-            return;
-        }
+        (PatientProfile patient, _) = await ResolveActiveSingleChatPatientAsync(update, account, nowUtc, ct).ConfigureAwait(false);
 
         bool discard = string.Equals(parts[1], "drop", StringComparison.Ordinal);
         if (!discard && !string.Equals(parts[1], "ok", StringComparison.Ordinal))

@@ -23,9 +23,9 @@ internal sealed record TelegramOptions
     public string BotUsername { get; init; } = string.Empty;
 
     /// <summary>
-    /// Gets a value indicating whether startup verifies <c>HasTopicsEnabled == true</c> via <c>GetMe</c> (default <see langword="true"/>).
+    /// Gets a value indicating whether startup verifies <c>HasTopicsEnabled == true</c> via <c>GetMe</c> (default <see langword="false"/> for single private chat mode).
     /// </summary>
-    public bool RequireTopicsEnabled { get; init; } = true;
+    public bool RequireTopicsEnabled { get; init; }
 
     /// <summary>
     /// Gets the server-side long-polling timeout in seconds passed to <c>getUpdates</c> (<c>1..50</c>, default <c>30</c>).

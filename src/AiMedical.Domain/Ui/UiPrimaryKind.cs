@@ -12,16 +12,10 @@ namespace AiMedical.Domain.Ui;
 public enum UiPrimaryKind
 {
     /// <summary>
-    /// Structured catalog-backed clinical or coaching intake form.
+    /// Structured catalog-backed clinical intake form.
     /// </summary>
     [JsonStringEnumMemberName("intake_form")]
     IntakeForm = 0,
-
-    /// <summary>
-    /// Live workout session companion projected from an approved <c>TrainingRoutineProposalDto</c>.
-    /// </summary>
-    [JsonStringEnumMemberName("workout_session_tracker")]
-    WorkoutSessionTracker = 1,
 
     /// <summary>
     /// Human-in-the-loop laboratory/document extraction review grid.
@@ -30,7 +24,7 @@ public enum UiPrimaryKind
     EditableTable = 2,
 
     /// <summary>
-    /// Interactive longitudinal biomarker or training progression chart explorer.
+    /// Interactive longitudinal biomarker chart explorer.
     /// </summary>
     [JsonStringEnumMemberName("timeseries_chart")]
     TimeSeriesChart = 3,

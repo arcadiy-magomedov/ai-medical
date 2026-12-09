@@ -20,7 +20,6 @@ public sealed partial class ClinicalHarnessOrchestrator
         IReadOnlySet<string> knownNames,
         SpecialistPersonaKind activePersona,
         string detectedLocale,
-        ISpecialistConsultationBroker? consultationBroker,
         ITurnProgressSink? progressSink,
         ClinicalDataDomainAvailability dataAvailability,
         StewardClinicalPassportDto stewardPassport,
@@ -31,7 +30,6 @@ public sealed partial class ClinicalHarnessOrchestrator
             OntologyCatalog = _ontologyCatalog,
             ActivePersona = activePersona,
             TargetLocale = detectedLocale,
-            ConsultationBroker = consultationBroker,
             ProgressSink = progressSink,
             AvailableDataDomains = dataAvailability,
             StewardPassport = stewardPassport,
@@ -42,7 +40,7 @@ public sealed partial class ClinicalHarnessOrchestrator
     [System.Diagnostics.CodeAnalysis.SuppressMessage("Major Code Smell", "S107:Methods should not have too many parameters", Justification = "Evaluates synchronous vs parked present_intake_form outcomes and mandatory post-intake red-flag re-checks (F5, F12).")]
     private bool TryHandleCapturedIntakeStageOutcome(
         ClinicalScopedToolContext ctx,
-        ClinicalTriagePlanDto triage,
+        IReadOnlyList<ClinicalSpecialistKind> specialists,
         PatientProfile activeProfile,
         ExactClinicalAge currentAge,
         string detectedLocale,
@@ -81,7 +79,15 @@ public sealed partial class ClinicalHarnessOrchestrator
             return false;
         }
 
-        terminalOrParkedResult = BuildParkedIntakeTurnResult(captured, triage, ctx.Ledger, redFlags, currentAge, detectedLocale);
+        var checkpoint = new ClinicalTriagePlanDto(
+            RequiresClarificationBeforeAdvice: false,
+            ClarifyingQuestionLocalized: null,
+            SuggestedQuestionChoices: [],
+            DetectedUserPremiseOrHypothesis: false,
+            UserPremiseSummary: null,
+            SelectedSpecialists: specialists,
+            CanonicalEvidenceQueries: []);
+        terminalOrParkedResult = BuildParkedIntakeTurnResult(captured, checkpoint, ctx.Ledger, redFlags, currentAge, detectedLocale);
         return true;
     }
 
@@ -156,28 +162,20 @@ public sealed partial class ClinicalHarnessOrchestrator
             CheckpointedTriagePlan: triage);
     }
 
-    [System.Diagnostics.CodeAnalysis.SuppressMessage("Major Code Smell", "S107:Methods should not have too many parameters", Justification = "Resolves enriched prompt across post-intake resume, synchronous intake, or conversational elicitation.")]
-    private Task<string> ResolveEnrichedClinicalPromptAsync(
-        ClinicalTriagePlanDto triage,
+    private string ResolveEnrichedClinicalPrompt(
         string scrubbedMessage,
-        string detectedLocale,
         IReadOnlySet<string> knownNames,
-        IElicitationBridge? elicitationBridge,
         PatientIntakeSubmissionRecord? resolvedIntakeSubmission,
-        string? syncIntakeSuffix,
-        CancellationToken ct)
+        string? syncIntakeSuffix)
     {
         if (resolvedIntakeSubmission is not null)
         {
-            return Task.FromResult(AppendIntakePromptSuffix(scrubbedMessage, resolvedIntakeSubmission, _piiScrubber, knownNames));
+            return AppendIntakePromptSuffix(scrubbedMessage, resolvedIntakeSubmission, _piiScrubber, knownNames);
         }
 
-        if (syncIntakeSuffix is not null)
-        {
-            return Task.FromResult($"{scrubbedMessage}\n{syncIntakeSuffix}");
-        }
-
-        return MaybeCollectClarificationAsync(triage, scrubbedMessage, detectedLocale, knownNames, elicitationBridge, ct);
+        return syncIntakeSuffix is not null
+            ? $"{scrubbedMessage}\n{syncIntakeSuffix}"
+            : scrubbedMessage;
     }
 
     private static string AppendIntakePromptSuffix(

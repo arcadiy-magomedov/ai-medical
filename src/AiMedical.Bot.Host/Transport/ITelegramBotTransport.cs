@@ -300,30 +300,4 @@ internal interface ITelegramBotTransport
     /// <returns>A task representing the best-effort command deletion.</returns>
     Task DeleteMyCommandsAsync(string? languageCode = null, CancellationToken ct = default) =>
         Task.CompletedTask;
-
-    /// <summary>
-    /// Retrieves the API token of a Telegram Managed Bot owned by this coordinator bot (<c>getManagedBotToken</c>).
-    /// </summary>
-    /// <param name="managedBotUserId">Telegram user ID of the managed bot.</param>
-    /// <param name="ct">Cancellation token.</param>
-    /// <returns>The managed bot API token.</returns>
-    Task<string> GetManagedBotTokenAsync(
-        long managedBotUserId,
-        CancellationToken ct = default) =>
-        throw new NotSupportedException("GetManagedBotTokenAsync is not supported by this transport.");
-
-    /// <summary>
-    /// Configures owner-only access restriction on a Telegram Managed Bot (<c>setManagedBotAccessSettings</c>).
-    /// </summary>
-    /// <param name="managedBotUserId">Telegram user ID of the managed bot.</param>
-    /// <param name="isAccessRestricted">True to restrict access strictly to the owner and <paramref name="addedUserIds"/>.</param>
-    /// <param name="addedUserIds">Optional additional allowed user IDs.</param>
-    /// <param name="ct">Cancellation token.</param>
-    /// <returns>A task representing the access restriction update.</returns>
-    Task SetManagedBotAccessSettingsAsync(
-        long managedBotUserId,
-        bool isAccessRestricted,
-        IReadOnlyList<long>? addedUserIds = null,
-        CancellationToken ct = default) =>
-        Task.CompletedTask;
 }

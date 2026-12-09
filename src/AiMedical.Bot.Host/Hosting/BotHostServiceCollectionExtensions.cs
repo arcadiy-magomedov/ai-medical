@@ -15,7 +15,6 @@ using AiMedical.Harness.Clinical;
 using AiMedical.Harness.Inference;
 using AiMedical.Harness.Localization;
 using AiMedical.Harness.Security;
-using AiMedical.Harness.Training;
 using AiMedical.Storage.Catalog;
 using AiMedical.Storage.Charts;
 using AiMedical.Storage.Repositories;
@@ -206,7 +205,6 @@ internal static class BotHostServiceCollectionExtensions
         services.TryAddSingleton<IEncryptedBlobStore, AesGcmEncryptedBlobStore>();
         services.TryAddSingleton<ILoincRxNormCatalog, EmbeddedLoincRxNormCatalog>();
         services.TryAddSingleton<IClinicalChartRenderer, InMemoryClinicalChartRenderer>();
-        services.TryAddSingleton<ITrainingProgressionChartRenderer, InMemoryTrainingProgressionChartRenderer>();
         services.TryAddSingleton<IGroundingCacheRepository>(sp =>
             new SqliteGroundingCacheRepository(
                 sp.GetRequiredService<SqlCipherConnectionFactory>(),
@@ -260,20 +258,6 @@ internal static class BotHostServiceCollectionExtensions
             {
                 ControlPlane = sp.GetRequiredService<IControlPlaneRepository>(),
             });
-
-        services.TryAddSingleton<IPersonalTrainerHarnessOrchestrator>(sp =>
-            new PersonalTrainerHarnessOrchestrator(
-                sp.GetRequiredService<ICopilotAgentTransport>(),
-                sp.GetRequiredService<IBiomedicalEvidenceProvider>(),
-                sp.GetRequiredService<TimeProvider>(),
-                sp.GetRequiredService<IOutboundPhiQueryFirewall>(),
-                sp.GetRequiredService<LlmPromptPiiScrubber>(),
-                sp.GetRequiredService<LanguageMirroringService>(),
-                sp.GetService<ILogger<PersonalTrainerHarnessOrchestrator>>())
-            {
-                PrehydratePrerequisites = true,
-                ControlPlane = sp.GetRequiredService<IControlPlaneRepository>(),
-            });
     }
 
     private static void RegisterTelegramTransportAndWorker(IServiceCollection services)
@@ -291,13 +275,7 @@ internal static class BotHostServiceCollectionExtensions
                 sp.GetRequiredService<ITelegramBotClient>(),
                 sp.GetRequiredService<BotSecretRedactor>()));
 
-        services.TryAddSingleton<IManagedBotTransportFactory>(sp =>
-            new TelegramManagedBotTransportFactory(
-                sp.GetRequiredService<TelegramHttpClientHolder>().Client,
-                sp.GetRequiredService<BotSecretRedactor>()));
-
         services.TryAddSingleton<IBotUpdateDispatcher, BotUpdateDispatcher>();
-        services.TryAddSingleton<IManagedBotHostManager, ManagedBotHostManager>();
         services.TryAddSingleton<BotHostStartupInitializer>();
         services.AddHostedService<TelegramPollingBackgroundService>();
         services.AddHostedService<DurableJobRecoveryService>();

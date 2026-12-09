@@ -77,11 +77,9 @@ public sealed class MultimodalClinicalVisionTests : IDisposable
     private static void AssertSanitizedVisionRequestsDispatched(IReadOnlyList<AgentTurnRequest> captured)
     {
         AgentTurnRequest[] visionRequests = captured.Where(static r => r.ImageAttachments is { Count: > 0 }).ToArray();
-        Assert.True(visionRequests.Length >= 4);
+        Assert.Equal(2, visionRequests.Length);
         Assert.Contains(visionRequests, static r => r.Role == AgentRoleKind.ClinicalVisionIntake && r.ModelSlot == AgentModelSlot.PrimaryVision);
-        Assert.Contains(visionRequests, static r => r.Role == AgentRoleKind.ClinicalTriageRouter && r.ModelSlot == AgentModelSlot.PrimaryVision);
-        Assert.Contains(visionRequests, static r => r.Role == AgentRoleKind.SpecialistDermatology && r.ModelSlot == AgentModelSlot.PrimaryVision);
-        Assert.Contains(visionRequests, static r => r.Role == AgentRoleKind.ClinicalSynthesis && r.ModelSlot == AgentModelSlot.PrimaryVision);
+        Assert.Contains(visionRequests, static r => r.Role == AgentRoleKind.ClinicalConsultation && r.ModelSlot == AgentModelSlot.PrimaryVision && r.SystemInstructions.Contains("DERMATOLOGY", StringComparison.Ordinal));
 
         foreach (AgentTurnRequest req in visionRequests)
         {
@@ -189,14 +187,7 @@ public sealed class MultimodalClinicalVisionTests : IDisposable
                 ClinicalVisionImageKind.PhysicalFindingOrSkin,
                 "Localized erythematous papular facial rash around nasolabial fold sparing vermilion border; no mucosal lesions or angioedema visible.",
                 HasVisibleUrgentWarningSign: false)),
-            AgentRoleKind.ClinicalTriageRouter => Task.FromResult<object>(new ClinicalTriagePlanDto(
-                false, null, [], false, null, [ClinicalSpecialistKind.DermatologyTrichology], ["facial papular dermatitis perioral steroid rebound"])),
-            AgentRoleKind.SpecialistDermatology => Task.FromResult<object>(new SpecialistOpinionDto(
-                ClinicalSpecialistKind.DermatologyTrichology,
-                ["Erythematous papules sparing the vermilion border fit contact dermatitis or perioral dermatitis; avoid potent topical steroids on facial skin."],
-                [], [], [], [dermGuideline.ChunkId],
-                ["Have you applied any topical steroid creams, new sunscreen, or cosmetics in the past two weeks?"])),
-            AgentRoleKind.ClinicalSynthesis => Task.FromResult<object>(BuildDermatologySynthesisAdvice(req.ScrubbedUserPrompt, dermGuideline)),
+            AgentRoleKind.ClinicalConsultation => Task.FromResult<object>(BuildDermatologySynthesisAdvice(req.ScrubbedUserPrompt, dermGuideline)),
             _ => ScriptedCopilotAgentTransport.DispatchDefaultRoleAsync(req, evidenceProvider, _workspace.Clock, ct),
         });
 
@@ -256,10 +247,8 @@ public sealed class MultimodalClinicalVisionTests : IDisposable
             new BotInboundUpdate(1, chatId, true, chatId, 0, $"/start {invite.PlaintextToken}"),
             ct).ConfigureAwait(false);
 
-        int clinicalThreadId = graph.Transport.CreatedForumTopics
-            .Single(t => t.ChatId == chatId && t.Title.StartsWith("General Physician", StringComparison.Ordinal))
-            .ThreadId;
-        return (userId, clinicalThreadId);
+        Assert.Empty(graph.Transport.CreatedForumTopics);
+        return (userId, 0);
     }
 
     private static async Task<byte[]> BuildPngWithInjectedMetadataAsync(string metadataText, CancellationToken ct)

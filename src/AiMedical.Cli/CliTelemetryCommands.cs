@@ -74,7 +74,6 @@ internal static class CliTelemetryCommands
         IReadOnlyList<IdentityGuardBranchItemDto> identityBranches = BuildIdentityBranchSummaries(events);
         HitlExtractionsSummaryDto hitl = BuildHitlSummary(events);
         GateQualitySummaryDto clinicalGate = BuildGateSummary(events, AiMedicalTelemetry.ClinicalGateVerdictsMetric, includeGrounding: true);
-        GateQualitySummaryDto trainerGate = BuildGateSummary(events, AiMedicalTelemetry.TrainerGateVerdictsMetric, includeGrounding: false);
         IReadOnlyList<DefectCodeSummaryItemDto> topDefects = BuildTopDefects(events);
         IReadOnlyList<ToolReliabilityItemDto> tools = BuildToolSummaries(events);
 
@@ -94,7 +93,6 @@ internal static class CliTelemetryCommands
             IdentityGuardBranches: identityBranches,
             HitlExtractions: hitl,
             ClinicalGate: clinicalGate,
-            TrainerGate: trainerGate,
             TopDefectCodes: topDefects,
             Tools: tools);
     }
@@ -199,25 +197,17 @@ internal static class CliTelemetryCommands
             MeanClaimGroundingRatio: meanGrounding);
     }
 
-    private static List<DefectCodeSummaryItemDto> BuildTopDefects(IReadOnlyList<TelemetryEventRecord> events)
-    {
-        IEnumerable<(string Gate, string Code)> clinical = events
+    private static List<DefectCodeSummaryItemDto> BuildTopDefects(IReadOnlyList<TelemetryEventRecord> events) =>
+        events
             .Where(static e => string.Equals(e.MetricName, AiMedicalTelemetry.ClinicalGateDefectsMetric, StringComparison.Ordinal))
-            .Select(static e => ("clinical", GetTagOrDefault(e.Tags, "defect_code", e.Outcome)));
-        IEnumerable<(string Gate, string Code)> trainer = events
-            .Where(static e => string.Equals(e.MetricName, AiMedicalTelemetry.TrainerGateDefectsMetric, StringComparison.Ordinal))
-            .Select(static e => ("trainer", GetTagOrDefault(e.Tags, "defect_code", e.Outcome)));
-
-        return clinical
-            .Concat(trainer)
-            .Where(static x => !string.IsNullOrWhiteSpace(x.Code))
-            .GroupBy(static x => (x.Gate, x.Code))
+            .Select(static e => ("clinical", GetTagOrDefault(e.Tags, "defect_code", e.Outcome)))
+            .Where(static x => !string.IsNullOrWhiteSpace(x.Item2))
+            .GroupBy(static x => (Gate: x.Item1, Code: x.Item2))
             .Select(static g => new DefectCodeSummaryItemDto(g.Key.Code, g.Key.Gate, g.Count()))
             .OrderByDescending(static x => x.Count)
             .ThenBy(static x => x.DefectCode, StringComparer.Ordinal)
             .Take(20)
             .ToList();
-    }
 
     private static List<ToolReliabilityItemDto> BuildToolSummaries(IReadOnlyList<TelemetryEventRecord> events) =>
         events
@@ -292,7 +282,6 @@ internal static class CliTelemetryCommands
         sb.AppendLine(CultureInfo.InvariantCulture, $"Telegram updates: {s.TelegramUpdatesTotal} | Turn latency p50={s.TurnLatencyMs.P50Ms:0.##}ms p95={s.TurnLatencyMs.P95Ms:0.##}ms (n={s.TurnLatencyMs.Count}) | Gate wait p95={s.TurnGateWaitMs.P95Ms:0.##}ms");
         sb.AppendLine(CultureInfo.InvariantCulture, $"Ingestion: n={s.IngestionLatencyMs.Count} p50={s.IngestionLatencyMs.P50Ms:0.##}ms p95={s.IngestionLatencyMs.P95Ms:0.##}ms | HITL staged={s.HitlExtractions.Staged} confirmed={s.HitlExtractions.Confirmed} discarded={s.HitlExtractions.Discarded}");
         sb.AppendLine(CultureInfo.InvariantCulture, $"Clinical gate: evaluated={s.ClinicalGate.TotalEvaluatedTurns} firstPassRate={s.ClinicalGate.FirstPassApprovalRate:P1} revisionRecoveryRate={s.ClinicalGate.RevisionRecoveryRate:P1} fallbackRate={s.ClinicalGate.FallbackRate:P1} groundingRatio={s.ClinicalGate.MeanClaimGroundingRatio:0.000}");
-        sb.AppendLine(CultureInfo.InvariantCulture, $"Trainer gate:  evaluated={s.TrainerGate.TotalEvaluatedTurns} firstPassRate={s.TrainerGate.FirstPassApprovalRate:P1} revisionRecoveryRate={s.TrainerGate.RevisionRecoveryRate:P1} fallbackRate={s.TrainerGate.FallbackRate:P1}");
         AppendHumanCollectionLines(sb, s);
         return sb.ToString().TrimEnd();
     }

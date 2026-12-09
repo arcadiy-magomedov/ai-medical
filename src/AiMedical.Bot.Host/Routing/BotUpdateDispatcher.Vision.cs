@@ -397,11 +397,6 @@ internal sealed partial class BotUpdateDispatcher
         Guid userId,
         CancellationToken ct)
     {
-        if (update.DedicatedBotPersona is SpecialistPersonaKind dedicated)
-        {
-            return (dedicated, null);
-        }
-
         if (update.MessageThreadId <= 0)
         {
             return (SpecialistPersonaKind.GeneralPhysician, null);
@@ -410,12 +405,9 @@ internal sealed partial class BotUpdateDispatcher
         TopicPatientRouteRecord? route = await _controlPlane
             .ResolveActiveTopicRouteAsync(update.ChatId, update.MessageThreadId, ct)
             .ConfigureAwait(false);
-        if (route is null || route.UserId != userId)
-        {
-            return (SpecialistPersonaKind.GeneralPhysician, null);
-        }
-
-        return (SpecialistPersonaRegistry.GetByPurpose(route.TopicPurpose).PersonaKind, route.RouteId);
+        return route is not null && route.UserId == userId
+            ? (SpecialistPersonaKind.GeneralPhysician, route.RouteId)
+            : (SpecialistPersonaKind.GeneralPhysician, null);
     }
 
     private static async Task<ClinicalDocumentRecord?> FindExistingDocumentByHashAsync(

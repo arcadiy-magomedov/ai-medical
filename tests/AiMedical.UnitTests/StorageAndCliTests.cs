@@ -16,9 +16,7 @@ using AiMedical.Domain.Configuration;
 using AiMedical.Domain.ControlPlane;
 using AiMedical.Domain.Ports;
 using AiMedical.Domain.Primitives;
-using AiMedical.Domain.Training;
 using AiMedical.Harness.Clinical;
-using AiMedical.Harness.Training;
 using AiMedical.Storage.Migrations;
 using AiMedical.Storage.Pdf;
 using AiMedical.Storage.Repositories;
@@ -201,10 +199,7 @@ public sealed class StorageAndCliTests : IDisposable
 
     private sealed record ReinstallSnapshot(
         Guid SelfPatientId,
-        int SelfClinicalThreadId,
         Guid ChildPatientId,
-        int ChildClinicalThreadId,
-        int TrainerThreadId,
         Guid UploadedBlobId,
         string ExpectedPdfSha256);
 
@@ -219,19 +214,17 @@ public sealed class StorageAndCliTests : IDisposable
 
         using var hostA = new DisposableHostGraph(hostAKeys, hostAFactory, _workspace.Clock);
         await CompleteSelfOnboardingViaDispatcherAsync(hostA.Dispatcher, 7001L, 7001L, inviteToken, "1984-05-12", "onb:sex:m", startUpdateId: 1).ConfigureAwait(false);
-        await ProvisionChildAndTrainerViaDispatcherAsync(hostA.Dispatcher).ConfigureAwait(false);
+        await ProvisionChildViaDispatcherAsync(hostA.Dispatcher).ConfigureAwait(false);
 
         IReadOnlyList<PatientProfile> patients = await hostA.VaultRepo.ListHouseholdPatientsAsync(userId, includeArchived: false, CancellationToken.None).ConfigureAwait(false);
         Guid selfPatientId = patients.Single(static p => p.Relationship == PatientRelationship.Self).PatientId;
         Guid childPatientId = patients.Single(static p => p.Relationship == PatientRelationship.Child).PatientId;
 
-        IReadOnlyList<TopicPatientRouteRecord> routes = await hostA.ControlRepo.ListTopicRoutesByUserAsync(userId, CancellationToken.None).ConfigureAwait(false);
-        TopicPatientRouteRecord selfClinical = routes.Single(r => r.PatientId == selfPatientId && r.TopicPurpose == TopicPurpose.Clinical);
-        TopicPatientRouteRecord childClinical = routes.Single(r => r.PatientId == childPatientId && r.TopicPurpose == TopicPurpose.Clinical);
-        TopicPatientRouteRecord selfTrainer = routes.Single(r => r.TopicPurpose == TopicPurpose.PersonalTrainer);
-        Assert.True(selfClinical.MessageThreadId > 0);
-        Assert.True(childClinical.MessageThreadId > 0);
-        Assert.True(selfTrainer.MessageThreadId > 0);
+        Assert.Empty(hostA.Transport.CreatedForumTopics);
+
+        // Switch back to Self so the adult lab PDF commits directly to Jan Novák in the same single private chat.
+        await hostA.Dispatcher.DispatchUpdateAsync(new BotInboundUpdate(
+            14, 7001L, true, 7001L, 0, CallbackQueryId: "cb-sel-self", CallbackData: $"pat:sel:{UuidV7.FormatCanonical(selfPatientId)}")).ConfigureAwait(false);
 
         ReadOnlyMemory<byte> pdfBytes = SyntheticClinicalPdfGenerator.GeneratePdfBytes(new SyntheticClinicalPdfSpec(
             "cs-CZ", "Jan Novák", new DateOnly(1984, 5, 12), "840512/0000", "Syntetická Laboratoř Praha",
@@ -240,25 +233,21 @@ public sealed class StorageAndCliTests : IDisposable
 
         hostA.Transport.RegisterDownloadableFile("file-reinstall-pdf", pdfBytes);
         await hostA.Dispatcher.DispatchUpdateAsync(new BotInboundUpdate(
-            15, 7001L, true, 7001L, selfClinical.MessageThreadId, DocumentAttachment: new BotDocumentAttachment("file-reinstall-pdf", "lab.pdf", "application/pdf", pdfBytes.Length))).ConfigureAwait(false);
-
-        await hostA.Dispatcher.DispatchUpdateAsync(new BotInboundUpdate(
-            16, 7001L, true, 7001L, selfTrainer.MessageThreadId, "did 3 sets of 10 reps of romanian dead lift 80kg")).ConfigureAwait(false);
+            15, 7001L, true, 7001L, 0, DocumentAttachment: new BotDocumentAttachment("file-reinstall-pdf", "lab.pdf", "application/pdf", pdfBytes.Length))).ConfigureAwait(false);
 
         var scopeA = new SqlitePatientClinicalScope(
-            new PatientExecutionScope(userId, selfClinical.PatientId, PatientRelationship.Self, 7001L, selfClinical.MessageThreadId, new DateOnly(1984, 5, 12), SexAtBirth.Male, "en"),
+            new PatientExecutionScope(userId, selfPatientId, PatientRelationship.Self, 7001L, 0, new DateOnly(1984, 5, 12), SexAtBirth.Male, "en"),
             hostAFactory);
         Guid blobId = Assert.Single(await scopeA.GetClinicalDocumentsAsync(10, CancellationToken.None).ConfigureAwait(false)).BlobId;
-        return new ReinstallSnapshot(selfClinical.PatientId, selfClinical.MessageThreadId, childClinical.PatientId, childClinical.MessageThreadId, selfTrainer.MessageThreadId, blobId, expectedSha);
+        return new ReinstallSnapshot(selfPatientId, childPatientId, blobId, expectedSha);
     }
 
-    private static async Task ProvisionChildAndTrainerViaDispatcherAsync(BotUpdateDispatcher dispatcher)
+    private static async Task ProvisionChildViaDispatcherAsync(BotUpdateDispatcher dispatcher)
     {
         await dispatcher.DispatchUpdateAsync(new BotInboundUpdate(10, 7001L, true, 7001L, 0, "/dependant add")).ConfigureAwait(false);
         await dispatcher.DispatchUpdateAsync(new BotInboundUpdate(11, 7001L, true, 7001L, 0, "Eva Nováková")).ConfigureAwait(false);
         await dispatcher.DispatchUpdateAsync(new BotInboundUpdate(12, 7001L, true, 7001L, 0, "2019-08-20")).ConfigureAwait(false);
         await dispatcher.DispatchUpdateAsync(new BotInboundUpdate(13, 7001L, true, 7001L, 0, CallbackQueryId: "cb-dep-sex", CallbackData: "dep:sex:f")).ConfigureAwait(false);
-        await dispatcher.DispatchUpdateAsync(new BotInboundUpdate(14, 7001L, true, 7001L, 0, "/trainer start")).ConfigureAwait(false);
     }
 
     private async Task VerifyHostBReattachmentAsync(string persistentVault, Guid userId, ReinstallSnapshot snapshot)
@@ -268,16 +257,12 @@ public sealed class StorageAndCliTests : IDisposable
         await ControlPlaneSchemaMigrator.MigrateAsync(hostBFactory, _workspace.Clock, CancellationToken.None).ConfigureAwait(false);
 
         using var hostB = new DisposableHostGraph(hostBKeys, hostBFactory, _workspace.Clock);
-        TopicPatientRouteRecord? reattachedSelf = await hostB.ControlRepo.ResolveActiveTopicRouteAsync(7001L, snapshot.SelfClinicalThreadId, CancellationToken.None).ConfigureAwait(false);
-        TopicPatientRouteRecord? reattachedChild = await hostB.ControlRepo.ResolveActiveTopicRouteAsync(7001L, snapshot.ChildClinicalThreadId, CancellationToken.None).ConfigureAwait(false);
-        TopicPatientRouteRecord? reattachedTrainer = await hostB.ControlRepo.ResolveActiveTopicRouteAsync(7001L, snapshot.TrainerThreadId, CancellationToken.None).ConfigureAwait(false);
-
-        Assert.Equal(snapshot.SelfPatientId, reattachedSelf?.PatientId);
-        Assert.Equal(snapshot.ChildPatientId, reattachedChild?.PatientId);
-        Assert.Equal(TopicPurpose.PersonalTrainer, reattachedTrainer?.TopicPurpose);
+        IReadOnlyList<PatientProfile> reattachedPatients = await hostB.VaultRepo.ListHouseholdPatientsAsync(userId, includeArchived: false, CancellationToken.None).ConfigureAwait(false);
+        Assert.Contains(reattachedPatients, p => p.PatientId == snapshot.SelfPatientId);
+        Assert.Contains(reattachedPatients, p => p.PatientId == snapshot.ChildPatientId);
 
         var clinicalScopeB = new SqlitePatientClinicalScope(
-            new PatientExecutionScope(userId, snapshot.SelfPatientId, PatientRelationship.Self, 7001L, snapshot.SelfClinicalThreadId, new DateOnly(1984, 5, 12), SexAtBirth.Male, "en"),
+            new PatientExecutionScope(userId, snapshot.SelfPatientId, PatientRelationship.Self, 7001L, 0, new DateOnly(1984, 5, 12), SexAtBirth.Male, "en"),
             hostBFactory);
         IReadOnlyList<LabObservationRecord> labsB = await clinicalScopeB.GetLabObservationsAsync(null, null, null, 20, CancellationToken.None).ConfigureAwait(false);
         Assert.Equal("2160-0", Assert.Single(labsB).LoincCode?.Value);
@@ -290,14 +275,7 @@ public sealed class StorageAndCliTests : IDisposable
             Assert.Equal(snapshot.ExpectedPdfSha256, Convert.ToHexStringLower(SHA256.HashData(ms.ToArray())));
         }
 
-        var trainerScopeB = new SqliteTrainerPatientScope(
-            new TrainerExecutionScope(userId, snapshot.SelfPatientId, PatientRelationship.Self, 7001L, snapshot.TrainerThreadId, new DateOnly(1984, 5, 12), SexAtBirth.Male, "en"),
-            hostBFactory,
-            _workspace.Clock);
-        TrainingDiaryAnalysisDto diaryB = await trainerScopeB.GetTrainingDiaryAnalysisAsync(28, CancellationToken.None).ConfigureAwait(false);
-        Assert.Equal(2400.00m, diaryB.Acute7DayTonnageKg);
-
-        await hostB.Dispatcher.DispatchUpdateAsync(new BotInboundUpdate(50, 7001L, true, 7001L, snapshot.SelfClinicalThreadId, "/whoami")).ConfigureAwait(false);
+        await hostB.Dispatcher.DispatchUpdateAsync(new BotInboundUpdate(50, 7001L, true, 7001L, 0, "/whoami")).ConfigureAwait(false);
         Assert.Contains(hostB.Transport.SentTexts, m => m.ChatId == 7001L && m.Text.Contains("Jan Novák", StringComparison.Ordinal));
     }
 
@@ -806,7 +784,7 @@ public sealed class StorageAndCliTests : IDisposable
             {
                 return RecordingHttpMessageHandler.JsonResponse(
                     HttpStatusCode.OK,
-                    $"{{\"ok\":true,\"result\":{{\"id\":999001,\"is_bot\":true,\"username\":\"{TestConstants.DefaultBotUsername}\",\"has_topics_enabled\":true}}}}");
+                    $"{{\"ok\":true,\"result\":{{\"id\":999001,\"is_bot\":true,\"username\":\"{TestConstants.DefaultBotUsername}\",\"has_topics_enabled\":false}}}}");
             }
 
             if (uri.Contains("/getWebhookInfo", StringComparison.Ordinal))
@@ -1187,17 +1165,11 @@ public sealed class StorageAndCliTests : IDisposable
     {
         string dispatchVault = _workspace.CreateChildDirectory("v1-upgrade-dispatch");
         (Guid callbackUserId, _) = await SeedLegacyV1UserVaultAsync(dispatchVault, 9103L, "Legacy Callback User", ct).ConfigureAwait(false);
-        (Guid trainerUserId, Guid trainerPatientId) = await SeedLegacyV1UserVaultAsync(dispatchVault, 9104L, "Legacy Trainer User", ct).ConfigureAwait(false);
         (Guid wizardUserId, _) = await SeedLegacyV1UserVaultAsync(dispatchVault, 9105L, "Legacy Wizard User", ct).ConfigureAwait(false);
 
         using var keyManager = new VaultKeyManager(dispatchVault);
         var factory = new SqlCipherConnectionFactory(keyManager);
         using var graph = new DisposableHostGraph(keyManager, factory, _workspace.Clock);
-
-        DateTimeOffset now = _workspace.Clock.GetUtcNow();
-        _ = await graph.ControlRepo.UpsertTopicRouteAsync(
-            new UpsertTopicRouteRequest(UuidV7.NewUuidV7(now), trainerUserId, 9104L, 222, trainerPatientId, PatientRelationship.Self, TopicPurpose.PersonalTrainer, now),
-            ct).ConfigureAwait(false);
 
         Assert.Equal(1L, await ReadMedicalVaultSchemaVersionAsync(dispatchVault, callbackUserId, ct).ConfigureAwait(false));
         await graph.Dispatcher.DispatchUpdateAsync(new BotInboundUpdate(
@@ -1211,19 +1183,6 @@ public sealed class StorageAndCliTests : IDisposable
         Assert.Contains("cb-v1-chart", graph.Transport.AnsweredCallbackIds, StringComparer.Ordinal);
         Assert.Equal((long)MedicalVaultSchemaMigrator.CurrentVersion, await ReadMedicalVaultSchemaVersionAsync(dispatchVault, callbackUserId, ct).ConfigureAwait(false));
 
-        Assert.Equal(1L, await ReadMedicalVaultSchemaVersionAsync(dispatchVault, trainerUserId, ct).ConfigureAwait(false));
-        await graph.Dispatcher.DispatchUpdateAsync(new BotInboundUpdate(
-            UpdateId: 502,
-            ChatId: 9104L,
-            IsPrivateChat: true,
-            SenderUserId: 9104L,
-            MessageThreadId: 222,
-            Text: "Please check this PDF",
-            DocumentAttachment: new BotDocumentAttachment("v1-tr-pdf", "labs.pdf", "application/pdf", 128)), ct).ConfigureAwait(false);
-        Assert.Contains("Legacy Trainer User", graph.Transport.SentTexts[^1].Text, StringComparison.Ordinal);
-        Assert.Equal((long)MedicalVaultSchemaMigrator.CurrentVersion, await ReadMedicalVaultSchemaVersionAsync(dispatchVault, trainerUserId, ct).ConfigureAwait(false));
-
-        // Seed DependantWizard via `dep:new` callback? Wait — trigger via `/dependant` first? `/dependant` migrates, so seed via `dep:new` or downgrade right before wizard final step!
         await graph.Dispatcher.DispatchUpdateAsync(new BotInboundUpdate(503, 9105L, true, 9105L, 111, "/dependant"), ct).ConfigureAwait(false);
         await graph.Dispatcher.DispatchUpdateAsync(new BotInboundUpdate(504, 9105L, true, 9105L, 111, "Eva Legacy"), ct).ConfigureAwait(false);
         await graph.Dispatcher.DispatchUpdateAsync(new BotInboundUpdate(505, 9105L, true, 9105L, 111, "2016-05-10"), ct).ConfigureAwait(false);

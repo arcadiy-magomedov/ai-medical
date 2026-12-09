@@ -113,9 +113,6 @@ internal sealed partial class MiniAppSessionReducer
         envelope.Kind switch
         {
             "form_submitted" => ApplyFormSubmittedAsync(transport, account, patient, session, envelope, chatId, threadId, purpose, locale, nowUtc, ct),
-            "workout_session_completed" => ApplyWorkoutBatchAsync(transport, account, patient, session, envelope, chatId, threadId, purpose, finishSession: true, locale, nowUtc, ct),
-            "workout_progress_saved" => ApplyWorkoutBatchAsync(transport, account, patient, session, envelope, chatId, threadId, purpose, finishSession: false, locale, nowUtc, ct),
-            "workout_pain_flagged" => ApplyWorkoutPainFlaggedAsync(transport, account, patient, session, envelope, chatId, threadId, purpose, locale, nowUtc, ct),
             "editable_table_confirmed" => ApplyTableConfirmedAsync(transport, account, patient, session, envelope, chatId, threadId, purpose, locale, nowUtc, ct),
             "editable_table_discarded" => ApplyTableDiscardedAsync(transport, account, patient, session, envelope, chatId, threadId, purpose, locale, nowUtc, ct),
             "checklist_completed" => ApplyChecklistCompletedAsync(transport, account, patient, session, envelope, chatId, threadId, purpose, locale, nowUtc, ct),

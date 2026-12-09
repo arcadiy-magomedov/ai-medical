@@ -6,28 +6,6 @@ namespace AiMedical.UnitTests;
 public sealed class BotNaturalIntentRouterTests
 {
     [Theory]
-    [InlineData("I want a beginner strength training plan")]
-    [InlineData("Please log my workout from today")]
-    [InlineData("Хочу составить план тренировок")]
-    [InlineData("Запиши сегодняшнюю тренировку")]
-    [InlineData("Chci sestavit tréninkový plán")]
-    [InlineData("Zaznamenej dnešní cvičení")]
-    public void IsTrainingRequest_RecognizesNaturalRequestsInSupportedLanguages(string text)
-    {
-        Assert.True(BotNaturalIntentRouter.IsTrainingRequest(text));
-    }
-
-    [Theory]
-    [InlineData("I feel chest pain during exercise")]
-    [InlineData("I have a question about my blood test")]
-    [InlineData("У меня болит колено после бега")]
-    [InlineData("Mám otázku k výsledkům krevního testu")]
-    public void IsTrainingRequest_DoesNotRouteClinicalQuestionsByTopicAlone(string text)
-    {
-        Assert.False(BotNaturalIntentRouter.IsTrainingRequest(text));
-    }
-
-    [Theory]
     [InlineData("Show me a graph of my glucose", "glucose")]
     [InlineData("Покажи график динамики гемоглобина", "гемоглобина")]
     [InlineData("Zobraz graf vývoje HbA1c", "HbA1c")]
@@ -57,31 +35,20 @@ public sealed class BotNaturalIntentRouterTests
     }
 
     [Theory]
-    [InlineData("Can you calculate my daily calorie and protein intake for my meal plan?")]
-    [InlineData("Помоги составить рацион питания и посчитать норму белка")]
-    [InlineData("Prosím sestav mi jídelníček a spočítej příjem bílkovin")]
-    public void IsNutritionRequest_RecognizesNaturalNutritionRequestsAcrossLocales(string text)
+    [InlineData("Confirm")]
+    [InlineData("Подтверждаю")]
+    [InlineData("Potvrzuji")]
+    public void IsExtractionConfirmation_RecognizesMultilingualConfirmations(string text)
     {
-        Assert.True(BotNaturalIntentRouter.IsNutritionRequest(text));
+        Assert.True(BotNaturalIntentRouter.IsExtractionConfirmation(text));
     }
 
     [Theory]
-    [InlineData("I have crushing chest pain after eating")]
-    [InlineData("My latest blood test shows creatinine 98 umol/L")]
-    public void IsNutritionRequest_DoesNotStealEmergenciesOrGeneralLabQuestions(string text)
+    [InlineData("Discard")]
+    [InlineData("Отклонить")]
+    [InlineData("Zahodit")]
+    public void IsExtractionRejection_RecognizesMultilingualRejections(string text)
     {
-        Assert.False(BotNaturalIntentRouter.IsNutritionRequest(text));
-    }
-
-    [Theory]
-    [InlineData("Please connect me with a diabetologist", AiMedical.Domain.Primitives.SpecialistPersonaKind.Diabetologist)]
-    [InlineData("Подключи диабетолога для разбора глюкозы", AiMedical.Domain.Primitives.SpecialistPersonaKind.Diabetologist)]
-    [InlineData("Otevři diabetologa prosím", AiMedical.Domain.Primitives.SpecialistPersonaKind.Diabetologist)]
-    public void TryGetDirectSpecialistRequest_ResolvesInstalledSubspecialists(
-        string text,
-        AiMedical.Domain.Primitives.SpecialistPersonaKind expected)
-    {
-        Assert.True(BotNaturalIntentRouter.TryGetDirectSpecialistRequest(text, out var actual));
-        Assert.Equal(expected, actual);
+        Assert.True(BotNaturalIntentRouter.IsExtractionRejection(text));
     }
 }

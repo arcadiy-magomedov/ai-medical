@@ -1,20 +1,16 @@
 using System.Text.Json;
-using AiMedical.Bot.Host.Routing;
 using AiMedical.Bot.Host.Transport;
 using AiMedical.ClinicalEngine.Calculators;
 using AiMedical.ClinicalEngine.Nutrition;
 using AiMedical.Domain.Clinical;
 using AiMedical.Domain.ControlPlane;
-using AiMedical.Domain.Ports;
 using AiMedical.Domain.Primitives;
-using AiMedical.Domain.Training;
 using AiMedical.Harness.Abstractions;
 using AiMedical.Harness.Clinical;
 using AiMedical.Harness.Localization;
 using AiMedical.Storage.Migrations;
 using AiMedical.Storage.Repositories;
 using AiMedical.Storage.Security;
-using Microsoft.Extensions.Logging;
 using Xunit;
 using static AiMedical.UnitTests.TestDoubles;
 
@@ -26,104 +22,70 @@ public sealed class SpecialistReferralAndNutritionistTests : IDisposable
 
     public void Dispose() => _workspace.Dispose();
 
-    [Fact]
-    public async Task Onboarding_ProvisionsAllThreeCoreCareTeamTopics_AndLocalizesNutritionistTitle_Async()
+    [Theory]
+    [InlineData("My HbA1c is 7.8% and fasting glucose is 8.9 mmol/L", false, false, ClinicalSpecialistFocus.Diabetologist)]
+    [InlineData("Помоги оценить мой гликированный гемоглобин и сахар в крови", false, false, ClinicalSpecialistFocus.Diabetologist)]
+    [InlineData("Can you calculate my daily calorie and protein targets for my diet?", false, false, ClinicalSpecialistFocus.Nutritionist)]
+    [InlineData("Составь рацион питания и проверь дозировку витамина B6", false, false, ClinicalSpecialistFocus.Nutritionist)]
+    [InlineData("I have an itchy red rash around my mouth after steroid cream", false, false, ClinicalSpecialistFocus.Dermatology)]
+    [InlineData("У меня высыпания на коже и сильный зуд", false, false, ClinicalSpecialistFocus.Dermatology)]
+    [InlineData("What is this?", true, false, ClinicalSpecialistFocus.Dermatology)]
+    [InlineData("I have chronic stomach reflux, bloating, and elevated ALT/bilirubin", false, false, ClinicalSpecialistFocus.Gastroenterology)]
+    [InlineData("У меня изжога, боли в желудке и целиакия", false, false, ClinicalSpecialistFocus.Gastroenterology)]
+    [InlineData("Please review my annual checkup labs", false, false, ClinicalSpecialistFocus.GeneralPhysician)]
+    [InlineData("Review my child's blood test", false, true, ClinicalSpecialistFocus.GeneralPhysician)]
+    public void InternalSpecialistRouter_RoutesDeterministicallyAcrossLanguagesImagesAndPediatrics(
+        string message,
+        bool hasImages,
+        bool isPediatric,
+        ClinicalSpecialistFocus expectedFocus)
     {
-        Assert.Equal("Nutritionist — Anna", BotLocalizedTextCatalog.FormatNutritionistTopicTitle("Anna", "en"));
-        Assert.Equal("Нутрициолог — Анна", BotLocalizedTextCatalog.FormatNutritionistTopicTitle("Анна", "ru"));
-        Assert.Equal("Nutriční specialista — Jana", BotLocalizedTextCatalog.FormatNutritionistTopicTitle("Jana", "cs"));
+        ExactClinicalAge age = isPediatric
+            ? new ExactClinicalAge(9, 0, 0, 3287, PediatricStratum.Child)
+            : new ExactClinicalAge(35, 0, 0, 12783, PediatricStratum.Adult);
+        var ledger = new ClinicalTurnLedger();
 
-        string vaultDir = _workspace.CreateChildDirectory("onboarding-3-core-topics");
-        using var keyManager = new VaultKeyManager(vaultDir);
-        var factory = new SqlCipherConnectionFactory(keyManager);
-        await ControlPlaneSchemaMigrator.MigrateAsync(factory, _workspace.Clock, TestContext.Current.CancellationToken).ConfigureAwait(true);
-
-        using var graph = new DisposableHostGraph(keyManager, factory, _workspace.Clock);
-        (Guid userId, _, _, _) = await OnboardDefaultUserAsync(graph, 8801L, "Clara Bennett", "en").ConfigureAwait(true);
-
-        Assert.Equal(3, graph.Transport.CreatedForumTopics.Count);
-        Assert.Equal("General Physician — Clara Bennett", graph.Transport.CreatedForumTopics[0].Title);
-        Assert.Equal("Personal Trainer — Clara Bennett", graph.Transport.CreatedForumTopics[1].Title);
-        Assert.Equal("Nutritionist — Clara Bennett", graph.Transport.CreatedForumTopics[2].Title);
-
-        IReadOnlyList<TopicPatientRouteRecord> routes = await graph.ControlRepo
-            .ListTopicRoutesByUserAsync(userId, TestContext.Current.CancellationToken).ConfigureAwait(true);
-        Assert.Contains(routes, static r => r.TopicPurpose == TopicPurpose.Clinical && r.MessageThreadId > 0);
-        Assert.Contains(routes, static r => r.TopicPurpose == TopicPurpose.PersonalTrainer && r.MessageThreadId > 0);
-        Assert.Contains(routes, static r => r.TopicPurpose == TopicPurpose.Nutritionist && r.MessageThreadId > 0);
-        Assert.DoesNotContain(routes, static r => r.TopicPurpose == TopicPurpose.Diabetologist);
-        Assert.DoesNotContain("available to add", graph.Transport.SentRichMessages[^1].Text, StringComparison.OrdinalIgnoreCase);
+        InternalSpecialistRoute route = InternalSpecialistRouter.Route(message, age, ledger, hasImages, "en");
+        Assert.Equal(expectedFocus, route.PrimaryFocus);
+        Assert.Equal(isPediatric, route.IncludePediatrics);
+        if (isPediatric)
+        {
+            Assert.Contains(ClinicalSpecialistKind.Pediatrics, route.ToConsultedSpecialists());
+            Assert.Contains("Pediatrics", route.DisplayTitleLocalized, StringComparison.Ordinal);
+        }
     }
 
     [Fact]
-    public async Task GeneralPhysician_EmittingDiabetologistReferral_AutoCreatesDiabetologistTopic_IsolatesSessions_AndRunsInitialTurn_Async()
+    public async Task SingleChatOnboarding_AndSingleCallDiabetologistRouting_ExecutesExactlyOneLlmCall_AndZeroForumTopics_Async()
     {
-        string vaultDir = _workspace.CreateChildDirectory("gp-to-diabetologist-referral");
+        string vaultDir = _workspace.CreateChildDirectory("single-chat-diabetology");
         using var keyManager = new VaultKeyManager(vaultDir);
         var factory = new SqlCipherConnectionFactory(keyManager);
         await ControlPlaneSchemaMigrator.MigrateAsync(factory, _workspace.Clock, TestContext.Current.CancellationToken).ConfigureAwait(true);
 
         var evidenceProvider = new StaticBiomedicalEvidenceProvider(_workspace.Clock);
-        int diabetologistSynthesisCount = 0;
-        using ScriptedCopilotAgentTransport agentTransport = CreateGpToDiabetologistReferralTransport(
-            evidenceProvider, _workspace.Clock, () => Interlocked.Increment(ref diabetologistSynthesisCount));
+        int diabetologistCallCount = 0;
+        using ScriptedCopilotAgentTransport agentTransport = CreateSingleCallDiabetologistTransport(
+            evidenceProvider, _workspace.Clock, () => Interlocked.Increment(ref diabetologistCallCount));
         using var graph = new DisposableHostGraph(keyManager, factory, _workspace.Clock, evidenceProvider: evidenceProvider, agentTransport: agentTransport);
 
-        (Guid userId, Guid patientId, int gpThreadId, _) = await OnboardDefaultUserAsync(graph, 8802L, "David Horak", "en").ConfigureAwait(true);
+        (Guid userId, Guid patientId) = await OnboardDefaultUserAsync(graph, 8802L, "David Horak", "en").ConfigureAwait(true);
+        Assert.Empty(graph.Transport.CreatedForumTopics);
+
         await SeedElevatedHbA1cAndGlucoseAsync(graph.VaultRepo, userId, patientId, _workspace.Clock.GetUtcNow()).ConfigureAwait(true);
 
         await graph.Dispatcher.DispatchUpdateAsync(
-            new BotInboundUpdate(10, 8802L, true, 8802L, gpThreadId, "Please evaluate my elevated HbA1c 8.2% and fasting glucose 8.9 mmol/L."),
+            new BotInboundUpdate(10, 8802L, true, 8802L, 0, "Please evaluate my elevated HbA1c 8.2% and fasting glucose 8.9 mmol/L."),
             TestContext.Current.CancellationToken).ConfigureAwait(true);
 
-        Assert.Equal(4, graph.Transport.CreatedForumTopics.Count);
-        (long _, int diabThreadId, string diabTitle) = graph.Transport.CreatedForumTopics[3];
-        Assert.Equal("Diabetologist — David Horak", diabTitle);
-        Assert.Equal(1, diabetologistSynthesisCount);
+        Assert.Empty(graph.Transport.CreatedForumTopics);
+        Assert.Equal(1, diabetologistCallCount);
+        Assert.Single(agentTransport.CapturedRequests);
+        Assert.Equal(AgentRoleKind.ClinicalConsultation, agentTransport.CapturedRequests[0].Role);
+        Assert.Contains("RESPONSE STYLE CONTRACT", agentTransport.CapturedRequests[0].SystemInstructions, StringComparison.Ordinal);
 
-        SentBotTextRecord gpCard = graph.Transport.SentRichMessages.Last(m => m.MessageThreadId == gpThreadId);
-        Assert.Contains($"(#{diabThreadId})", gpCard.Text, StringComparison.Ordinal);
-        Assert.Contains(graph.Transport.SentRichMessages, m => m.MessageThreadId == diabThreadId && m.Text.Contains("Referral Handoff", StringComparison.Ordinal));
-        Assert.Contains(graph.Transport.SentRichMessages, m => m.MessageThreadId == diabThreadId && m.Text.Contains("### Diabetologist — David Horak", StringComparison.Ordinal));
-
-        await VerifyIsolatedCopilotSessionsAsync(factory, userId, patientId).ConfigureAwait(true);
-    }
-
-    [Fact]
-    public async Task GeneralPhysician_EmittingUninstalledCardiologistAndNephrologistReferrals_RendersNotice_Questions_AndNonPhiAudit_Async()
-    {
-        string vaultDir = _workspace.CreateChildDirectory("gp-uninstalled-specialist-referral");
-        using var keyManager = new VaultKeyManager(vaultDir);
-        var factory = new SqlCipherConnectionFactory(keyManager);
-        await ControlPlaneSchemaMigrator.MigrateAsync(factory, _workspace.Clock, TestContext.Current.CancellationToken).ConfigureAwait(true);
-
-        using var logSink = new RecordingLoggerProvider();
-        using ILoggerFactory loggerFactory = LoggerFactory.Create(b => b.AddProvider(logSink));
-        var evidenceProvider = new StaticBiomedicalEvidenceProvider(_workspace.Clock);
-        using ScriptedCopilotAgentTransport agentTransport = CreateUninstalledSpecialtyReferralTransport(evidenceProvider, _workspace.Clock);
-        using var graph = new DisposableHostGraph(
-            keyManager, factory, _workspace.Clock, evidenceProvider: evidenceProvider, agentTransport: agentTransport, logger: loggerFactory.CreateLogger<BotUpdateDispatcher>());
-
-        (Guid userId, Guid patientId, int gpThreadId, _) = await OnboardDefaultUserAsync(graph, 8803L, "Eva Kralova", "en").ConfigureAwait(true);
-        await SeedElevatedHbA1cAndGlucoseAsync(graph.VaultRepo, userId, patientId, _workspace.Clock.GetUtcNow()).ConfigureAwait(true);
-
-        await graph.Dispatcher.DispatchUpdateAsync(
-            new BotInboundUpdate(20, 8803L, true, 8803L, gpThreadId, "Please review my lipid and kidney markers."),
-            TestContext.Current.CancellationToken).ConfigureAwait(true);
-
-        Assert.Equal(3, graph.Transport.CreatedForumTopics.Count);
-        SentBotTextRecord gpCard = graph.Transport.SentRichMessages.Last(m => m.MessageThreadId == gpThreadId);
-        Assert.Contains("Cardiologist", gpCard.Text, StringComparison.Ordinal);
-        Assert.Contains("Nephrologist", gpCard.Text, StringComparison.Ordinal);
-        Assert.Contains("not yet installed in the app", gpCard.Text, StringComparison.Ordinal);
-        Assert.Contains("Questions to Bring to an In-Person Cardiologist", gpCard.Text, StringComparison.Ordinal);
-
-        IReadOnlyList<SecurityAuditEventRecord> audits = await graph.ControlRepo
-            .ListSecurityAuditEventsAsync(50, TestContext.Current.CancellationToken).ConfigureAwait(true);
-        Assert.Contains(audits, static a => a.EventType == SecurityAuditEventType.UninstalledSpecialistReferralRequested && a.DetailsJson.Contains("\"cardiologist\"", StringComparison.Ordinal));
-        Assert.Contains(audits, static a => a.EventType == SecurityAuditEventType.UninstalledSpecialistReferralRequested && a.DetailsJson.Contains("\"nephrologist\"", StringComparison.Ordinal));
-        Assert.All(audits.Where(static a => a.EventType == SecurityAuditEventType.UninstalledSpecialistReferralRequested), static a => Assert.DoesNotContain("Eva Kralova", a.DetailsJson, StringComparison.OrdinalIgnoreCase));
-        Assert.Contains(logSink.Entries, static e => e.EventId.Id == 4802 && e.Message.Contains("cardiologist", StringComparison.Ordinal));
+        SentBotTextRecord reply = graph.Transport.SentRichMessages[^1];
+        Assert.Contains("HbA1c 8.2%", reply.Text, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -210,7 +172,7 @@ public sealed class SpecialistReferralAndNutritionistTests : IDisposable
     }
 
     [Fact]
-    public async Task EndToEndNutritionistTurn_ExecutesAdimeWorkflowWithCalculatorAndWorkoutLoadProvenance_PassingEntailmentGate_Async()
+    public async Task EndToEndNutritionistTurn_RoutesInternallyInSingleChat_AndExecutesAdimeCalculators_PassingDeterministicGate_Async()
     {
         string vaultDir = _workspace.CreateChildDirectory("nutritionist-adime-e2e");
         using var keyManager = new VaultKeyManager(vaultDir);
@@ -221,15 +183,15 @@ public sealed class SpecialistReferralAndNutritionistTests : IDisposable
         using ScriptedCopilotAgentTransport agentTransport = CreateNutritionistAdimeTransport(evidenceProvider, _workspace.Clock);
         using var graph = new DisposableHostGraph(keyManager, factory, _workspace.Clock, evidenceProvider: evidenceProvider, agentTransport: agentTransport);
 
-        (Guid userId, Guid patientId, _, int nutritionistThreadId) = await OnboardDefaultUserAsync(graph, 8805L, "Lukas Marek", "en").ConfigureAwait(true);
+        (Guid userId, Guid patientId) = await OnboardDefaultUserAsync(graph, 8805L, "Lukas Marek", "en").ConfigureAwait(true);
         await SeedNutritionistPatientContextAsync(factory, userId, patientId, _workspace.Clock).ConfigureAwait(true);
 
         await graph.Dispatcher.DispatchUpdateAsync(
-            new BotInboundUpdate(30, 8805L, true, 8805L, nutritionistThreadId, "Please build my ADIME nutrition targets around my strength training, lisinopril, and B6 supplement."),
+            new BotInboundUpdate(30, 8805L, true, 8805L, 0, "Please build my ADIME nutrition and calorie targets with my lisinopril and vitamin B6 supplement."),
             TestContext.Current.CancellationToken).ConfigureAwait(true);
 
-        SentBotTextRecord reply = graph.Transport.SentRichMessages.Last(m => m.MessageThreadId == nutritionistThreadId);
-        Assert.Contains("### Nutritionist — Lukas Marek", reply.Text, StringComparison.Ordinal);
+        Assert.Single(agentTransport.CapturedRequests);
+        SentBotTextRecord reply = graph.Transport.SentRichMessages[^1];
         Assert.Contains("ADIME Assessment", reply.Text, StringComparison.Ordinal);
         Assert.Contains("PES Nutrition Diagnosis", reply.Text, StringComparison.Ordinal);
         Assert.Contains("MNT Intervention", reply.Text, StringComparison.Ordinal);
@@ -310,7 +272,7 @@ public sealed class SpecialistReferralAndNutritionistTests : IDisposable
         Assert.Contains(pedVerdict.RevisionDirectives, static d => string.Equals(d.DefectCode, "PEDIATRIC_CALORIC_DEFICIT_FORBIDDEN", StringComparison.Ordinal));
     }
 
-    private async Task<(Guid UserId, Guid PatientId, int GpThreadId, int NutritionistThreadId)> OnboardDefaultUserAsync(
+    private async Task<(Guid UserId, Guid PatientId)> OnboardDefaultUserAsync(
         DisposableHostGraph graph,
         long chatId,
         string displayName,
@@ -328,7 +290,7 @@ public sealed class SpecialistReferralAndNutritionistTests : IDisposable
             TestContext.Current.CancellationToken).ConfigureAwait(false);
 
         PatientProfile self = Assert.Single(await graph.VaultRepo.ListHouseholdPatientsAsync(userId, includeArchived: false, TestContext.Current.CancellationToken).ConfigureAwait(false));
-        return (userId, self.PatientId, graph.Transport.CreatedForumTopics[0].ThreadId, graph.Transport.CreatedForumTopics[2].ThreadId);
+        return (userId, self.PatientId);
     }
 
     private static async Task SeedElevatedHbA1cAndGlucoseAsync(
@@ -413,76 +375,18 @@ public sealed class SpecialistReferralAndNutritionistTests : IDisposable
                 LabInterferenceTags: [],
                 RequestedAtUtc: now),
             CancellationToken.None).ConfigureAwait(false);
-
-        var trainerScope = new SqliteTrainerPatientScope(
-            new TrainerExecutionScope(userId, patientId, PatientRelationship.Self, 8805L, 2, new DateOnly(1988, 3, 20), SexAtBirth.Male, "en"),
-            factory,
-            clock);
-        _ = await trainerScope.SetTrainingGoalAsync(
-            new SetTrainingGoalRequestDto(TrainingGoalType.Strength, "3x/week strength progression", null, 3, 60, ["barbell_rack"], now),
-            CancellationToken.None).ConfigureAwait(false);
-        _ = await trainerScope.LogWorkoutSessionAsync(
-            new LogWorkoutSessionRequestDto(
-                PerformedAtUtc: now.AddDays(-2),
-                RawUserFeedback: "Squat 1x5",
-                Sets: [new LoggedWorkoutSetInputDto(1, "barbell_back_squat", "Back Squat", MovementPattern.Squat, false, 5, 100m, null, null, 2, 8m)],
-                DurationMinutes: 55,
-                PerceivedReadiness: 8,
-                SessionRpe: 8,
-                BodyweightKg: 84m),
-            CancellationToken.None).ConfigureAwait(false);
     }
 
-    private static async Task VerifyIsolatedCopilotSessionsAsync(
-        SqlCipherConnectionFactory factory,
-        Guid userId,
-        Guid patientId)
-    {
-        var scope = new SqlitePatientClinicalScope(
-            new PatientExecutionScope(userId, patientId, PatientRelationship.Self, 8802L, 1, new DateOnly(1978, 6, 15), SexAtBirth.Male, "en"),
-            factory);
-        CopilotSessionBinding? gpSession = await scope.GetActiveCopilotSessionAsync(TopicPurpose.Clinical, CancellationToken.None).ConfigureAwait(false);
-        CopilotSessionBinding? diabSession = await scope.GetActiveCopilotSessionAsync(TopicPurpose.Diabetologist, CancellationToken.None).ConfigureAwait(false);
-        Assert.NotNull(gpSession);
-        Assert.NotNull(diabSession);
-        Assert.StartsWith("clinical-", gpSession.CopilotSessionId, StringComparison.Ordinal);
-        Assert.StartsWith("diabetologist-", diabSession.CopilotSessionId, StringComparison.Ordinal);
-        Assert.NotEqual(gpSession.CopilotSessionId, diabSession.CopilotSessionId, StringComparer.Ordinal);
-    }
-
-    private static ScriptedCopilotAgentTransport CreateGpToDiabetologistReferralTransport(
+    private static ScriptedCopilotAgentTransport CreateSingleCallDiabetologistTransport(
         StaticBiomedicalEvidenceProvider evidenceProvider,
         TimeProvider clock,
-        Action onDiabetologistSynthesis) =>
+        Action onDiabetologistCall) =>
         new(async (req, ct) =>
         {
-            if (req.Role == AgentRoleKind.ClinicalSynthesis && req.SystemInstructions.Contains("ACTIVE PERSONA: General Physician", StringComparison.Ordinal))
+            if (req.Role == AgentRoleKind.ClinicalConsultation)
             {
-                JsonElement toolRes = await ScriptedCopilotAgentTransport.InvokeAllowedToolAsync<JsonElement>(
-                    req,
-                    "refer_to_specialist",
-                    new Dictionary<string, object?>(StringComparer.Ordinal)
-                    {
-                        ["requestedSpecialtyCode"] = "diabetologist",
-                        ["referralReasonLocalized"] = "HbA1c 8.2% and fasting glucose 8.9 mmol/L meet ADA diabetes-range thresholds requiring subspecialty glycemic phenotyping.",
-                        ["clinicalHandoffSummary"] = "Adult male with HbA1c 8.2% and FPG 8.9 mmol/L; evaluate LADA/T2D phenotyping and cardiorenal protection.",
-                        ["citedProvenanceOrObservationIds"] = null,
-                    },
-                    ct).ConfigureAwait(false);
-                string provId = ReadStringProp(toolRes, "calculationProvenanceId");
-                EvidenceChunk chunk = evidenceProvider.ConfiguredChunks[0];
-                return new GroundedClinicalAdviceDto(
-                    "en",
-                    false,
-                    null,
-                    [new ClinicalClaimDto(UuidV7.NewUuidV7(), ClinicalAdviceSection.Summary, ClinicalClaimKind.PatientObservation, "Elevated HbA1c (8.2%) and fasting glucose (8.9 mmol/L) warrant dedicated Diabetologist evaluation.", [], [provId], [chunk.ChunkId])],
-                    ["Have you experienced polyuria, polydipsia, or unintentional weight loss?"],
-                    SafetyDisclaimers.GetClinicalDisclaimer("en", false));
-            }
-
-            if (req.Role == AgentRoleKind.ClinicalSynthesis && req.SystemInstructions.Contains("ACTIVE PERSONA: Subspecialty Diabetologist", StringComparison.Ordinal))
-            {
-                onDiabetologistSynthesis();
+                onDiabetologistCall();
+                Assert.Contains("SPECIALIST PATHWAY — DIABETOLOGIST", req.SystemInstructions, StringComparison.Ordinal);
                 Assert.Contains("[SpecialtyClinicalDossier: Diabetologist", req.ScrubbedUserPrompt, StringComparison.Ordinal);
                 JsonElement glyRes = await ScriptedCopilotAgentTransport.InvokeAllowedToolAsync<JsonElement>(
                     req, "assess_glycemic_and_cardiorenal_status", new Dictionary<string, object?>(StringComparer.Ordinal) { ["hbA1c"] = 8.2m, ["fastingGlucose"] = 8.9m }, ct).ConfigureAwait(false);
@@ -499,58 +403,15 @@ public sealed class SpecialistReferralAndNutritionistTests : IDisposable
             return await ScriptedCopilotAgentTransport.DispatchDefaultRoleAsync(req, evidenceProvider, clock, ct).ConfigureAwait(false);
         });
 
-    private static ScriptedCopilotAgentTransport CreateUninstalledSpecialtyReferralTransport(
-        StaticBiomedicalEvidenceProvider evidenceProvider,
-        TimeProvider clock) =>
-        new(async (req, ct) =>
-        {
-            if (req.Role == AgentRoleKind.ClinicalSynthesis && req.SystemInstructions.Contains("ACTIVE PERSONA: General Physician", StringComparison.Ordinal))
-            {
-                JsonElement cardRef = await ScriptedCopilotAgentTransport.InvokeAllowedToolAsync<JsonElement>(
-                    req,
-                    "refer_to_specialist",
-                    new Dictionary<string, object?>(StringComparer.Ordinal)
-                    {
-                        ["requestedSpecialtyCode"] = "cardiologist",
-                        ["referralReasonLocalized"] = "Atherogenic lipid elevation and blood pressure profile warrant preventive cardiology risk stratification.",
-                        ["clinicalHandoffSummary"] = "Evaluate ApoB, Lp(a), and statin/antihypertensive targets.",
-                        ["citedProvenanceOrObservationIds"] = null,
-                    },
-                    ct).ConfigureAwait(false);
-                _ = await ScriptedCopilotAgentTransport.InvokeAllowedToolAsync<JsonElement>(
-                    req,
-                    "refer_to_specialist",
-                    new Dictionary<string, object?>(StringComparer.Ordinal)
-                    {
-                        ["requestedSpecialtyCode"] = "nephrologist",
-                        ["referralReasonLocalized"] = "Progressive eGFR reduction warrants nephrology co-management.",
-                        ["clinicalHandoffSummary"] = "Evaluate uACR and KDIGO risk trajectory.",
-                        ["citedProvenanceOrObservationIds"] = null,
-                    },
-                    ct).ConfigureAwait(false);
-                string provId = ReadStringProp(cardRef, "calculationProvenanceId");
-                return new GroundedClinicalAdviceDto(
-                    "en",
-                    false,
-                    null,
-                    [new ClinicalClaimDto(UuidV7.NewUuidV7(), ClinicalAdviceSection.Summary, ClinicalClaimKind.PatientObservation, "Cardiorenal markers warrant in-person subspecialty evaluation.", [], [provId], [evidenceProvider.ConfiguredChunks[0].ChunkId])],
-                    ["Should coronary artery calcium scoring or repeat uACR be ordered?"],
-                    SafetyDisclaimers.GetClinicalDisclaimer("en", false));
-            }
-
-            return await ScriptedCopilotAgentTransport.DispatchDefaultRoleAsync(req, evidenceProvider, clock, ct).ConfigureAwait(false);
-        });
-
     private static ScriptedCopilotAgentTransport CreateNutritionistAdimeTransport(
         StaticBiomedicalEvidenceProvider evidenceProvider,
         TimeProvider clock) =>
         new(async (req, ct) =>
         {
-            if (req.Role == AgentRoleKind.ClinicalSynthesis && req.SystemInstructions.Contains("ACTIVE PERSONA: Clinical Nutritionist", StringComparison.Ordinal))
+            if (req.Role == AgentRoleKind.ClinicalConsultation)
             {
+                Assert.Contains("SPECIALIST PATHWAY — CLINICAL NUTRITIONIST", req.SystemInstructions, StringComparison.Ordinal);
                 Assert.Contains("[SpecialtyClinicalDossier: Clinical Nutritionist", req.ScrubbedUserPrompt, StringComparison.Ordinal);
-                JsonElement load = await ScriptedCopilotAgentTransport.InvokeAllowedToolAsync<JsonElement>(
-                    req, "get_training_load_summary_for_nutrition", new Dictionary<string, object?>(StringComparer.Ordinal) { ["lookbackDays"] = 28 }, ct).ConfigureAwait(false);
                 JsonElement energyMacros = await ScriptedCopilotAgentTransport.InvokeAllowedToolAsync<JsonElement>(
                     req,
                     "compute_nutrition_energy_and_macros",
@@ -567,7 +428,6 @@ public sealed class SpecialistReferralAndNutritionistTests : IDisposable
                 JsonElement ul = await ScriptedCopilotAgentTransport.InvokeAllowedToolAsync<JsonElement>(
                     req, "evaluate_micronutrient_ul_safety", new Dictionary<string, object?>(StringComparer.Ordinal) { ["nutrientCode"] = "vitamin_b6", ["dailyAmount"] = 20m, ["unit"] = "mg" }, ct).ConfigureAwait(false);
 
-                string loadProv = ReadStringProp(load, "calculationProvenanceId");
                 string energyProv = ReadStringProp(GetObjProp(energyMacros, "energy"), "calculationProvenanceId");
                 string macroProv = ReadStringProp(GetObjProp(energyMacros, "macros"), "calculationProvenanceId");
                 string dniProv = ReadStringProp(dni, "calculationProvenanceId");
@@ -579,12 +439,12 @@ public sealed class SpecialistReferralAndNutritionistTests : IDisposable
                     false,
                     null,
                     [
-                        new ClinicalClaimDto(UuidV7.NewUuidV7(), ClinicalAdviceSection.Labs, ClinicalClaimKind.PatientObservation, "ADIME Assessment: Body weight 84 kg, height 182 cm, active resistance training (500 kg logged tonnage), and active lisinopril therapy evaluated.", [], [loadProv, energyProv], []),
+                        new ClinicalClaimDto(UuidV7.NewUuidV7(), ClinicalAdviceSection.Labs, ClinicalClaimKind.PatientObservation, "ADIME Assessment: Body weight 84 kg, height 182 cm, and active lisinopril therapy evaluated.", [], [energyProv], []),
                         new ClinicalClaimDto(UuidV7.NewUuidV7(), ClinicalAdviceSection.Differentials, ClinicalClaimKind.ClinicalInterpretation, "PES Nutrition Diagnosis: Excessive supplemental pyridoxine intake and potential potassium-substitute interaction related to unmonitored supplementation and ACE-inhibitor therapy as evidenced by 20 mg/d Vitamin B6 (>12 mg/d EFSA UL) and active lisinopril.", [], [dniProv, ulProv], []),
-                        new ClinicalClaimDto(UuidV7.NewUuidV7(), ClinicalAdviceSection.ActionPlan, ClinicalClaimKind.GuidelineRecommendation, "MNT Intervention: Target eucaloric intake from Mifflin-St Jeor without workout kcal double-counting, ISSN protein 1.4-2.0 g/kg/d, 14 g/1,000 kcal fiber, sodium <2,000 mg/d, avoid KCl salt substitutes on lisinopril, and cap supplemental Vitamin B6 <=12 mg/d.", [], [energyProv, macroProv, dniProv, ulProv], [chunkId]),
+                        new ClinicalClaimDto(UuidV7.NewUuidV7(), ClinicalAdviceSection.ActionPlan, ClinicalClaimKind.GuidelineRecommendation, "MNT Intervention: Target eucaloric intake from Mifflin-St Jeor, 14 g/1,000 kcal fiber, sodium <2,000 mg/d, avoid KCl salt substitutes on lisinopril, and cap supplemental Vitamin B6 <=12 mg/d.", [], [energyProv, macroProv, dniProv, ulProv], [chunkId]),
                         new ClinicalClaimDto(UuidV7.NewUuidV7(), ClinicalAdviceSection.ClinicianQuestions, ClinicalClaimKind.InterferenceOrSafety, "Monitoring & Evaluation: Recheck serum potassium, creatinine/eGFR, blood pressure, and body weight trend in 8-12 weeks.", [], [dniProv, macroProv], []),
                     ],
-                    ["What does a typical training-day breakfast and dinner look like for you?"],
+                    ["What does a typical breakfast and dinner look like for you?"],
                     SafetyDisclaimers.GetClinicalDisclaimer("en", false));
             }
 

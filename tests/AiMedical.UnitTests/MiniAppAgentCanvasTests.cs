@@ -15,14 +15,12 @@ using AiMedical.Domain.Ingestion;
 using AiMedical.Domain.Jobs;
 using AiMedical.Domain.Ports;
 using AiMedical.Domain.Primitives;
-using AiMedical.Domain.Training;
 using AiMedical.Domain.Ui;
 using AiMedical.Grounding.Security;
 using AiMedical.Harness.Abstractions;
 using AiMedical.Harness.Clinical;
 using AiMedical.Harness.Localization;
 using AiMedical.Harness.Security;
-using AiMedical.Harness.Training;
 using AiMedical.Storage.Ingestion;
 using AiMedical.Storage.Migrations;
 using AiMedical.Storage.Repositories;
@@ -350,33 +348,33 @@ public sealed partial class MiniAppAgentCanvasTests : IDisposable
         CancellationToken ct)
     {
         UiSessionRecord tracker = await CreateTestUiSessionAsync(
-            uiRepo, userId, patientId, UiSurfaceMode.DisplayAndTrack, UiPrimaryKind.WorkoutSessionTracker, TopicPurpose.PersonalTrainer, now, ct: ct)
+            uiRepo, userId, patientId, UiSurfaceMode.DisplayAndTrack, UiPrimaryKind.ChecklistTracker, TopicPurpose.Clinical, now, ct: ct)
             .ConfigureAwait(false);
 
         (WebAppSessionClaimOutcome badNonce, _) = await uiRepo.TryVerifyAndTransitionWebAppSessionAsync(
             userId, patientId, tracker.UiSessionId, MiniAppFragmentCodec.MintSessionNonce(), 777001L,
-            TopicPurpose.PersonalTrainer, UiSessionStatus.Completed, "{\"done\":true}", now.AddSeconds(1), ct).ConfigureAwait(false);
+            TopicPurpose.Clinical, UiSessionStatus.Completed, "{\"done\":true}", now.AddSeconds(1), ct).ConfigureAwait(false);
         Assert.Equal(WebAppSessionClaimOutcome.InvalidNonce, badNonce);
 
         (WebAppSessionClaimOutcome wrongTopic, _) = await uiRepo.TryVerifyAndTransitionWebAppSessionAsync(
             userId, patientId, tracker.UiSessionId, tracker.SessionNonce, 777001L,
-            TopicPurpose.Clinical, UiSessionStatus.Completed, "{\"done\":true}", now.AddSeconds(2), ct).ConfigureAwait(false);
+            TopicPurpose.Diabetologist, UiSessionStatus.Completed, "{\"done\":true}", now.AddSeconds(2), ct).ConfigureAwait(false);
         Assert.Equal(WebAppSessionClaimOutcome.WrongPatientOrCompartment, wrongTopic);
 
         (WebAppSessionClaimOutcome wrongPatient, _) = await uiRepo.TryVerifyAndTransitionWebAppSessionAsync(
             userId, UuidV7.NewUuidV7(now.AddSeconds(2)), tracker.UiSessionId, tracker.SessionNonce, 777001L,
-            TopicPurpose.PersonalTrainer, UiSessionStatus.Completed, "{\"done\":true}", now.AddSeconds(2), ct).ConfigureAwait(false);
+            TopicPurpose.Clinical, UiSessionStatus.Completed, "{\"done\":true}", now.AddSeconds(2), ct).ConfigureAwait(false);
         Assert.Equal(WebAppSessionClaimOutcome.WrongPatientOrCompartment, wrongPatient);
 
         (WebAppSessionClaimOutcome accepted, UiSessionRecord? updated) = await uiRepo.TryVerifyAndTransitionWebAppSessionAsync(
             userId, patientId, tracker.UiSessionId, tracker.SessionNonce, 777001L,
-            TopicPurpose.PersonalTrainer, UiSessionStatus.Completed, "{\"done\":true}", now.AddSeconds(3), ct).ConfigureAwait(false);
+            TopicPurpose.Clinical, UiSessionStatus.Completed, "{\"done\":true}", now.AddSeconds(3), ct).ConfigureAwait(false);
         Assert.Equal(WebAppSessionClaimOutcome.Accepted, accepted);
         Assert.Equal(UiSessionStatus.Completed, updated?.Status);
 
         (WebAppSessionClaimOutcome replay, _) = await uiRepo.TryVerifyAndTransitionWebAppSessionAsync(
             userId, patientId, tracker.UiSessionId, tracker.SessionNonce, 777001L,
-            TopicPurpose.PersonalTrainer, UiSessionStatus.Completed, "{\"done\":true}", now.AddSeconds(4), ct).ConfigureAwait(false);
+            TopicPurpose.Clinical, UiSessionStatus.Completed, "{\"done\":true}", now.AddSeconds(4), ct).ConfigureAwait(false);
         Assert.Equal(WebAppSessionClaimOutcome.ExpiredOrAlreadyResolved, replay);
     }
 
@@ -465,7 +463,7 @@ public sealed partial class MiniAppAgentCanvasTests : IDisposable
     {
         UiSurfaceSpecDto spec = mode == UiSurfaceMode.Collect
             ? IntakeQuestionCatalog.BuildCollectSurface([IntakeQuestionCatalog.SeverityScale], "en", false, DateOnly.FromDateTime(now.UtcDateTime))
-            : new UiSurfaceSpecDto(mode, kind, "Workout", "Finish");
+            : new UiSurfaceSpecDto(mode, kind, "Checklist", "Finish");
 
         return repo.CreateSessionAsync(
             userId,
@@ -473,7 +471,6 @@ public sealed partial class MiniAppAgentCanvasTests : IDisposable
                 UuidV7.NewUuidV7(now.AddMilliseconds(5)),
                 patientId,
                 parentJobId,
-                null,
                 null,
                 777001L,
                 10,

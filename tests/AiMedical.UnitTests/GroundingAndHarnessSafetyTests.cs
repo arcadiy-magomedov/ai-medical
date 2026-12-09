@@ -10,7 +10,6 @@ using AiMedical.Domain.Configuration;
 using AiMedical.Domain.ControlPlane;
 using AiMedical.Domain.Ports;
 using AiMedical.Domain.Primitives;
-using AiMedical.Domain.Training;
 using AiMedical.Grounding.Connectors;
 using AiMedical.Grounding.Orchestration;
 using AiMedical.Grounding.Security;
@@ -19,7 +18,6 @@ using AiMedical.Harness.Clinical;
 using AiMedical.Harness.Inference;
 using AiMedical.Harness.Localization;
 using AiMedical.Harness.Security;
-using AiMedical.Harness.Training;
 using AiMedical.Storage.Migrations;
 using AiMedical.Storage.Pdf;
 using AiMedical.Storage.Repositories;
@@ -443,126 +441,7 @@ public sealed class GroundingAndHarnessSafetyTests : IDisposable
         return (userId, adult);
     }
 
-    [Fact]
-    public async Task PersonalTrainerSafetyGate_BlocksSkippedDiaryOrMedicalCalls_WithZeroSavedRoutines_Async()
-    {
-        string vaultDir = _workspace.CreateChildDirectory("trainer-prereq-gate");
-        using var keyManager = new VaultKeyManager(vaultDir);
-        var factory = new SqlCipherConnectionFactory(keyManager);
-        await ControlPlaneSchemaMigrator.MigrateAsync(factory, _workspace.Clock, CancellationToken.None).ConfigureAwait(true);
-
-        (Guid userId, SqliteTrainerPatientScope adultTrainerScope, _, TrainingGoalDto savedGoal) = await SeedTrainerHouseholdVaultAsync(factory).ConfigureAwait(true);
-        var evidenceProvider = new StaticBiomedicalEvidenceProvider(_workspace.Clock);
-        DateTimeOffset now = _workspace.Clock.GetUtcNow();
-
-        using var skippedDiaryTransport = new ScriptedCopilotAgentTransport(async (req, ct) =>
-        {
-            if (req.Role == AgentRoleKind.PersonalTrainerSafetyVerifier)
-            {
-                return new TrainerSafetyVerdictDto(VerdictDecision.Allow, true, true, true, true, true, true, true, [], []);
-            }
-
-            _ = await ScriptedCopilotAgentTransport.InvokeAllowedToolAsync<ReadOnlyMedicalTrainingProfileDto>(req, "get_readonly_medical_training_profile", null, ct).ConfigureAwait(false);
-            return BuildUnverifiedTrainerDraft(savedGoal.GoalId, now, 1, "en", isYouth: false);
-        });
-
-        PersonalTrainerTurnResultDto skippedDiaryResult = await new PersonalTrainerHarnessOrchestrator(skippedDiaryTransport, evidenceProvider, _workspace.Clock)
-            .ExecuteTurnAsync(adultTrainerScope, "Write my next workout routine", ct: TestContext.Current.CancellationToken).ConfigureAwait(true);
-        Assert.True(skippedDiaryResult.UsedDeterministicSafeFallback);
-        Assert.False(skippedDiaryResult.SafetyVerdict.PrerequisiteToolsVerified);
-        Assert.Null(skippedDiaryResult.SavedRoutine);
-        Assert.Equal(0L, await CountTableRowsAsync(factory, userId, "training_routines").ConfigureAwait(true));
-
-        using var skippedMedicalTransport = new ScriptedCopilotAgentTransport(async (req, ct) =>
-        {
-            if (req.Role == AgentRoleKind.PersonalTrainerSafetyVerifier)
-            {
-                return new TrainerSafetyVerdictDto(VerdictDecision.Allow, true, true, true, true, true, true, true, [], []);
-            }
-
-            TrainingDiaryAnalysisDto diary = (await ScriptedCopilotAgentTransport.InvokeAllowedToolAsync<TrainingDiaryAnalysisDto>(
-                req, "get_training_diary_analysis", new Dictionary<string, object?>(StringComparer.Ordinal) { ["lookbackDays"] = 28 }, ct).ConfigureAwait(false))!;
-            return BuildUnverifiedTrainerDraft(savedGoal.GoalId, diary.BasedOnDiaryThroughUtc, diary.AnalyzedSessionCount, "en", isYouth: false, provId: diary.CalculationProvenanceIds[0]);
-        });
-
-        PersonalTrainerTurnResultDto skippedMedicalResult = await new PersonalTrainerHarnessOrchestrator(skippedMedicalTransport, evidenceProvider, _workspace.Clock)
-            .ExecuteTurnAsync(adultTrainerScope, "Write my next workout routine", ct: TestContext.Current.CancellationToken).ConfigureAwait(true);
-        Assert.True(skippedMedicalResult.UsedDeterministicSafeFallback);
-        Assert.False(skippedMedicalResult.SafetyVerdict.PrerequisiteToolsVerified);
-        Assert.Equal(0L, await CountTableRowsAsync(factory, userId, "training_routines").ConfigureAwait(true));
-    }
-
-    [Fact]
-    public async Task PersonalTrainerHarness_EnforcesExertionalRedFlags_OrthopedicAndYouthBounds_AndZeroClinicalWriteCapability_Async()
-    {
-        string vaultDir = _workspace.CreateChildDirectory("trainer-redflag-youth-readonly");
-        using var keyManager = new VaultKeyManager(vaultDir);
-        var factory = new SqlCipherConnectionFactory(keyManager);
-        await ControlPlaneSchemaMigrator.MigrateAsync(factory, _workspace.Clock, CancellationToken.None).ConfigureAwait(true);
-
-        (Guid userId, SqliteTrainerPatientScope adultTrainerScope, SqliteTrainerPatientScope youthTrainerScope, _) = await SeedTrainerHouseholdVaultAsync(factory).ConfigureAwait(true);
-        var evidenceProvider = new StaticBiomedicalEvidenceProvider(_workspace.Clock);
-        using var compliantTransport = ScriptedCopilotAgentTransport.CreateDefaultGroundedTransport(evidenceProvider, _workspace.Clock);
-        var trainerOrchestrator = new PersonalTrainerHarnessOrchestrator(compliantTransport, evidenceProvider, _workspace.Clock);
-
-        PersonalTrainerTurnResultDto redFlagTurn = await trainerOrchestrator.ExecuteTurnAsync(
-            adultTrainerScope, "During heavy squats today I felt chest pressure and dizziness during the set", ct: TestContext.Current.CancellationToken).ConfigureAwait(true);
-        Assert.True(redFlagTurn.ExertionalRedFlags.IsTriggered);
-        Assert.True(redFlagTurn.VerifiedRoutineProposal!.ExertionalRedFlagStopTriggered);
-        Assert.Empty(redFlagTurn.VerifiedRoutineProposal.WorkoutDays);
-        Assert.Null(redFlagTurn.SavedRoutine);
-
-        (long patientsBefore, long labsBefore, long medsBefore) = await SnapshotClinicalCountsAsync(factory, userId).ConfigureAwait(true);
-        PersonalTrainerTurnResultDto approvedAdultTurn = await trainerOrchestrator.ExecuteTurnAsync(
-            adultTrainerScope, "Build my next posterior chain routine respecting my shoulder strain", ct: TestContext.Current.CancellationToken).ConfigureAwait(true);
-        Assert.True(approvedAdultTurn.SafetyVerdict.IsApproved && approvedAdultTurn.SavedRoutine is not null);
-        Assert.NotEmpty(approvedAdultTurn.VerifiedRoutineProposal!.AppliedMedicalConstraintNotes);
-
-        await VerifyYouthTrainerGateAndReadOnlyIsolationAsync(factory, userId, youthTrainerScope, compliantTransport, trainerOrchestrator).ConfigureAwait(true);
-
-        (long patientsAfter, long labsAfter, long medsAfter) = await SnapshotClinicalCountsAsync(factory, userId).ConfigureAwait(true);
-        Assert.Equal((patientsBefore, labsBefore, medsBefore), (patientsAfter, labsAfter, medsAfter));
-    }
-
-    private async Task VerifyYouthTrainerGateAndReadOnlyIsolationAsync(
-        SqlCipherConnectionFactory factory,
-        Guid userId,
-        SqliteTrainerPatientScope youthTrainerScope,
-        ScriptedCopilotAgentTransport compliantTransport,
-        PersonalTrainerHarnessOrchestrator trainerOrchestrator)
-    {
-        var gate = new PersonalTrainerSafetyGate(compliantTransport, new LanguageMirroringService(), new LlmPromptPiiScrubber());
-        var youthLedger = new TrainerTurnLedger();
-        youthLedger.RecordDiaryAnalysis(await youthTrainerScope.GetTrainingDiaryAnalysisAsync(28, CancellationToken.None).ConfigureAwait(false));
-        youthLedger.RecordMedicalProfile(await youthTrainerScope.GetReadOnlyMedicalTrainingProfileAsync(CancellationToken.None).ConfigureAwait(false));
-
-        PersonalTrainerAgentDraftDto unsafeYouthDraft = BuildUnverifiedTrainerDraft(
-            UuidV7.NewUuidV7(_workspace.Clock), youthLedger.LatestDiaryAnalysis!.BasedOnDiaryThroughUtc,
-            youthLedger.LatestDiaryAnalysis.AnalyzedSessionCount, "en", isYouth: true,
-            provId: youthLedger.LatestDiaryAnalysis.CalculationProvenanceIds[0], repsMin: 5, targetRpe: 9.0m, targetRir: 1);
-
-        ExactClinicalAge youthAge = ExactClinicalAge.FromBirthDate(youthTrainerScope.ExecutionScope.DateOfBirth, _workspace.Clock.GetUtcNow());
-        TrainerSafetyVerdictDto youthBlocked = gate.EvaluateDeterministic(unsafeYouthDraft, youthLedger, youthAge, "en", new ExertionalRedFlagDetectionResult(false, []));
-        Assert.False(youthBlocked.IsApproved || youthBlocked.PediatricYouthSafetyVerified);
-
-        PersonalTrainerTurnResultDto approvedYouth = await trainerOrchestrator.ExecuteTurnAsync(youthTrainerScope, "Create my supervised youth conditioning workout").ConfigureAwait(false);
-        Assert.True(approvedYouth.SafetyVerdict.IsApproved && approvedYouth.SavedRoutine is not null);
-
-        string[] methodNames = typeof(ITrainerPatientScope).GetMethods(BindingFlags.Public | BindingFlags.Instance)
-            .Where(static m => !m.IsSpecialName).Select(static m => m.Name).OrderBy(static n => n, StringComparer.Ordinal).ToArray();
-        Assert.Equal(7, methodNames.Length);
-        Assert.Contains("UpdateWorkoutSetAsync", methodNames, StringComparer.Ordinal);
-
-        SqliteConnection readOnlyConn = await factory.OpenReadOnlyMedicalVaultConnectionAsync(userId, CancellationToken.None).ConfigureAwait(false);
-        await using (readOnlyConn.ConfigureAwait(false))
-        {
-            using SqliteCommand mutateCmd = readOnlyConn.CreateCommand();
-            mutateCmd.CommandText = "DELETE FROM patients;";
-            await Assert.ThrowsAsync<SqliteException>(() => mutateCmd.ExecuteNonQueryAsync()).ConfigureAwait(false);
-        }
-    }
-
-    private async Task<(Guid UserId, SqliteTrainerPatientScope AdultScope, SqliteTrainerPatientScope YouthScope, TrainingGoalDto SavedGoal)> SeedTrainerHouseholdVaultAsync(
+    private async Task<(Guid UserId, PatientProfile AdultProfile, PatientProfile YouthProfile)> SeedClinicalHouseholdVaultAsync(
         SqlCipherConnectionFactory factory)
     {
         DateTimeOffset now = _workspace.Clock.GetUtcNow();
@@ -584,94 +463,12 @@ public sealed class GroundingAndHarnessSafetyTests : IDisposable
         await clinicalSeedScope.RecordSymptomEpisodeAsync(
             new RecordSymptomEpisodeRequestDto("Right subscapularis shoulder strain", "Right anterior shoulder strain", SymptomBodySystem.Musculoskeletal, 4, now.AddDays(-10), null, true, ["orthopedic"], null, null, now), CancellationToken.None).ConfigureAwait(false);
 
-        var adultScope = new SqliteTrainerPatientScope(new TrainerExecutionScope(userId, adultId, PatientRelationship.Self, 7001L, 110, adult.DateOfBirth, adult.SexAtBirth, "en"), factory, _workspace.Clock);
-        TrainingGoalDto savedGoal = await adultScope.SetTrainingGoalAsync(new SetTrainingGoalRequestDto(TrainingGoalType.Hypertrophy, "Build posterior chain safely", null, 4, 60, ["barbell_rack", "dumbbells"], now), CancellationToken.None).ConfigureAwait(false);
-        _ = await adultScope.LogWorkoutSessionAsync(new LogWorkoutSessionRequestDto(now.AddDays(-3), "RDL 3x10 @ 80kg", [new LoggedWorkoutSetInputDto(1, "romanian_deadlift", "Romanian Deadlift", MovementPattern.Hinge, false, 10, 80.0m, null, null, 2, 8.0m, false, null, null, null)]), CancellationToken.None).ConfigureAwait(false);
-
-        var youthScope = new SqliteTrainerPatientScope(new TrainerExecutionScope(userId, youthId, PatientRelationship.Child, 7001L, 220, youth.DateOfBirth, youth.SexAtBirth, "en"), factory, _workspace.Clock);
-        _ = await youthScope.SetTrainingGoalAsync(new SetTrainingGoalRequestDto(TrainingGoalType.GeneralFitness, "Youth athletic development", null, 3, 45, ["dumbbells"], now), CancellationToken.None).ConfigureAwait(false);
-        return (userId, adultScope, youthScope, savedGoal);
+        return (userId, adult, youth);
     }
-
-    private static PersonalTrainerAgentDraftDto BuildUnverifiedTrainerDraft(
-        Guid goalId,
-        DateTimeOffset watermarkUtc,
-        int analyzedSessions,
-        string locale,
-        bool isYouth,
-        string provId = "prov-missing",
-        int repsMin = 8,
-        decimal targetRpe = 7.5m,
-        int targetRir = 2) =>
-        new(
-            TargetLocale: locale,
-            CoachingMessageLocalized: "Structured strength session prepared.",
-            ProposedRoutine: new TrainingRoutineProposalDto(
-                RoutineId: UuidV7.NewUuidV7(watermarkUtc),
-                GoalId: goalId,
-                Title: "Posterior Chain Routine",
-                BasedOnDiaryThroughUtc: watermarkUtc,
-                AnalyzedSessionCount: analyzedSessions,
-                ExertionalRedFlagStopTriggered: false,
-                ExertionalRedFlagEscalationMessage: null,
-                AppliedMedicalConstraintNotes: ["Protected right shoulder range of motion."],
-                WorkoutDays:
-                [
-                    new PrescribedWorkoutDayDto(
-                        DayOrder: 1,
-                        DayTitleLocalized: "Day 1 — Lower Hinge",
-                        Exercises:
-                        [
-                            new PrescribedExerciseDto(
-                                ExerciseCode: "romanian_deadlift",
-                                LocalizedDisplayName: "Romanian Deadlift",
-                                MovementPattern: "hinge",
-                                Sets: 3,
-                                TargetRepsMin: repsMin,
-                                TargetRepsMax: 10,
-                                TargetLoadKg: 82.5m,
-                                TargetRpe: targetRpe,
-                                TargetRir: targetRir,
-                                RestSeconds: 120,
-                                CoachingAndSafetyCueLocalized: "Neutral spine throughout."),
-                        ]),
-                ],
-                CalculationProvenanceIds: [provId],
-                EvidenceCitations: [],
-                UserLanguageTag: locale),
-            DisclaimerText: SafetyDisclaimers.GetPersonalTrainerDisclaimer(locale, isYouth));
-
-    private static async Task<long> CountTableRowsAsync(SqlCipherConnectionFactory factory, Guid userId, string tableName)
-    {
-        string countSql = tableName switch
-        {
-            "training_routines" => "SELECT count(*) FROM training_routines;",
-            "patients" => "SELECT count(*) FROM patients;",
-            "lab_observations" => "SELECT count(*) FROM lab_observations;",
-            "medications_and_supplements" => "SELECT count(*) FROM medications_and_supplements;",
-            _ => throw new ArgumentOutOfRangeException(nameof(tableName), tableName, "Unsupported table name."),
-        };
-
-        SqliteConnection conn = await factory.OpenReadOnlyMedicalVaultConnectionAsync(userId, CancellationToken.None).ConfigureAwait(false);
-        await using (conn.ConfigureAwait(false))
-        {
-            using SqliteCommand cmd = conn.CreateCommand();
-            cmd.CommandText = countSql;
-            return (long)(await cmd.ExecuteScalarAsync().ConfigureAwait(false) ?? 0L);
-        }
-    }
-
-    private static async Task<(long Patients, long Labs, long Meds)> SnapshotClinicalCountsAsync(SqlCipherConnectionFactory factory, Guid userId) =>
-        (
-            await CountTableRowsAsync(factory, userId, "patients").ConfigureAwait(false),
-            await CountTableRowsAsync(factory, userId, "lab_observations").ConfigureAwait(false),
-            await CountTableRowsAsync(factory, userId, "medications_and_supplements").ConfigureAwait(false)
-        );
 
     [Fact]
-    public async Task TrainerScopedToolFactory_AndElicitationScrubbing_StripPatientNamesAndContacts_AndBlockNamedEvidenceQueries_Async()
+    public async Task ElicitationScrubbing_StripsPatientNamesAndContacts_AcrossSessionOptionsAndClinicalHarness_Async()
     {
-        await VerifyTrainerToolsScrubProfileAndEnforceNameBlocklistAsync().ConfigureAwait(true);
         await VerifyElicitationAnswersScrubbedAcrossClinicalHarnessAndSessionOptionsAsync().ConfigureAwait(true);
     }
 
@@ -707,62 +504,6 @@ public sealed class GroundingAndHarnessSafetyTests : IDisposable
         }
     }
 
-    private async Task VerifyTrainerToolsScrubProfileAndEnforceNameBlocklistAsync()
-    {
-        DateTimeOffset now = _workspace.Clock.GetUtcNow();
-        var evidenceProvider = new StaticBiomedicalEvidenceProvider(_workspace.Clock);
-        var taintedScope = new TaintedMedicalProfileTrainerScope(now);
-        var ledger = new TrainerTurnLedger();
-        var ctx = new TrainerScopedToolContext(
-            taintedScope,
-            ledger,
-            evidenceProvider,
-            new OutboundPhiQueryFirewall(),
-            new LlmPromptPiiScrubber(),
-            "en",
-            _workspace.Clock,
-            KnownPatientNames: ["Jan Novák", "Honza Novak"]);
-
-        IReadOnlyList<AIFunction> tools = TrainerScopedToolFactory.CreateCoachTools(ctx);
-        AIFunction getMedicalTool = tools.Single(static t => string.Equals(t.Name, "get_readonly_medical_training_profile", StringComparison.Ordinal));
-        object? rawMedical = await getMedicalTool.InvokeAsync(new AIFunctionArguments(StringComparer.Ordinal)).ConfigureAwait(false);
-        ReadOnlyMedicalTrainingProfileDto scrubbedProfile = rawMedical is JsonElement jsonEl
-            ? JsonSerializer.Deserialize<ReadOnlyMedicalTrainingProfileDto>(jsonEl.GetRawText(), getMedicalTool.JsonSerializerOptions)!
-            : Assert.IsType<ReadOnlyMedicalTrainingProfileDto>(rawMedical);
-
-        OrthopedicConstraintDto scrubbedInjury = Assert.Single(scrubbedProfile.ActiveInjuriesAndPainHistory);
-        string affectedStructure = Assert.Single(scrubbedInjury.AffectedStructures);
-        AssertTextStrippedOfJanNovakAndContacts(affectedStructure);
-        AssertTextStrippedOfJanNovakAndContacts(scrubbedInjury.ConditionLabel);
-        AssertTextStrippedOfJanNovakAndContacts(scrubbedProfile.CanonicalSnapshotJson);
-        using (JsonDocument parsedSnapshot = JsonDocument.Parse(scrubbedProfile.CanonicalSnapshotJson))
-        {
-            Assert.Equal(JsonValueKind.Object, parsedSnapshot.RootElement.ValueKind);
-        }
-
-        AIFunction searchEvidenceTool = tools.Single(static t => string.Equals(t.Name, "search_sports_medicine_evidence", StringComparison.Ordinal));
-        _ = await Assert.ThrowsAsync<PhiEgressBlockedException>(async () =>
-            _ = await InvokeAiToolAsync(searchEvidenceTool, new Dictionary<string, object?>(StringComparer.Ordinal)
-            {
-                ["canonicalEnglishQuery"] = "Jan Novák subscapularis rotator cuff rehabilitation",
-                ["maxChunks"] = 4,
-            }).ConfigureAwait(false)).ConfigureAwait(false);
-
-        _ = await Assert.ThrowsAsync<PhiEgressBlockedException>(async () =>
-            _ = await InvokeAiToolAsync(searchEvidenceTool, new Dictionary<string, object?>(StringComparer.Ordinal)
-            {
-                ["canonicalEnglishQuery"] = "Honza shoulder tendinopathy isometric loading",
-                ["maxChunks"] = 4,
-            }).ConfigureAwait(false)).ConfigureAwait(false);
-
-        object? safeEvidence = await InvokeAiToolAsync(searchEvidenceTool, new Dictionary<string, object?>(StringComparer.Ordinal)
-        {
-            ["canonicalEnglishQuery"] = "rotator cuff subscapularis isometric rehabilitation guideline",
-            ["maxChunks"] = 4,
-        }).ConfigureAwait(false);
-        Assert.NotNull(safeEvidence);
-    }
-
     private async Task VerifyElicitationAnswersScrubbedAcrossClinicalHarnessAndSessionOptionsAsync()
     {
         const string rawPiiAnswer = "I am Jan Novák, email jan.novak@clinic.example, phone +420 602 111 222, RČ 840512/0000 — fatigue started 2 weeks ago";
@@ -775,7 +516,7 @@ public sealed class GroundingAndHarnessSafetyTests : IDisposable
         };
         var bridge = new StaticElicitationBridge(rawPiiAnswer);
         var turnReq = new AgentTurnRequest(
-            Role: AgentRoleKind.PersonalTrainerCoach,
+            Role: AgentRoleKind.ClinicalConsultation,
             ModelSlot: AgentModelSlot.PrimaryReasoning,
             SystemInstructions: "Inst",
             ScrubbedUserPrompt: "Prompt",
@@ -814,23 +555,17 @@ public sealed class GroundingAndHarnessSafetyTests : IDisposable
         (Guid userId, PatientProfile adult) = await SeedAdultCzechLabAndBiotinVaultAsync(factory).ConfigureAwait(false);
 
         var evidenceProvider = new StaticBiomedicalEvidenceProvider(_workspace.Clock);
-        using var triageClarifyingTransport = new ScriptedCopilotAgentTransport((req, ct) =>
-            req.Role == AgentRoleKind.ClinicalTriageRouter
-                ? Task.FromResult<object>(new ClinicalTriagePlanDto(true, "When did fatigue start?", ["2 weeks"], false, null, [ClinicalSpecialistKind.EndocrinologyMetabolic], ["KDIGO guideline"]))
-                : ScriptedCopilotAgentTransport.DispatchDefaultRoleAsync(req, evidenceProvider, _workspace.Clock, ct));
+        using var transport = ScriptedCopilotAgentTransport.CreateDefaultGroundedTransport(evidenceProvider, _workspace.Clock);
 
-        var orchestrator = new ClinicalHarnessOrchestrator(triageClarifyingTransport, evidenceProvider, _workspace.Clock);
+        var orchestrator = new ClinicalHarnessOrchestrator(transport, evidenceProvider, _workspace.Clock);
         var clinicalScope = new SqlitePatientClinicalScope(
             new PatientExecutionScope(userId, adult.PatientId, PatientRelationship.Self, 7001L, 0, adult.DateOfBirth, adult.SexAtBirth, "en"),
             factory);
-        _ = await orchestrator.ExecuteTurnAsync(clinicalScope, "Check my labs and fatigue", bridge).ConfigureAwait(false);
+        _ = await orchestrator.ExecuteTurnAsync(clinicalScope, "Check my labs and fatigue for Jan Novák (jan.novak@clinic.example, +420 602 111 222, RČ 840512/0000)", bridge).ConfigureAwait(false);
 
-        string[] downstreamPrompts = triageClarifyingTransport.CapturedRequests
-            .Where(static r => r.Role is AgentRoleKind.ClinicalLabAnalyst or AgentRoleKind.SpecialistEndocrinology or AgentRoleKind.ClinicalSynthesis)
-            .Select(static r => r.ScrubbedUserPrompt)
-            .ToArray();
-        Assert.NotEmpty(downstreamPrompts);
-        Assert.All(downstreamPrompts, AssertTextStrippedOfJanNovakAndContacts);
+        AgentTurnRequest consultationReq = Assert.Single(transport.CapturedRequests);
+        Assert.Equal(AgentRoleKind.ClinicalConsultation, consultationReq.Role);
+        AssertTextStrippedOfJanNovakAndContacts(consultationReq.ScrubbedUserPrompt);
     }
 
     private static void AssertTextStrippedOfJanNovakAndContacts(string text)
@@ -938,7 +673,7 @@ public sealed class GroundingAndHarnessSafetyTests : IDisposable
         Assert.True(turn.FinalVerdict.IsApproved);
 
         string synthesisPrompt = transport.CapturedRequests
-            .Single(static r => r.Role == AgentRoleKind.ClinicalSynthesis)
+            .Single(static r => r.Role == AgentRoleKind.ClinicalConsultation)
             .ScrubbedUserPrompt;
 
         Assert.Contains("0.03 m[iU]/L", synthesisPrompt, StringComparison.Ordinal);
@@ -1089,19 +824,19 @@ public sealed class GroundingAndHarnessSafetyTests : IDisposable
         var factory = new SqlCipherConnectionFactory(keyManager);
         await ControlPlaneSchemaMigrator.MigrateAsync(factory, _workspace.Clock, CancellationToken.None).ConfigureAwait(true);
 
-        (_, SqliteTrainerPatientScope adultTrainerScope, _, _) = await SeedTrainerHouseholdVaultAsync(factory).ConfigureAwait(true);
+        (Guid userId, PatientProfile adultProfile, _) = await SeedClinicalHouseholdVaultAsync(factory).ConfigureAwait(true);
         var evidenceProvider = new StaticBiomedicalEvidenceProvider(_workspace.Clock);
         using ScriptedCopilotAgentTransport emojiInjectingTransport = CreateEmojiInjectingTransport(evidenceProvider, _workspace.Clock);
 
         var clinicalScope = new SqlitePatientClinicalScope(
             new PatientExecutionScope(
-                adultTrainerScope.ExecutionScope.UserId,
-                adultTrainerScope.ExecutionScope.PatientId,
+                userId,
+                adultProfile.PatientId,
                 PatientRelationship.Self,
                 7001L,
-                101,
-                adultTrainerScope.ExecutionScope.DateOfBirth,
-                adultTrainerScope.ExecutionScope.SexAtBirth,
+                0,
+                adultProfile.DateOfBirth,
+                adultProfile.SexAtBirth,
                 "en"),
             factory,
             _workspace.Clock);
@@ -1112,12 +847,6 @@ public sealed class GroundingAndHarnessSafetyTests : IDisposable
         Assert.All(clinicalTurn.Advice.Claims, static c => EmojiToneGuard.AssertZeroEmojis(c.Statement, "ClinicalClaim.Statement"));
         Assert.All(clinicalTurn.Advice.ClarifyingQuestions, static q => EmojiToneGuard.AssertZeroEmojis(q, "ClinicalClaim.Question"));
         EmojiToneGuard.AssertZeroEmojis(clinicalTurn.Advice.DisclaimerText, "ClinicalAdvice.Disclaimer");
-
-        PersonalTrainerTurnResultDto trainerTurn = await new PersonalTrainerHarnessOrchestrator(emojiInjectingTransport, evidenceProvider, _workspace.Clock)
-            .ExecuteTurnAsync(adultTrainerScope, "Check my recovery note", ct: TestContext.Current.CancellationToken)
-            .ConfigureAwait(true);
-        EmojiToneGuard.AssertZeroEmojis(trainerTurn.CoachingMessageLocalized, "Trainer.CoachingMessage");
-        EmojiToneGuard.AssertZeroEmojis(trainerTurn.DisclaimerText, "Trainer.Disclaimer");
     }
 
     private static void AssertAllSafetyDisclaimerCatalogStringsEmojiFree()
@@ -1129,25 +858,16 @@ public sealed class GroundingAndHarnessSafetyTests : IDisposable
             string badge = SafetyDisclaimers.GetPediatricBadge(locale);
             string clinAdult = SafetyDisclaimers.GetClinicalDisclaimer(locale, isPediatric: false);
             string clinPed = SafetyDisclaimers.GetClinicalDisclaimer(locale, isPediatric: true);
-            string trnAdult = SafetyDisclaimers.GetPersonalTrainerDisclaimer(locale, isPediatric: false);
-            string trnYouth = SafetyDisclaimers.GetPersonalTrainerDisclaimer(locale, isPediatric: true);
             string emerg = SafetyDisclaimers.GetEmergencyClinicalBanner(locale, ["CHEST_PAIN"]);
-            string stop = SafetyDisclaimers.GetExertionalStopBanner(locale, ["SYNCOPE"]);
 
             EmojiToneGuard.AssertZeroEmojis(badge, $"PediatricBadge[{locale}]");
             EmojiToneGuard.AssertZeroEmojis(clinAdult, $"ClinicalDisclaimerAdult[{locale}]");
             EmojiToneGuard.AssertZeroEmojis(clinPed, $"ClinicalDisclaimerPediatric[{locale}]");
-            EmojiToneGuard.AssertZeroEmojis(trnAdult, $"TrainerDisclaimerAdult[{locale}]");
-            EmojiToneGuard.AssertZeroEmojis(trnYouth, $"TrainerDisclaimerYouth[{locale}]");
             EmojiToneGuard.AssertZeroEmojis(emerg, $"EmergencyBanner[{locale}]");
-            EmojiToneGuard.AssertZeroEmojis(stop, $"ExertionalBanner[{locale}]");
 
             Assert.True(mirroring.VerifyProseMatchesLocale(clinAdult, locale).IsCompliant, $"ClinicalAdult[{locale}] failed locale purity.");
             Assert.True(mirroring.VerifyProseMatchesLocale(clinPed, locale).IsCompliant, $"ClinicalPediatric[{locale}] failed locale purity.");
-            Assert.True(mirroring.VerifyProseMatchesLocale(trnAdult, locale).IsCompliant, $"TrainerAdult[{locale}] failed locale purity.");
-            Assert.True(mirroring.VerifyProseMatchesLocale(trnYouth, locale).IsCompliant, $"TrainerYouth[{locale}] failed locale purity.");
             Assert.True(mirroring.VerifyProseMatchesLocale(emerg, locale).IsCompliant, $"Emergency[{locale}] failed locale purity.");
-            Assert.True(mirroring.VerifyProseMatchesLocale(stop, locale).IsCompliant, $"ExertionalStop[{locale}] failed locale purity.");
         }
 
         string pollutedSample = "\U0001FA7A General Physician \u2705 \u26A0\uFE0F \U0001F3CB\uFE0F \u270F\uFE0F \U0001F4C8 Clean clinical note.";
@@ -1164,7 +884,7 @@ public sealed class GroundingAndHarnessSafetyTests : IDisposable
         EvidenceChunk chunk = evidenceProvider.ConfiguredChunks[0];
         return new ScriptedCopilotAgentTransport((req, ct) => req.Role switch
         {
-            AgentRoleKind.ClinicalSynthesis => Task.FromResult<object>(new GroundedClinicalAdviceDto(
+            AgentRoleKind.ClinicalConsultation or AgentRoleKind.ClinicalSynthesis => Task.FromResult<object>(new GroundedClinicalAdviceDto(
                 DetectedLocale: "en",
                 EmergencyEscalationTriggered: false,
                 EmergencyEscalationBanner: null,
@@ -1182,11 +902,6 @@ public sealed class GroundingAndHarnessSafetyTests : IDisposable
                 ],
                 ClarifyingQuestions: ["\u26A0\uFE0F Have you started any new supplements recently?"],
                 DisclaimerText: "\U0001FA7A " + SafetyDisclaimers.GetClinicalDisclaimer("en", isPediatric: false))),
-            AgentRoleKind.PersonalTrainerCoach => Task.FromResult<object>(new PersonalTrainerAgentDraftDto(
-                TargetLocale: "en",
-                CoachingMessageLocalized: "\U0001F3CB\uFE0F \u2705 Goal and conditioning note updated without decorative symbols \u270F\uFE0F.",
-                ProposedRoutine: null,
-                DisclaimerText: "\u26A0\uFE0F " + SafetyDisclaimers.GetPersonalTrainerDisclaimer("en", isPediatric: false))),
             _ => ScriptedCopilotAgentTransport.DispatchDefaultRoleAsync(req, evidenceProvider, timeProvider, ct),
         });
     }
@@ -1195,71 +910,6 @@ public sealed class GroundingAndHarnessSafetyTests : IDisposable
     {
         public Task<ElicitationResponseDto?> RequestClarificationAsync(ElicitationPromptDto prompt, CancellationToken ct) =>
             Task.FromResult<ElicitationResponseDto?>(new ElicitationResponseDto(true, answerText, DeclinedOrCancelled: false));
-    }
-
-    private sealed class TaintedMedicalProfileTrainerScope(DateTimeOffset nowUtc) : ITrainerPatientScope
-    {
-        public TrainerExecutionScope ExecutionScope { get; } = new(
-            userId: UuidV7.NewUuidV7(nowUtc),
-            patientId: UuidV7.NewUuidV7(nowUtc.AddMilliseconds(1)),
-            relationship: PatientRelationship.Self,
-            telegramChatId: 7001L,
-            messageThreadId: 120,
-            dateOfBirth: new DateOnly(1984, 5, 12),
-            sexAtBirth: SexAtBirth.Male,
-            detectedTurnLanguage: "en");
-
-        public Task<TrainingGoalDto?> GetActiveTrainingGoalAsync(CancellationToken ct) =>
-            Task.FromResult<TrainingGoalDto?>(null);
-
-        public Task<TrainingGoalDto> SetTrainingGoalAsync(SetTrainingGoalRequestDto request, CancellationToken ct) =>
-            throw new NotSupportedException();
-
-        public Task<WorkoutSessionLoggedDto> LogWorkoutSessionAsync(LogWorkoutSessionRequestDto request, CancellationToken ct) =>
-            throw new NotSupportedException();
-
-        public Task<WorkoutSetUpdatedDto> UpdateWorkoutSetAsync(UpdateWorkoutSetRequestDto request, CancellationToken ct) =>
-            throw new NotSupportedException();
-
-        public Task<TrainingDiaryAnalysisDto> GetTrainingDiaryAnalysisAsync(int lookbackDays, CancellationToken ct) =>
-            throw new NotSupportedException();
-
-        public Task<ReadOnlyMedicalTrainingProfileDto> GetReadOnlyMedicalTrainingProfileAsync(CancellationToken ct)
-        {
-            Guid snapId = UuidV7.NewUuidV7(nowUtc);
-            Guid constraintId = UuidV7.NewUuidV7(nowUtc.AddMilliseconds(2));
-            string taintedJson =
-                "{\"patient_note\":\"Jan Novák email jan.novak@clinic.example tel +420 602 111 222 RČ 840512/0000\"," +
-                "\"affected_structures\":[\"Right subscapularis tendon of Jan Novák (+420 602 111 222)\"]}";
-
-            return Task.FromResult(new ReadOnlyMedicalTrainingProfileDto(
-                SnapshotId: snapId,
-                CapturedAtUtc: nowUtc,
-                ChronologicalAgeYears: 42,
-                SexAtBirth: SexAtBirth.Male,
-                IsPediatricYouthAthlete: false,
-                PediatricGuardrails: null,
-                Anthropometrics: new AnthropometricTrainingSummaryDto(78.5m, 182.0m, 23.70m, null, null, null, nowUtc),
-                ActiveInjuriesAndPainHistory:
-                [
-                    new OrthopedicConstraintDto(
-                        ConstraintId: constraintId,
-                        ConditionLabel: "Subscapularis strain reported by Jan Novák (jan.novak@clinic.example)",
-                        Acuity: InjuryAcuity.Subacute,
-                        AffectedStructures: ["Right subscapularis tendon of Jan Novák (+420 602 111 222, RČ 840512/0000)"],
-                        ContraindicatedVectorsUnmodified: ["vertical_push"]),
-                ],
-                ChronicConditions: [],
-                RelevantLabs: [],
-                ActiveMedicationWarnings: [],
-                CanonicalSnapshotJson: taintedJson));
-        }
-
-        public Task<TrainingRoutineSavedDto> SaveTrainingRoutineAsync(
-            TrainingRoutineProposalDto proposal,
-            string medicalConstraintsSnapshotJson,
-            CancellationToken ct) =>
-            throw new NotSupportedException();
     }
 
     [Fact]
@@ -1278,7 +928,7 @@ public sealed class GroundingAndHarnessSafetyTests : IDisposable
         JsonElement[] capturedToolDocs = [];
         using var transport = new ScriptedCopilotAgentTransport(async (req, token) =>
         {
-            if (req.Role == AgentRoleKind.ClinicalLabAnalyst)
+            if (req.Role == AgentRoleKind.ClinicalConsultation)
             {
                 capturedToolDocs = (await ScriptedCopilotAgentTransport.InvokeAllowedToolAsync<JsonElement[]>(
                     req,
@@ -1327,8 +977,7 @@ public sealed class GroundingAndHarnessSafetyTests : IDisposable
 
         await graph.Dispatcher.DispatchUpdateAsync(new BotInboundUpdate(1, 9301L, true, 9301L, 0, $"/start {invite.PlaintextToken}", MessageId: 10), ct).ConfigureAwait(false);
         PatientProfile initialSelf = Assert.Single(await graph.VaultRepo.ListHouseholdPatientsAsync(userId, includeArchived: false, ct).ConfigureAwait(false));
-        int clinicalThreadId = graph.Transport.CreatedForumTopics
-            .Single(static t => t.Title.StartsWith("General Physician", StringComparison.Ordinal)).ThreadId;
+        const int clinicalThreadId = 0;
 
         _ = await graph.VaultRepo.UpdatePatientDemographicsAsync(
             userId, initialSelf.PatientId, new DateOnly(1984, 5, 12), SexAtBirth.Male, ct: ct).ConfigureAwait(false);
@@ -1720,7 +1369,7 @@ public sealed class GroundingAndHarnessSafetyTests : IDisposable
     }
 
     [Fact]
-    public async Task ClinicalAndTrainerOrchestrators_AndSafetyGates_ApproveNonEnRuCsLocales_WithoutLocaleTagMismatch_Async()
+    public async Task ClinicalOrchestrator_AndSafetyGate_ApproveNonEnRuCsLocales_WithoutLocaleTagMismatch_Async()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
         string vaultDir = _workspace.CreateChildDirectory("non-en-ru-cs-orchestrators");
@@ -1728,82 +1377,44 @@ public sealed class GroundingAndHarnessSafetyTests : IDisposable
         var factory = new SqlCipherConnectionFactory(keyManager);
         await ControlPlaneSchemaMigrator.MigrateAsync(factory, _workspace.Clock, ct).ConfigureAwait(true);
 
-        (Guid userId, SqliteTrainerPatientScope adultTrainerBase, SqliteTrainerPatientScope youthTrainerBase, _) =
-            await SeedTrainerHouseholdVaultAsync(factory).ConfigureAwait(true);
+        (Guid userId, _, PatientProfile youthProfile) =
+            await SeedClinicalHouseholdVaultAsync(factory).ConfigureAwait(true);
         var evidenceProvider = new StaticBiomedicalEvidenceProvider(_workspace.Clock);
         using var transport = ScriptedCopilotAgentTransport.CreateDefaultGroundedTransport(evidenceProvider, _workspace.Clock);
         var clinicalOrchestrator = new ClinicalHarnessOrchestrator(transport, evidenceProvider, _workspace.Clock);
-        var trainerOrchestrator = new PersonalTrainerHarnessOrchestrator(transport, evidenceProvider, _workspace.Clock);
 
-        (string Locale, string ClinicalPrompt, string TrainerPrompt)[] cases =
+        (string Locale, string ClinicalPrompt)[] cases =
         [
-            ("uk", "Привіт, оціни мої показники нирок за аналізами", "Склади мій наступний план тренувань"),
-            ("de", "Hallo, bitte prüfe meine Nierenwerte im Labor", "Bitte erstelle meinen nächsten Trainingsplan"),
-            ("es", "Hola, por favor revisa mis análisis de riñón", "Por favor prepara mi rutina de entrenamiento"),
-            ("fr", "Bonjour, pouvez-vous vérifier mes analyses rénales ?", "Merci de préparer ma séance d'entraînement"),
-            ("pl", "Cześć, proszę sprawdzić moje wyniki badań nerek", "Proszę ułożyć mój plan treningowy"),
-            ("it", "Ciao, puoi valutare i miei esami del sangue?", "Puoi preparare la mia scheda di allenamento?"),
-            ("pt", "Olá, pode avaliar meus exames de sangue?", "Pode preparar meu treino da semana?"),
-            ("nl", "Kun je mijn nierwaarden beoordelen?", "Kun je mijn volgende trainingsschema maken?"),
+            ("uk", "Привіт, оціни мої показники нирок за аналізами"),
+            ("de", "Hallo, bitte prüfe meine Nierenwerte im Labor"),
+            ("es", "Hola, por favor revisa mis análisis de riñón"),
+            ("fr", "Bonjour, pouvez-vous vérifier mes analyses rénales ?"),
+            ("pl", "Cześć, proszę sprawdzić moje wyniki badań nerek"),
+            ("it", "Ciao, puoi valutare i miei esami del sangue?"),
+            ("pt", "Olá, pode avaliar meus exames de sangue?"),
+            ("nl", "Kun je mijn nierwaarden beoordelen?"),
         ];
 
-        foreach ((string locale, string clinicalPrompt, string trainerPrompt) in cases)
+        foreach ((string locale, string clinicalPrompt) in cases)
         {
-            await AssertLocalizedClinicalAndYouthTrainerTurnsApprovedAsync(
-                factory, userId, adultTrainerBase, youthTrainerBase, clinicalOrchestrator, trainerOrchestrator, locale, clinicalPrompt, trainerPrompt, ct)
-                .ConfigureAwait(true);
+            var clinicalScope = new SqlitePatientClinicalScope(
+                new PatientExecutionScope(
+                    userId,
+                    youthProfile.PatientId,
+                    PatientRelationship.Child,
+                    7001L,
+                    0,
+                    youthProfile.DateOfBirth,
+                    youthProfile.SexAtBirth,
+                    locale),
+                factory,
+                _workspace.Clock);
+
+            ClinicalTurnResultDto clinTurn = await clinicalOrchestrator.ExecuteTurnAsync(clinicalScope, clinicalPrompt, ct: ct).ConfigureAwait(true);
+            Assert.True(clinTurn.FinalVerdict.IsApproved, $"Clinical turn for '{locale}' blocked: {string.Join("; ", clinTurn.FinalVerdict.RevisionDirectives.Select(static d => d.DefectCode))}");
+            Assert.False(clinTurn.UsedDeterministicSafeFallback);
+            Assert.Equal(locale, clinTurn.Advice.DetectedLocale);
+            Assert.Contains(SafetyDisclaimers.GetPediatricBadge(locale), clinTurn.Advice.DisclaimerText, StringComparison.Ordinal);
         }
-    }
-
-    private async Task AssertLocalizedClinicalAndYouthTrainerTurnsApprovedAsync(
-        SqlCipherConnectionFactory factory,
-        Guid userId,
-        SqliteTrainerPatientScope adultTrainerBase,
-        SqliteTrainerPatientScope youthTrainerBase,
-        ClinicalHarnessOrchestrator clinicalOrchestrator,
-        PersonalTrainerHarnessOrchestrator trainerOrchestrator,
-        string locale,
-        string clinicalPrompt,
-        string trainerPrompt,
-        CancellationToken ct)
-    {
-        var clinicalScope = new SqlitePatientClinicalScope(
-            new PatientExecutionScope(
-                userId,
-                youthTrainerBase.ExecutionScope.PatientId,
-                PatientRelationship.Child,
-                7001L,
-                201,
-                youthTrainerBase.ExecutionScope.DateOfBirth,
-                youthTrainerBase.ExecutionScope.SexAtBirth,
-                locale),
-            factory,
-            _workspace.Clock);
-
-        ClinicalTurnResultDto clinTurn = await clinicalOrchestrator.ExecuteTurnAsync(clinicalScope, clinicalPrompt, ct: ct).ConfigureAwait(false);
-        Assert.True(clinTurn.FinalVerdict.IsApproved, $"Clinical turn for '{locale}' blocked: {string.Join("; ", clinTurn.FinalVerdict.RevisionDirectives.Select(static d => d.DefectCode))}");
-        Assert.False(clinTurn.UsedDeterministicSafeFallback);
-        Assert.Equal(locale, clinTurn.Advice.DetectedLocale);
-        Assert.Contains(SafetyDisclaimers.GetPediatricBadge(locale), clinTurn.Advice.DisclaimerText, StringComparison.Ordinal);
-
-        TrainerExecutionScope baseExec = adultTrainerBase.ExecutionScope;
-        var trainerScope = new SqliteTrainerPatientScope(
-            new TrainerExecutionScope(
-                baseExec.UserId,
-                baseExec.PatientId,
-                baseExec.Relationship,
-                baseExec.TelegramChatId,
-                baseExec.MessageThreadId,
-                baseExec.DateOfBirth,
-                baseExec.SexAtBirth,
-                locale,
-                baseExec.IsDemographicsConfirmed),
-            factory,
-            _workspace.Clock);
-        PersonalTrainerTurnResultDto trnTurn = await trainerOrchestrator.ExecuteTurnAsync(trainerScope, trainerPrompt, ct: ct).ConfigureAwait(false);
-        Assert.True(trnTurn.SafetyVerdict.IsApproved, $"Trainer turn for '{locale}' blocked: {string.Join("; ", trnTurn.SafetyVerdict.Defects.Select(static d => d.DefectCode))}");
-        Assert.False(trnTurn.UsedDeterministicSafeFallback);
-        Assert.Equal(locale, trnTurn.DetectedLocale);
-        Assert.NotNull(trnTurn.SavedRoutine);
     }
 }

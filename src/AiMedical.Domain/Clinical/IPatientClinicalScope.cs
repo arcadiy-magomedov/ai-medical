@@ -170,7 +170,7 @@ public interface IPatientClinicalScope
     Task<CopilotSessionBinding?> GetActiveCopilotSessionAsync(CancellationToken ct);
 
     /// <summary>
-    /// Retrieves the active purpose-isolated <see cref="CopilotSessionBinding"/> (<c>clinical</c>, <c>nutritionist</c>, <c>diabetologist</c>, or <c>personal_trainer</c>) for the bound patient (<c>SPEC-14</c>).
+    /// Retrieves the active purpose-isolated <see cref="CopilotSessionBinding"/> (<c>clinical</c>, <c>nutritionist</c>, or <c>diabetologist</c>) for the bound patient (<c>SPEC-14</c>).
     /// </summary>
     /// <param name="sessionPurpose">Target specialist session purpose.</param>
     /// <param name="ct">Cancellation token.</param>
@@ -228,19 +228,6 @@ public interface IPatientClinicalScope
                 LastTurnAtUtc: timestampUtc,
                 RotatedAtUtc: null,
                 ClosedAtUtc: null));
-
-    /// <summary>
-    /// Reads a strictly read-only summary of logged Personal Trainer sessions and active training goals for Clinical Nutritionist fueling alignment (<c>SPEC-14</c>).
-    /// </summary>
-    /// <param name="lookbackDays">Number of lookback days (<c>7..90</c>).</param>
-    /// <param name="asOfUtc">Reference UTC timestamp.</param>
-    /// <param name="ct">Cancellation token.</param>
-    /// <returns>Read-only <see cref="NutritionTrainingLoadSummaryDto"/> for the bound patient.</returns>
-    Task<NutritionTrainingLoadSummaryDto> GetTrainingLoadSummaryAsync(
-        int lookbackDays,
-        DateTimeOffset asOfUtc,
-        CancellationToken ct) =>
-        Task.FromResult(NutritionTrainingLoadSummaryDto.Empty(lookbackDays));
 
     /// <summary>
     /// Queries active unified series observations from <c>v_active_observations</c> for the bound patient (<c>SPEC-09</c> &amp; <c>SPEC-11</c>).

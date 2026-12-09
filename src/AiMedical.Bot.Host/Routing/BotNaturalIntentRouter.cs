@@ -2,21 +2,6 @@ namespace AiMedical.Bot.Host.Routing;
 
 internal static class BotNaturalIntentRouter
 {
-    private static readonly string[] _trainingTopics =
-    [
-        "workout", "training", "train", "exercise", "fitness", "gym", "strength plan", "routine",
-        "трениров", "упражнен", "тренажер", "тренажёр", "силов", "подход", "повтор",
-        "trénink", "trenink", "cvičen", "cvicen", "posilovn", "série", "serie", "opak",
-    ];
-
-    private static readonly string[] _trainingActions =
-    [
-        "i want", "i need", "i'd like", "help me", "can you", "could you", "start", "create", "make",
-        "build", "plan", "log", "record", "did my", "completed", "finished",
-        "хочу", "нужно", "начать", "состав", "создай", "план", "запиши", "записать", "сегодня", "вчера", "сделал", "выполнил", "помоги",
-        "chci", "potřebuji", "potrebuji", "začít", "zacit", "sestav", "plán", "plan", "zaznamenej", "dnes", "včera", "vcera", "odcvičil", "odcvicil",
-    ];
-
     private static readonly string[] _chartTerms =
     [
         "chart", "graph", "plot", "trend chart", "график", "графика", "график динамики",
@@ -36,100 +21,6 @@ internal static class BotNaturalIntentRouter
         "отмени", "отменить", "останови", "не надо", "забудь",
         "zruš", "zrus", "zrušit", "zrusit", "zastav", "nech to být", "nech to byt",
     ];
-
-    private static readonly string[] _nutritionTopics =
-    [
-        "meal plan", "diet plan", "nutrition", "nutritionist", "dietitian", "macronutrient", "macros",
-        "calorie", "kcal", "protein target", "protein intake", "fiber intake", "supplement safety", "daily intake",
-        "рацион", "питани", "диет", "нутрициолог", "калори", "кбжу", "макронутриент", "меню на", "норму белка",
-        "jídelníček", "jidelnicek", "výživ", "vyziv", "nutričn", "nutricn", "kalori", "makroživin", "makrozivin", "příjem bílkovin",
-    ];
-
-    private static readonly string[] _nutritionActions =
-    [
-        "i want", "i need", "i'd like", "help me", "can you", "could you", "calculate", "compute",
-        "create", "make", "build", "plan", "recommend", "assess", "review", "how much", "how many",
-        "хочу", "нужно", "нужен", "состав", "рассчит", "посчитай", "помоги", "сколько", "оцени", "подбер",
-        "chci", "potřebuji", "potrebuji", "sestav", "spočítej", "spocitej", "kolik", "doporuč", "doporuc", "zhodnoť",
-    ];
-
-    private static readonly string[] _directOpenVerbs =
-    [
-        "OPEN", "CONNECT", "REFER ME", "TALK TO", "SPEAK WITH", "SPEAK TO", "CONSULT", "ASK THE", "SWITCH TO", "NEED A",
-        "ОТКРОЙ", "ПОДКЛЮЧИ", "СВЯЖИ", "НАПРАВЬ", "ПРОКОНСУЛЬТИР", "НУЖЕН", "ХОЧУ К",
-        "OTEVŘI", "OTEVRI", "PŘIPOJ", "PRIPOJ", "CHCI MLUVIT S", "KONZULTOVAT S", "POTŘEBUJI", "POTREBUJI",
-    ];
-
-    private static readonly string[] _emergencyOverrideTerms =
-    [
-        "CHEST PAIN", "CHEST PRESSURE", "CAN'T BREATHE", "CANNOT BREATHE", "SHORTNESS OF BREATH", "SLURRED SPEECH", "FACIAL DROOP", "SUICID", "FAINTED", "VOMITING BLOOD",
-        "БОЛЬ В ГРУДИ", "ДАВИТ В ГРУДИ", "ЗАДЫХАЮСЬ", "НЕ МОГУ ДЫШАТЬ", "ОБМОРОК", "РВОТА КРОВЬЮ", "СУИЦИД",
-        "BOLEST NA HRUDI", "TLAK NA HRUDI", "NEMOHU DÝCHAT", "OMDLEL", "ZVRACENÍ KRVE", "SEBEVRAŽD",
-    ];
-
-    public static bool IsTrainingRequest(string text)
-    {
-        string normalized = Normalize(text);
-        if (ContainsAny(normalized, _emergencyOverrideTerms))
-        {
-            return false;
-        }
-
-        return ContainsAny(normalized, _trainingTopics) && ContainsAny(normalized, _trainingActions);
-    }
-
-    public static bool IsNutritionRequest(string text)
-    {
-        string normalized = Normalize(text);
-        if (ContainsAny(normalized, _emergencyOverrideTerms))
-        {
-            return false;
-        }
-
-        return ContainsAny(normalized, _nutritionTopics) && ContainsAny(normalized, _nutritionActions);
-    }
-
-    public static bool TryGetDirectSpecialistRequest(
-        string text,
-        out AiMedical.Domain.Primitives.SpecialistPersonaKind persona)
-    {
-        persona = AiMedical.Domain.Primitives.SpecialistPersonaKind.GeneralPhysician;
-        string normalized = Normalize(text);
-        if (ContainsAny(normalized, _emergencyOverrideTerms) || !ContainsAny(normalized, _directOpenVerbs))
-        {
-            return false;
-        }
-
-        if (normalized.Contains("DIABETOLOG", StringComparison.Ordinal)
-            || normalized.Contains("ДИАБЕТОЛОГ", StringComparison.Ordinal))
-        {
-            persona = AiMedical.Domain.Primitives.SpecialistPersonaKind.Diabetologist;
-            return true;
-        }
-
-        if (normalized.Contains("NUTRITIONIST", StringComparison.Ordinal)
-            || normalized.Contains("DIETITIAN", StringComparison.Ordinal)
-            || normalized.Contains("НУТРИЦИОЛОГ", StringComparison.Ordinal)
-            || normalized.Contains("ДИЕТОЛОГ", StringComparison.Ordinal)
-            || normalized.Contains("NUTRIČNÍ", StringComparison.Ordinal)
-            || normalized.Contains("NUTRICNI", StringComparison.Ordinal))
-        {
-            persona = AiMedical.Domain.Primitives.SpecialistPersonaKind.Nutritionist;
-            return true;
-        }
-
-        if (normalized.Contains("PERSONAL TRAINER", StringComparison.Ordinal)
-            || normalized.Contains("ПЕРСОНАЛЬНОГО ТРЕНЕРА", StringComparison.Ordinal)
-            || normalized.Contains("ТРЕНЕР", StringComparison.Ordinal)
-            || normalized.Contains("OSOBNÍHO TRENÉRA", StringComparison.Ordinal)
-            || normalized.Contains("TRENÉR", StringComparison.Ordinal))
-        {
-            persona = AiMedical.Domain.Primitives.SpecialistPersonaKind.PersonalTrainer;
-            return true;
-        }
-
-        return false;
-    }
 
     public static bool TryGetChartQuery(string text, out string query)
     {

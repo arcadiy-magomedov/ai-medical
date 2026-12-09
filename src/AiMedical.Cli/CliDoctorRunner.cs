@@ -1043,7 +1043,7 @@ internal static partial class CliDoctorRunner
             }
 
             string getMeBody = await getMeResponse.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
-            string? getMeValidationError = ValidateTelegramGetMePayload(getMeBody, expectedBotUsername, out bool topicsVerified);
+            string? getMeValidationError = ValidateTelegramGetMePayload(getMeBody, expectedBotUsername);
             if (getMeValidationError is not null)
             {
                 return new DoctorCheckItemDto("telegram.botapi", FailStatus, context.Redactor.Redact(getMeValidationError));
@@ -1055,11 +1055,10 @@ internal static partial class CliDoctorRunner
                 return new DoctorCheckItemDto("telegram.botapi", FailStatus, context.Redactor.Redact(webhookError));
             }
 
-            string topicsDetail = topicsVerified ? "has_topics_enabled=true" : "getMe=ok";
             return new DoctorCheckItemDto(
                 "telegram.botapi",
                 PassStatus,
-                $"@{expectedBotUsername} reachable, webhook=none, {topicsDetail}");
+                $"@{expectedBotUsername} reachable, webhook=none, getMe=ok");
         }
         catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or JsonException)
         {
@@ -1072,10 +1071,8 @@ internal static partial class CliDoctorRunner
 
     private static string? ValidateTelegramGetMePayload(
         string jsonPayload,
-        string expectedBotUsername,
-        out bool topicsVerified)
+        string expectedBotUsername)
     {
-        topicsVerified = false;
         using JsonDocument doc = JsonDocument.Parse(jsonPayload);
         JsonElement root = doc.RootElement;
 
@@ -1097,16 +1094,6 @@ internal static partial class CliDoctorRunner
             {
                 return $"Telegram getMe username '@{actualUsername}' does not match configured '@{expectedBotUsername}'.";
             }
-        }
-
-        if (resultProp.TryGetProperty("has_topics_enabled", out JsonElement topicsProp))
-        {
-            if (topicsProp.ValueKind == JsonValueKind.False)
-            {
-                return $"Telegram bot '@{expectedBotUsername}' has 'has_topics_enabled=false'; enable Private-Chat Forum Topics in @BotFather.";
-            }
-
-            topicsVerified = topicsProp.ValueKind == JsonValueKind.True;
         }
 
         return null;

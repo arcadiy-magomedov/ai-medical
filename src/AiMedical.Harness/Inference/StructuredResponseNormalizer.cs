@@ -2,9 +2,7 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using AiMedical.Domain.Clinical;
 using AiMedical.Domain.Primitives;
-using AiMedical.Domain.Training;
 using AiMedical.Harness.Clinical;
-using AiMedical.Harness.Training;
 
 namespace AiMedical.Harness.Inference;
 
@@ -56,18 +54,6 @@ public static class StructuredResponseNormalizer
             {
                 ClaimVerdicts = verdict.ClaimVerdicts ?? [],
                 RevisionDirectives = verdict.RevisionDirectives ?? [],
-            },
-            PersonalTrainerAgentDraftDto draft => draft with
-            {
-                TargetLocale = draft.TargetLocale ?? string.Empty,
-                CoachingMessageLocalized = draft.CoachingMessageLocalized ?? string.Empty,
-                DisclaimerText = draft.DisclaimerText ?? string.Empty,
-                ProposedRoutine = draft.ProposedRoutine is null ? null : NormalizeRoutineProposal(draft.ProposedRoutine),
-            },
-            TrainerSafetyVerdictDto trainerVerdict => trainerVerdict with
-            {
-                Defects = trainerVerdict.Defects ?? [],
-                RevisionDirectives = trainerVerdict.RevisionDirectives ?? [],
             },
             ClinicalVisionIntakeResultDto vision => NormalizeVisionIntake(vision),
             _ => response,
@@ -143,30 +129,6 @@ public static class StructuredResponseNormalizer
             DisclaimerText = advice.DisclaimerText ?? string.Empty,
             RequestedCharts = advice.RequestedCharts ?? [],
             SpecialistReferrals = referrals,
-        };
-    }
-
-    private static TrainingRoutineProposalDto NormalizeRoutineProposal(TrainingRoutineProposalDto proposal)
-    {
-        IReadOnlyList<PrescribedWorkoutDayDto> days = proposal.WorkoutDays is null
-            ? []
-            : proposal.WorkoutDays
-                .Where(static d => d is not null)
-                .Select(static d => d with
-                {
-                    DayTitleLocalized = d.DayTitleLocalized ?? string.Empty,
-                    Exercises = d.Exercises ?? [],
-                })
-                .ToList();
-
-        return proposal with
-        {
-            Title = proposal.Title ?? string.Empty,
-            AppliedMedicalConstraintNotes = proposal.AppliedMedicalConstraintNotes ?? [],
-            WorkoutDays = days,
-            CalculationProvenanceIds = proposal.CalculationProvenanceIds ?? [],
-            EvidenceCitations = proposal.EvidenceCitations ?? [],
-            UserLanguageTag = proposal.UserLanguageTag ?? string.Empty,
         };
     }
 

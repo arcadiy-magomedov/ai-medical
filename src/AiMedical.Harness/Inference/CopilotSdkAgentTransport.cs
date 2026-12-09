@@ -221,10 +221,6 @@ public sealed partial class CopilotSdkAgentTransport : ICopilotAgentTransport
                 string.IsNullOrWhiteSpace(advice.DetectedLocale)
                 && (advice.Claims is null || advice.Claims.Count == 0)
                 && string.IsNullOrWhiteSpace(advice.DisclaimerText),
-            AiMedical.Harness.Training.PersonalTrainerAgentDraftDto draft =>
-                string.IsNullOrWhiteSpace(draft.CoachingMessageLocalized)
-                && draft.ProposedRoutine is null
-                && string.IsNullOrWhiteSpace(draft.DisclaimerText),
             AiMedical.Harness.Clinical.ClinicalTriagePlanDto triage =>
                 !triage.RequiresClarificationBeforeAdvice
                 && triage.SelectedSpecialists is null
@@ -237,13 +233,6 @@ public sealed partial class CopilotSdkAgentTransport : ICopilotAgentTransport
                 && !verdict.AntiSycophancyVerified
                 && (verdict.ClaimVerdicts is null || verdict.ClaimVerdicts.Count == 0)
                 && (verdict.RevisionDirectives is null || verdict.RevisionDirectives.Count == 0),
-            AiMedical.Domain.Training.TrainerSafetyVerdictDto trainerVerdict =>
-                !trainerVerdict.PrerequisiteToolsVerified
-                && !trainerVerdict.DiaryMetricsConsistent
-                && !trainerVerdict.OrthopedicSafetyVerified
-                && !trainerVerdict.LocalePurityVerified
-                && (trainerVerdict.Defects is null || trainerVerdict.Defects.Count == 0)
-                && (trainerVerdict.RevisionDirectives is null || trainerVerdict.RevisionDirectives.Count == 0),
             AiMedical.Harness.Clinical.ClinicalVisionIntakeResultDto vision =>
                 string.IsNullOrWhiteSpace(vision.VisualObservationSummary)
                 && (vision.TableReadings is null || vision.TableReadings.Count == 0)

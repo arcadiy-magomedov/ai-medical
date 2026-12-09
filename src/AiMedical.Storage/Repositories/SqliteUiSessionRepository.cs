@@ -19,7 +19,7 @@ namespace AiMedical.Storage.Repositories;
 public sealed class SqliteUiSessionRepository
 {
     private const string SelectSessionColumnsSql = """
-        SELECT ui_session_id, patient_id, parent_job_id, bound_extraction_id, bound_routine_id,
+        SELECT ui_session_id, patient_id, parent_job_id, bound_extraction_id,
                telegram_chat_id, message_thread_id, topic_purpose,
                mode, primary_kind, session_nonce,
                surface_spec_json, current_state_json, telegram_message_id, status,
@@ -635,13 +635,13 @@ public sealed class SqliteUiSessionRepository
         using SqliteCommand cmd = conn.CreateCommand();
         cmd.CommandText = """
             INSERT INTO ui_sessions (
-                ui_session_id, patient_id, parent_job_id, bound_extraction_id, bound_routine_id,
+                ui_session_id, patient_id, parent_job_id, bound_extraction_id,
                 telegram_chat_id, message_thread_id, topic_purpose,
                 mode, primary_kind, session_nonce,
                 surface_spec_json, current_state_json, telegram_message_id, status,
                 created_at_utc, expires_at_utc, updated_at_utc
             ) VALUES (
-                $sid, $pat_id, $job_id, $ext_id, $routine_id,
+                $sid, $pat_id, $job_id, $ext_id,
                 $chat_id, $thread_id, $purpose,
                 $mode, $kind, $nonce,
                 $spec_json, $state_json, NULL, $status,
@@ -652,7 +652,6 @@ public sealed class SqliteUiSessionRepository
         cmd.Parameters.AddWithValue("$pat_id", VaultKeyManager.ValidateAndFormatUuidV7(req.PatientId, nameof(req)));
         cmd.Parameters.AddWithValue("$job_id", SqliteValueCodec.FormatNullableGuid(req.ParentJobId));
         cmd.Parameters.AddWithValue("$ext_id", SqliteValueCodec.FormatNullableGuid(req.BoundExtractionId));
-        cmd.Parameters.AddWithValue("$routine_id", SqliteValueCodec.FormatNullableGuid(req.BoundRoutineId));
         cmd.Parameters.AddWithValue("$chat_id", req.TelegramChatId);
         cmd.Parameters.AddWithValue("$thread_id", req.MessageThreadId);
         cmd.Parameters.AddWithValue("$purpose", SqliteValueCodec.ToWireEnum(req.TopicPurpose));
@@ -688,20 +687,19 @@ public sealed class SqliteUiSessionRepository
             PatientId: Guid.ParseExact(reader.GetString(1), "D"),
             ParentJobId: SqliteValueCodec.ReadNullableGuid(reader, 2),
             BoundExtractionId: SqliteValueCodec.ReadNullableGuid(reader, 3),
-            BoundRoutineId: SqliteValueCodec.ReadNullableGuid(reader, 4),
-            TelegramChatId: reader.GetInt64(5),
-            MessageThreadId: reader.GetInt32(6),
-            TopicPurpose: SqliteValueCodec.ParseWireEnum<TopicPurpose>(reader.GetString(7)),
-            Mode: SqliteValueCodec.ParseWireEnum<UiSurfaceMode>(reader.GetString(8)),
-            PrimaryKind: SqliteValueCodec.ParseWireEnum<UiPrimaryKind>(reader.GetString(9)),
-            SessionNonce: reader.GetString(10),
-            SurfaceSpecJson: reader.GetString(11),
-            CurrentStateJson: reader.GetString(12),
-            TelegramMessageId: SqliteValueCodec.ReadNullableInt32(reader, 13),
-            Status: SqliteValueCodec.ParseWireEnum<UiSessionStatus>(reader.GetString(14)),
-            CreatedAtUtc: SqliteValueCodec.ParseUtc(reader.GetString(15)),
-            ExpiresAtUtc: SqliteValueCodec.ParseUtc(reader.GetString(16)),
-            UpdatedAtUtc: SqliteValueCodec.ParseUtc(reader.GetString(17)));
+            TelegramChatId: reader.GetInt64(4),
+            MessageThreadId: reader.GetInt32(5),
+            TopicPurpose: SqliteValueCodec.ParseWireEnum<TopicPurpose>(reader.GetString(6)),
+            Mode: SqliteValueCodec.ParseWireEnum<UiSurfaceMode>(reader.GetString(7)),
+            PrimaryKind: SqliteValueCodec.ParseWireEnum<UiPrimaryKind>(reader.GetString(8)),
+            SessionNonce: reader.GetString(9),
+            SurfaceSpecJson: reader.GetString(10),
+            CurrentStateJson: reader.GetString(11),
+            TelegramMessageId: SqliteValueCodec.ReadNullableInt32(reader, 12),
+            Status: SqliteValueCodec.ParseWireEnum<UiSessionStatus>(reader.GetString(13)),
+            CreatedAtUtc: SqliteValueCodec.ParseUtc(reader.GetString(14)),
+            ExpiresAtUtc: SqliteValueCodec.ParseUtc(reader.GetString(15)),
+            UpdatedAtUtc: SqliteValueCodec.ParseUtc(reader.GetString(16)));
 
     private static PatientIntakeSubmissionRecord MapIntakeSubmission(SqliteDataReader reader)
     {

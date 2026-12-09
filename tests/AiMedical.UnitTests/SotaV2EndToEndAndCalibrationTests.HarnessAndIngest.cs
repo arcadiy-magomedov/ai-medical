@@ -10,7 +10,6 @@ using AiMedical.Domain.Ports;
 using AiMedical.Domain.Primitives;
 using AiMedical.Domain.Standardization;
 using AiMedical.Domain.Steward;
-using AiMedical.Domain.Training;
 using AiMedical.Grounding.Security;
 using AiMedical.Harness.Abstractions;
 using AiMedical.Harness.Clinical;
@@ -18,7 +17,6 @@ using AiMedical.Harness.Ingestion;
 using AiMedical.Harness.Sandbox;
 using AiMedical.Harness.Security;
 using AiMedical.Harness.Steward;
-using AiMedical.Harness.Training;
 using AiMedical.Storage.Charts;
 using AiMedical.Storage.Ingestion;
 using AiMedical.Storage.Pdf;
@@ -247,84 +245,6 @@ public sealed partial class SotaV2EndToEndAndCalibrationTests
         SandboxExecutionResult infLoop = await DeterministicJsSandbox.ExecuteAsync("while(true) {}", ct: ct).ConfigureAwait(false);
         Assert.Equal(124, infLoop.ExitCode);
     }
-
-    [Fact]
-    public async Task PersonalTrainerHarnessOrchestrator_PrehydratePrerequisites_PopulatesLedgerBeforeCoachTurn_Async()
-    {
-        CancellationToken ct = TestContext.Current.CancellationToken;
-        (Guid userId, _, PatientProfile patient, SqlCipherConnectionFactory factory, _) = await ProvisionSinglePatientVaultAsync(ct).ConfigureAwait(true);
-        DateTimeOffset now = _workspace.Clock.GetUtcNow();
-        TrainerExecutionScope exec = new(userId, patient.PatientId, PatientRelationship.Self, 100L, 5, patient.DateOfBirth, patient.SexAtBirth, "en", true);
-        SqliteTrainerPatientScope trainerScope = new(exec, factory, _workspace.Clock);
-
-        TrainingGoalDto goal = await trainerScope.SetTrainingGoalAsync(
-            new SetTrainingGoalRequestDto(TrainingGoalType.Hypertrophy, "Strength progression", null, 3, 60, ["barbell_rack"], now), ct).ConfigureAwait(true);
-        _ = await trainerScope.LogWorkoutSessionAsync(
-            new LogWorkoutSessionRequestDto(now.AddDays(-2), "RDL 3x8 @ 70kg",
-                [new LoggedWorkoutSetInputDto(1, "romanian_deadlift", "Romanian Deadlift", MovementPattern.Hinge, false, 8, 70m, null, null, 2, 7.5m, false, null, null, null)]), ct).ConfigureAwait(true);
-
-        StaticBiomedicalEvidenceProvider evidence = new(_workspace.Clock);
-        using ScriptedCopilotAgentTransport zeroToolCoachTransport = BuildZeroToolRoutineTransport(goal.GoalId, now);
-
-        PersonalTrainerTurnResultDto blocked = await new PersonalTrainerHarnessOrchestrator(zeroToolCoachTransport, evidence, _workspace.Clock)
-            .ExecuteTurnAsync(trainerScope, "Write my next routine", ct: ct).ConfigureAwait(true);
-        Assert.True(blocked.UsedDeterministicSafeFallback);
-        Assert.False(blocked.SafetyVerdict.PrerequisiteToolsVerified);
-
-        PersonalTrainerTurnResultDto result = await new PersonalTrainerHarnessOrchestrator(zeroToolCoachTransport, evidence, _workspace.Clock) { PrehydratePrerequisites = true }
-            .ExecuteTurnAsync(trainerScope, "Write my next routine", ct: ct).ConfigureAwait(true);
-        Assert.False(result.UsedDeterministicSafeFallback);
-        Assert.True(result.SafetyVerdict.PrerequisiteToolsVerified);
-        Assert.NotNull(result.SavedRoutine);
-    }
-
-    private static ScriptedCopilotAgentTransport BuildZeroToolRoutineTransport(Guid goalId, DateTimeOffset fallbackNow) =>
-        new((req, _) =>
-        {
-            if (req.Role == AgentRoleKind.PersonalTrainerSafetyVerifier)
-            {
-                return Task.FromResult<object>(new TrainerSafetyVerdictDto(VerdictDecision.Allow, true, true, true, true, true, true, true, [], []));
-            }
-
-            const string prefix = "VerifiedInTurnTrainingDiaryAnalysis: ";
-            DateTimeOffset watermark = fallbackNow;
-            int sessions = 1;
-            string provId = "missing-prov";
-            foreach (string line in req.ScrubbedUserPrompt.Split('\n'))
-            {
-                if (line.StartsWith(prefix, StringComparison.Ordinal))
-                {
-                    TrainingDiaryAnalysisDto? parsed = JsonSerializer.Deserialize<TrainingDiaryAnalysisDto>(line[prefix.Length..].Trim());
-                    if (parsed is not null)
-                    {
-                        watermark = parsed.BasedOnDiaryThroughUtc;
-                        sessions = parsed.AnalyzedSessionCount;
-                        provId = parsed.CalculationProvenanceIds[0];
-                    }
-                }
-            }
-
-            TrainingRoutineProposalDto proposal = new(
-                RoutineId: UuidV7.NewUuidV7(watermark),
-                GoalId: goalId,
-                Title: "Posterior Chain Routine",
-                BasedOnDiaryThroughUtc: watermark,
-                AnalyzedSessionCount: sessions,
-                ExertionalRedFlagStopTriggered: false,
-                ExertionalRedFlagEscalationMessage: null,
-                AppliedMedicalConstraintNotes: ["Standard adult progression."],
-                WorkoutDays:
-                [
-                    new PrescribedWorkoutDayDto(1, "Day 1",
-                        [new PrescribedExerciseDto("romanian_deadlift", "Romanian Deadlift", "hinge", 3, 8, 10, 72.5m, 7.5m, 2, 120, "Neutral spine.")]),
-                ],
-                CalculationProvenanceIds: [provId],
-                EvidenceCitations: [],
-                UserLanguageTag: "en");
-
-            return Task.FromResult<object>(new PersonalTrainerAgentDraftDto(
-                "en", "Structured routine ready.", proposal, AiMedical.Harness.Localization.SafetyDisclaimers.GetPersonalTrainerDisclaimer("en", isPediatric: false)));
-        });
 
     [Fact]
     public async Task HitlStagingRepository_ConfirmAllCommitsStandardizedRows_AndDiscardWritesZeroRows_Async()

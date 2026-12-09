@@ -7,7 +7,7 @@ namespace AiMedical.Domain.Clinical;
 /// </summary>
 /// <param name="SessionBindingId">Canonical UUIDv7 binding identifier.</param>
 /// <param name="PatientId">Owning patient UUIDv7 identifier.</param>
-/// <param name="SessionPurpose">Isolated capability purpose (<see cref="TopicPurpose.Clinical"/>, <see cref="TopicPurpose.PersonalTrainer"/>, <see cref="TopicPurpose.Nutritionist"/>, or <see cref="TopicPurpose.Diabetologist"/>).</param>
+/// <param name="SessionPurpose">Isolated capability purpose (<see cref="TopicPurpose.Clinical"/>, <see cref="TopicPurpose.Nutritionist"/>, or <see cref="TopicPurpose.Diabetologist"/>).</param>
 /// <param name="CopilotSessionId">Active <c>Microsoft.Copilot.SDK</c> session identifier.</param>
 /// <param name="PreviousCopilotSessionId">Prior session identifier preserved when rotated across the 18th-birthday pediatric-to-adult transition.</param>
 /// <param name="SessionState">Current session lifecycle state.</param>

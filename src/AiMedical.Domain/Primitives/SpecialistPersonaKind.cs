@@ -5,27 +5,20 @@ using AiMedical.Domain.Configuration;
 namespace AiMedical.Domain.Primitives;
 
 /// <summary>
-/// Identifies a local specialist agent persona that can collaborate in-process within an encrypted user vault
-/// and be exposed via a dedicated Telegram Managed Bot or Forum Topic.
+/// Identifies a local specialist clinical focus used internally within the encrypted user vault.
 /// </summary>
 [TypeConverter(typeof(SnakeCaseEnumTypeConverter<SpecialistPersonaKind>))]
 [JsonConverter(typeof(JsonStringEnumConverter<SpecialistPersonaKind>))]
 public enum SpecialistPersonaKind
 {
     /// <summary>
-    /// Primary care General Physician coordinating clinical labs, history, and specialist consults.
+    /// Primary care General Physician coordinating clinical labs, history, and specialist reasoning.
     /// </summary>
     [JsonStringEnumMemberName("general_physician")]
     GeneralPhysician = 0,
 
     /// <summary>
-    /// Personal Trainer managing strength programming, workout logs, and progression charts with read-only medical safety context.
-    /// </summary>
-    [JsonStringEnumMemberName("personal_trainer")]
-    PersonalTrainer = 1,
-
-    /// <summary>
-    /// Evidence-based Clinical Nutritionist aligning dietary patterns, macronutrients, and micronutrient guidance with labs and training load.
+    /// Evidence-based Clinical Nutritionist aligning dietary patterns, macronutrients, and micronutrient guidance with labs and history.
     /// </summary>
     [JsonStringEnumMemberName("nutritionist")]
     Nutritionist = 2,

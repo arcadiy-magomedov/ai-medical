@@ -9,9 +9,8 @@ namespace AiMedical.Domain.Ui;
 /// <param name="PatientId">Owning patient UUIDv7 identifier.</param>
 /// <param name="ParentJobId">Optional linked <c>background_jobs.job_id</c>.</param>
 /// <param name="BoundExtractionId">Optional linked <c>extractions.extraction_id</c>.</param>
-/// <param name="BoundRoutineId">Optional linked <c>training_routines.routine_id</c>.</param>
 /// <param name="TelegramChatId">Originating private Telegram chat ID.</param>
-/// <param name="MessageThreadId">Originating Forum Topic ID.</param>
+/// <param name="MessageThreadId">Originating message thread ID.</param>
 /// <param name="TopicPurpose">Isolated <see cref="Primitives.TopicPurpose"/>.</param>
 /// <param name="Mode">Surface interaction mode.</param>
 /// <param name="PrimaryKind">Primary UI block kind.</param>
@@ -28,7 +27,6 @@ public sealed record UiSessionRecord(
     Guid PatientId,
     Guid? ParentJobId,
     Guid? BoundExtractionId,
-    Guid? BoundRoutineId,
     long TelegramChatId,
     int MessageThreadId,
     TopicPurpose TopicPurpose,

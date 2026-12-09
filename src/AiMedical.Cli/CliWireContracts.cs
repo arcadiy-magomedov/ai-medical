@@ -158,7 +158,6 @@ internal static class CliWireContracts
         [property: JsonPropertyName("identityGuardBranches")] IReadOnlyList<IdentityGuardBranchItemDto> IdentityGuardBranches,
         [property: JsonPropertyName("hitlExtractions")] HitlExtractionsSummaryDto HitlExtractions,
         [property: JsonPropertyName("clinicalGate")] GateQualitySummaryDto ClinicalGate,
-        [property: JsonPropertyName("trainerGate")] GateQualitySummaryDto TrainerGate,
         [property: JsonPropertyName("topDefectCodes")] IReadOnlyList<DefectCodeSummaryItemDto> TopDefectCodes,
         [property: JsonPropertyName("tools")] IReadOnlyList<ToolReliabilityItemDto> Tools);
 }

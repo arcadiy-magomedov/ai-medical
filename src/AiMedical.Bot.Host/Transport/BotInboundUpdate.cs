@@ -1,5 +1,3 @@
-using AiMedical.Domain.Primitives;
-
 namespace AiMedical.Bot.Host.Transport;
 
 /// <summary>
@@ -18,9 +16,7 @@ namespace AiMedical.Bot.Host.Transport;
 /// <param name="SenderLanguageCode">Optional IETF/BCP-47 client UI language hint supplied by Telegram.</param>
 /// <param name="IsSenderBot">True when the sender is another bot account (always dropped).</param>
 /// <param name="HasSenderChat">True when posted on behalf of a channel/anonymous chat rather than a personal user (always dropped).</param>
-/// <param name="ManagedBotUpdate">Optional Telegram Managed Bot creation/update payload delivered to the coordinator bot.</param>
 /// <param name="StoppedGeneration">Optional Telegram streaming-draft stop event payload.</param>
-/// <param name="DedicatedBotPersona">Optional fixed persona when the update arrived on a dedicated Managed Specialist Bot.</param>
 /// <param name="WebAppDataJson">Optional structured JSON payload returned by <c>Telegram.WebApp.sendData()</c> (<c>Message.WebAppData.Data</c>).</param>
 /// <param name="WebAppButtonText">Optional <c>KeyboardButton.WithWebApp</c> label echoed on <c>Message.WebAppData.ButtonText</c>.</param>
 internal sealed record BotInboundUpdate(
@@ -37,8 +33,6 @@ internal sealed record BotInboundUpdate(
     string? SenderLanguageCode = null,
     bool IsSenderBot = false,
     bool HasSenderChat = false,
-    ManagedBotUpdatePayload? ManagedBotUpdate = null,
     StoppedGenerationUpdatePayload? StoppedGeneration = null,
-    SpecialistPersonaKind? DedicatedBotPersona = null,
     string? WebAppDataJson = null,
     string? WebAppButtonText = null);

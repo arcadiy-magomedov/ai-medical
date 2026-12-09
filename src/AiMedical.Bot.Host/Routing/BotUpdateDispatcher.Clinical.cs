@@ -68,13 +68,6 @@ internal sealed partial class BotUpdateDispatcher
             return;
         }
 
-        if (StartsWithCommand(trimmedText, "/trainer"))
-        {
-            await SendTrainerCommandInClinicalTopicHintAsync(update.ChatId, activeRoute.MessageThreadId, detectedLocale, ct)
-                .ConfigureAwait(false);
-            return;
-        }
-
         if (!string.IsNullOrWhiteSpace(trimmedText))
         {
             if (await TryHandlePendingClinicalIntakeChatReplyAsync(
@@ -83,9 +76,6 @@ internal sealed partial class BotUpdateDispatcher
                 return;
             }
 
-            Guid? persistedRouteId = update.DedicatedBotPersona is null && activeRoute.MessageThreadId > 0
-                ? activeRoute.RouteId
-                : null;
             await RunSpecialtyClinicalTurnAsync(
                 update.ChatId,
                 activeRoute.MessageThreadId,
@@ -98,7 +88,7 @@ internal sealed partial class BotUpdateDispatcher
                 nowUtc,
                 ct,
                 sourceUpdateId: update.UpdateId,
-                routeId: persistedRouteId).ConfigureAwait(false);
+                routeId: null).ConfigureAwait(false);
         }
     }
 
@@ -120,17 +110,6 @@ internal sealed partial class BotUpdateDispatcher
             detectedTurnLanguage: detectedLocale,
             isDemographicsConfirmed: patient.IsDemographicsConfirmed);
         return new SqlitePatientClinicalScope(executionScope, _connectionFactory, _timeProvider);
-    }
-
-    private Task<int> SendTrainerCommandInClinicalTopicHintAsync(long chatId, int threadId, string locale, CancellationToken ct)
-    {
-        string hint = LanguageMirroringService.NormalizeLocale(locale) switch
-        {
-            LanguageMirroringService.RussianLocale => "Опишите цель или тренировку обычным сообщением — я направлю запрос персональному тренеру.",
-            LanguageMirroringService.CzechLocale => "Popište svůj cíl nebo trénink běžnou zprávou — předám požadavek osobnímu trenérovi.",
-            _ => "Describe your goal or workout in an ordinary message and I will route it to the Personal Trainer.",
-        };
-        return _transport.SendTextMessageAsync(chatId, threadId, hint, ct: ct);
     }
 
     [SuppressMessage("Major Code Smell", "S107:Methods should not have too many parameters", Justification = "Internal clinical/specialty turn helper binding verified thread, patient, persona, streaming draft, and local consultation hub.")]
@@ -227,11 +206,9 @@ internal sealed partial class BotUpdateDispatcher
         ExactClinicalAge initialAge = activePatient.GetCurrentAge(_timeProvider);
         string headerLine = BotLocalizedTextCatalog.FormatPatientContextHeader(detectedLocale, activePatient, initialAge, TopicPurpose.Clinical);
         IElicitationBridge elicitationBridge = _elicitationCoordinator.CreateScopedBridge(ActiveTransport, chatId, threadId, senderUserId, headerLine);
-        LocalPersonaConsultationHub consultationHub = await CreateConsultationHubAsync(
-            userId, activePatient, chatId, threadId, detectedLocale, knownPatientNames, draft, turnCt).ConfigureAwait(false);
 
         ClinicalTurnResultDto turnResult = await _clinicalOrchestrator
-            .ExecuteTurnAsync(clinicalScope, trimmedText, elicitationBridge, knownPatientNames, activePersona, consultationHub, draft, imageAttachments, turnCt)
+            .ExecuteTurnAsync(clinicalScope, trimmedText, elicitationBridge, knownPatientNames, activePersona, draft, imageAttachments, turnCt)
             .ConfigureAwait(false);
 
         if (turnResult.PendingIntakeForm is { } pendingIntake
@@ -241,53 +218,8 @@ internal sealed partial class BotUpdateDispatcher
         }
 
         PatientProfile latestPatient = await clinicalScope.GetPatientProfileAsync(turnCt).ConfigureAwait(false);
-        await DeliverClinicalTurnAndReferralsAsync(
-            chatId,
-            threadId,
-            senderUserId,
-            userId,
-            claimedJob,
-            activePersona,
-            latestPatient,
-            turnResult,
-            consultationHub.CompletedConsultations,
-            detectedLocale,
-            draft,
-            turnCt).ConfigureAwait(false);
-    }
-
-    [SuppressMessage("Major Code Smell", "S107:Methods should not have too many parameters", Justification = "Formats verified clinical card, commits outbox, and dispatches installed specialist referral turns.")]
-    private async Task DeliverClinicalTurnAndReferralsAsync(
-        long chatId,
-        int threadId,
-        long senderUserId,
-        Guid userId,
-        BackgroundJobRecord claimedJob,
-        SpecialistPersonaKind activePersona,
-        PatientProfile latestPatient,
-        ClinicalTurnResultDto turnResult,
-        IReadOnlyList<SpecialistConsultationRecord> consultations,
-        string detectedLocale,
-        DraftStreamSession draft,
-        CancellationToken turnCt)
-    {
         ExactClinicalAge latestAge = latestPatient.GetCurrentAge(_timeProvider);
-        bool canRouteForumTopics = _activeTransportOverride.Value is null;
-        (Dictionary<string, int> routedThreads, List<(SpecialistPersonaDescriptor Descriptor, int ThreadId, TopicPatientRouteRecord Route, SpecialistReferralDto Referral)> pendingInstalledReferrals) =
-            await PrepareSpecialistReferralsPreDeliveryAsync(
-                activePersona,
-                turnResult.Advice.SpecialistReferrals,
-                chatId,
-                threadId,
-                senderUserId,
-                userId,
-                latestPatient,
-                detectedLocale,
-                canRouteForumTopics,
-                turnCt).ConfigureAwait(false);
-
-        string formattedMarkdown = RichMessageFormatter.FormatClinicalTurnMarkdown(
-            activePersona, latestPatient, latestAge, turnResult, consultations, detectedLocale, routedThreads);
+        string formattedMarkdown = RichMessageFormatter.FormatClinicalTurnMarkdown(latestPatient, latestAge, turnResult, detectedLocale);
 
         string[] chartLoincCodes = turnResult.Advice.RequestedCharts?
             .Select(static c => c.LoincCode?.Value)
@@ -301,18 +233,6 @@ internal sealed partial class BotUpdateDispatcher
             new DurableOutboxPayload(formattedMarkdown, chartLoincCodes),
             draft,
             turnCt).ConfigureAwait(false);
-
-        if (pendingInstalledReferrals.Count > 0)
-        {
-            await ExecuteInstalledSpecialistReferralTurnsAsync(
-                chatId,
-                senderUserId,
-                userId,
-                latestPatient,
-                detectedLocale,
-                pendingInstalledReferrals,
-                turnCt).ConfigureAwait(false);
-        }
     }
 
     [SuppressMessage("Major Code Smell", "S107:Methods should not have too many parameters", Justification = "Internal upload pipeline binding verified account, patient, scope, and timestamp.")]
@@ -560,14 +480,13 @@ internal sealed partial class BotUpdateDispatcher
             string? captionQuestion = update.Text?.Trim();
             if (!string.IsNullOrWhiteSpace(captionQuestion) && !captionQuestion.StartsWith('/') && senderUserId > 0)
             {
-                SpecialistPersonaKind captionPersona = update.DedicatedBotPersona ?? SpecialistPersonaKind.GeneralPhysician;
                 await RunSpecialtyClinicalTurnAsync(
                     update.ChatId,
                     update.MessageThreadId,
                     senderUserId,
                     account.UserId,
                     committedPatient,
-                    captionPersona,
+                    SpecialistPersonaKind.GeneralPhysician,
                     captionQuestion,
                     detectedLocale,
                     nowUtc,
@@ -1121,14 +1040,12 @@ internal sealed partial class BotUpdateDispatcher
         }
 
         _ = _stateStore.RemoveQuarantinedUpload(token8);
+        _stateStore.SetSelectedPatient(account.UserId, update.ChatId, targetPatient.PatientId);
 
-        int targetThreadId = await EnsureClinicalThreadForPatientAsync(account.UserId, update.ChatId, targetPatient, nowUtc, ct)
+        await RerouteAndCommitQuarantinedDocumentAsync(account, quarantined, targetPatient, update.MessageThreadId, locale, nowUtc, ct)
             .ConfigureAwait(false);
 
-        await RerouteAndCommitQuarantinedDocumentAsync(account, quarantined, targetPatient, targetThreadId, locale, nowUtc, ct)
-            .ConfigureAwait(false);
-
-        string routedNotice = $"Routed document to {targetPatient.DisplayName} (thread #{targetThreadId.ToString(CultureInfo.InvariantCulture)}).";
+        string routedNotice = $"Routed document to {targetPatient.DisplayName} and switched active chat profile.";
         await EditOrSendCallbackOutcomeAsync(update, routedNotice, ct).ConfigureAwait(false);
     }
 
@@ -1169,41 +1086,6 @@ internal sealed partial class BotUpdateDispatcher
         return quarantined.ExtractedDocument.ExtractedHeaderDateOfBirth is null
             ? household.FirstOrDefault(p => p.PatientId != quarantined.ActivePatientId)
             : null;
-    }
-
-    private async Task<int> EnsureClinicalThreadForPatientAsync(
-        Guid userId,
-        long chatId,
-        PatientProfile targetPatient,
-        DateTimeOffset nowUtc,
-        CancellationToken ct)
-    {
-        TopicPatientRouteRecord? targetRoute = await _controlPlane
-            .GetTopicRouteByPatientAndPurposeAsync(userId, targetPatient.PatientId, TopicPurpose.Clinical, ct)
-            .ConfigureAwait(false);
-
-        if (targetRoute is { RouteStatus: TopicRouteStatus.Active })
-        {
-            return targetRoute.MessageThreadId;
-        }
-
-        ExactClinicalAge targetAge = targetPatient.GetCurrentAge(_timeProvider);
-        string title = targetPatient.Relationship == PatientRelationship.Self
-            ? SpecialistPersonaRegistry.FormatSelfTopicTitle(TopicPurpose.Clinical, targetPatient)
-            : BotLocalizedTextCatalog.FormatDependantTopicTitle(targetPatient.DisplayName, targetAge.IsPediatric);
-        int createdThreadId = await _transport.CreateForumTopicAsync(chatId, title, ct).ConfigureAwait(false);
-        _ = await _controlPlane.UpsertTopicRouteAsync(
-            new UpsertTopicRouteRequest(
-                RouteId: UuidV7.NewUuidV7(nowUtc),
-                UserId: userId,
-                TelegramChatId: chatId,
-                MessageThreadId: createdThreadId,
-                PatientId: targetPatient.PatientId,
-                Relationship: targetPatient.Relationship,
-                TopicPurpose: TopicPurpose.Clinical,
-                TimestampUtc: nowUtc),
-            ct).ConfigureAwait(false);
-        return createdThreadId;
     }
 
     private async Task RerouteAndCommitQuarantinedDocumentAsync(
@@ -1502,51 +1384,20 @@ internal sealed partial class BotUpdateDispatcher
             await _transport.AnswerCallbackQueryAsync(update.CallbackQueryId, ct: ct).ConfigureAwait(false);
         }
 
-        TopicPatientRouteRecord? route = await _controlPlane
-            .ResolveActiveTopicRouteAsync(update.ChatId, update.MessageThreadId, ct)
-            .ConfigureAwait(false);
-
-        PatientProfile? patient;
-        int effectiveThreadId;
-        if (route is not null)
-        {
-            if (route.UserId != account.UserId || route.TopicPurpose != TopicPurpose.Clinical)
-            {
-                return;
-            }
-
-            patient = await _medicalVault.GetPatientByIdAsync(account.UserId, route.PatientId, ct).ConfigureAwait(false);
-            effectiveThreadId = route.MessageThreadId;
-        }
-        else if (update.MessageThreadId == 0)
-        {
-            IReadOnlyList<PatientProfile> household = await _medicalVault
-                .ListHouseholdPatientsAsync(account.UserId, includeArchived: false, ct)
-                .ConfigureAwait(false);
-            patient = household.FirstOrDefault(static p => p.Relationship == PatientRelationship.Self);
-            effectiveThreadId = 0;
-        }
-        else
-        {
-            return;
-        }
-
-        if (patient is null)
-        {
-            return;
-        }
+        (PatientProfile patient, TopicPatientRouteRecord route) = await ResolveActiveSingleChatPatientAsync(
+            update, account, nowUtc, ct).ConfigureAwait(false);
 
         SqlitePatientClinicalScope clinicalScope = CreateClinicalScope(
             account.UserId,
             patient,
             update.ChatId,
-            effectiveThreadId,
+            route.MessageThreadId,
             locale);
 
         string analyteArg = data["chart:".Length..];
         await RenderAndSendClinicalBiomarkerChartAsync(
             update.ChatId,
-            effectiveThreadId,
+            route.MessageThreadId,
             patient,
             clinicalScope,
             analyteArg,

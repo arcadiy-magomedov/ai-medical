@@ -668,11 +668,6 @@ public sealed partial class SqlitePatientClinicalScope
             int hash = docPart.IndexOf('#', StringComparison.Ordinal);
             idPart = hash > 0 ? docPart[..hash] : docPart;
         }
-        else if (sourceRid.StartsWith("wset:", StringComparison.Ordinal))
-        {
-            cmd.CommandText = "SELECT 1 FROM workout_sets WHERE patient_id = $patient_id AND workout_set_id = $id;";
-            idPart = sourceRid[5..];
-        }
         else
         {
             throw new ArgumentException($"Unsupported source_rid prefix '{sourceRid}'.", nameof(sourceRid));
