@@ -664,7 +664,6 @@ public sealed class SqliteBackgroundJobRepository : IBackgroundJobRepository
         kind switch
         {
             BackgroundJobKind.ClinicalConsultation => "clinical_consultation",
-            BackgroundJobKind.TrainerCoaching => "trainer_coaching",
             BackgroundJobKind.DocumentMultimodalIngest => "document_multimodal_ingest",
             _ => "steward_rebuild",
         };
@@ -673,7 +672,6 @@ public sealed class SqliteBackgroundJobRepository : IBackgroundJobRepository
         raw switch
         {
             "clinical_consultation" => BackgroundJobKind.ClinicalConsultation,
-            "trainer_coaching" => BackgroundJobKind.TrainerCoaching,
             "document_multimodal_ingest" => BackgroundJobKind.DocumentMultimodalIngest,
             _ => BackgroundJobKind.StewardRebuild,
         };

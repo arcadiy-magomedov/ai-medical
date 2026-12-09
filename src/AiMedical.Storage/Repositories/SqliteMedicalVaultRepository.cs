@@ -507,7 +507,7 @@ public sealed class SqliteMedicalVaultRepository
     /// </summary>
     /// <param name="userId">Owning account UUIDv7 identifier.</param>
     /// <param name="patientId">Bound patient UUIDv7 identifier.</param>
-    /// <param name="sessionPurpose">Session purpose (<see cref="TopicPurpose.Clinical"/> or <see cref="TopicPurpose.PersonalTrainer"/>).</param>
+    /// <param name="sessionPurpose">Session purpose (<see cref="TopicPurpose.Clinical"/>, <see cref="TopicPurpose.Nutritionist"/>, or <see cref="TopicPurpose.Diabetologist"/>).</param>
     /// <param name="copilotSessionId">Active Copilot session ID.</param>
     /// <param name="clinicalModeSnapshot">Current pediatric/adult mode snapshot.</param>
     /// <param name="lastUserLanguageTag">Detected BCP-47 user turn language tag.</param>

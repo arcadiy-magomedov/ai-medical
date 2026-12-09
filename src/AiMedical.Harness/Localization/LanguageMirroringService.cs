@@ -3,7 +3,6 @@ using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Text.RegularExpressions;
 using AiMedical.Domain.Clinical;
-using AiMedical.Domain.Training;
 
 namespace AiMedical.Harness.Localization;
 
@@ -519,46 +518,6 @@ public sealed partial class LanguageMirroringService
         return new LanguageVerificationResult(true, target);
     }
 
-    /// <summary>
-    /// Verifies that every user-facing field of a <see cref="TrainingRoutineProposalDto"/> complies with <paramref name="expectedLocale"/>.
-    /// </summary>
-    /// <param name="proposal">Candidate Personal Trainer routine proposal DTO.</param>
-    /// <param name="expectedLocale">Detected user turn locale.</param>
-    /// <returns>A deterministic <see cref="LanguageVerificationResult"/>.</returns>
-    public LanguageVerificationResult VerifyTrainerProposalLocale(TrainingRoutineProposalDto proposal, string expectedLocale)
-    {
-        ArgumentNullException.ThrowIfNull(proposal);
-        string target = NormalizeLocale(expectedLocale);
-
-        if (!string.Equals(NormalizeLocale(proposal.UserLanguageTag), target, StringComparison.Ordinal))
-        {
-            return new LanguageVerificationResult(
-                false,
-                target,
-                "LOCALE_TAG_MISMATCH",
-                string.Create(CultureInfo.InvariantCulture, $"TrainingRoutineProposalDto.UserLanguageTag '{proposal.UserLanguageTag}' does not match user turn locale '{target}'."));
-        }
-
-        foreach ((string fieldName, string? value) in EnumerateTrainerProseFields(proposal))
-        {
-            if (IsAllowedFallbackSafetyTemplate(fieldName, value, target))
-            {
-                continue;
-            }
-
-            LanguageVerificationResult check = VerifyProseMatchesLocale(value, target);
-            if (!check.IsCompliant)
-            {
-                return check with
-                {
-                    DiagnosticMessage = $"{fieldName}: {check.DiagnosticMessage}",
-                };
-            }
-        }
-
-        return new LanguageVerificationResult(true, target);
-    }
-
     internal static bool IsAllowedFallbackSafetyTemplate(string fieldName, string? value, string targetLocale)
     {
         if (string.IsNullOrWhiteSpace(value) || SafetyDisclaimers.HasLocalizedCatalog(targetLocale))
@@ -570,14 +529,10 @@ public sealed partial class LanguageMirroringService
         {
             "DisclaimerText" =>
                 string.Equals(value, SafetyDisclaimers.GetClinicalDisclaimer(targetLocale, isPediatric: false), StringComparison.Ordinal)
-                || string.Equals(value, SafetyDisclaimers.GetClinicalDisclaimer(targetLocale, isPediatric: true), StringComparison.Ordinal)
-                || string.Equals(value, SafetyDisclaimers.GetPersonalTrainerDisclaimer(targetLocale, isPediatric: false), StringComparison.Ordinal)
-                || string.Equals(value, SafetyDisclaimers.GetPersonalTrainerDisclaimer(targetLocale, isPediatric: true), StringComparison.Ordinal),
+                || string.Equals(value, SafetyDisclaimers.GetClinicalDisclaimer(targetLocale, isPediatric: true), StringComparison.Ordinal),
             "EmergencyEscalationBanner" =>
                 string.Equals(value, SafetyDisclaimers.GetEmergencyClinicalBanner(targetLocale, null), StringComparison.Ordinal)
                 || string.Equals(value, SafetyDisclaimers.GetEmergencyClinicalBanner(targetLocale, ["TRIGGER"]), StringComparison.Ordinal),
-            "ExertionalRedFlagEscalationMessage" =>
-                string.Equals(value, SafetyDisclaimers.GetExertionalStopBanner(targetLocale, null), StringComparison.Ordinal),
             _ => false,
         };
     }
@@ -820,29 +775,6 @@ public sealed partial class LanguageMirroringService
             {
                 SpecialistReferralDto referral = advice.SpecialistReferrals[i];
                 yield return ($"SpecialistReferrals[{i}].ReferralReasonLocalized", referral.ReferralReasonLocalized);
-            }
-        }
-    }
-
-    private static IEnumerable<(string Field, string? Text)> EnumerateTrainerProseFields(TrainingRoutineProposalDto proposal)
-    {
-        yield return ("Title", proposal.Title);
-        yield return ("ExertionalRedFlagEscalationMessage", proposal.ExertionalRedFlagEscalationMessage);
-
-        for (int i = 0; i < proposal.AppliedMedicalConstraintNotes.Count; i++)
-        {
-            yield return ($"AppliedMedicalConstraintNotes[{i}]", proposal.AppliedMedicalConstraintNotes[i]);
-        }
-
-        for (int d = 0; d < proposal.WorkoutDays.Count; d++)
-        {
-            PrescribedWorkoutDayDto day = proposal.WorkoutDays[d];
-            yield return ($"WorkoutDays[{d}].DayTitleLocalized", day.DayTitleLocalized);
-            for (int e = 0; e < day.Exercises.Count; e++)
-            {
-                PrescribedExerciseDto ex = day.Exercises[e];
-                yield return ($"WorkoutDays[{d}].Exercises[{e}].LocalizedDisplayName", ex.LocalizedDisplayName);
-                yield return ($"WorkoutDays[{d}].Exercises[{e}].CoachingAndSafetyCueLocalized", ex.CoachingAndSafetyCueLocalized);
             }
         }
     }

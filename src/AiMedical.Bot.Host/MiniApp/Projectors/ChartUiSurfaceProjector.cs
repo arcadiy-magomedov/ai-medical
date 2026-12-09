@@ -7,7 +7,7 @@ namespace AiMedical.Bot.Host.MiniApp.Projectors;
 
 /// <summary>
 /// 100% deterministic C# projector building <see cref="UiSurfaceSpecDto"/> (<c>timeseries_chart</c>)
-/// from exact-<see cref="decimal"/> <see cref="ClinicalBiomarkerChartSpecDto"/> and <see cref="TrainingProgressionChartSpecDto"/> specs (<c>SPEC-13</c> Section 3).
+/// from exact-<see cref="decimal"/> <see cref="ClinicalBiomarkerChartSpecDto"/> specs (<c>SPEC-13</c> Section 3).
 /// </summary>
 internal static class ChartUiSurfaceProjector
 {
@@ -59,67 +59,6 @@ internal static class ChartUiSurfaceProjector
             TitleLocalized: spec.TitleLocalized,
             SubmitButtonLabelLocalized: LocalizeCloseLabel(locale),
             TimeSeriesChart: chart);
-    }
-
-    /// <summary>
-    /// Projects a Personal Trainer progression specification into an interactive <see cref="TimeSeriesChartBlockDto"/> surface,
-    /// honoring youth (<c>&lt; 18y</c>) <c>1RM</c> suppression (<c>ADR-010</c>).
-    /// </summary>
-    public static UiSurfaceSpecDto ProjectTrainingProgressionChart(TrainingProgressionChartSpecDto spec)
-    {
-        ArgumentNullException.ThrowIfNull(spec);
-
-        List<TimeSeriesChartPointItemDto> points = spec.Points
-            .OrderBy(static p => p.PerformedAtUtc)
-            .Select(p => MapTrainingPoint(p, spec.SuppressOneRepMaxCurve))
-            .ToList();
-
-        string yAxis = !spec.SuppressOneRepMaxCurve && !string.IsNullOrWhiteSpace(spec.StrengthYAxisLabelLocalized)
-            ? spec.StrengthYAxisLabelLocalized
-            : spec.TonnageYAxisLabelLocalized;
-
-        var chart = new TimeSeriesChartBlockDto(
-            BlockId: $"trainer_prog_{spec.ExerciseCode}",
-            SeriesKey: spec.ExerciseCode,
-            TitleLocalized: spec.TitleLocalized,
-            SubtitleLocalized: spec.SubtitleLocalized,
-            XAxisLabelLocalized: spec.XAxisLabelLocalized,
-            YAxisLabelLocalized: yAxis,
-            UnitLabel: "kg",
-            Points: points,
-            ReferenceBands: []);
-
-        string locale = LanguageMirroringService.NormalizeLocale(spec.LocaleTag);
-        return new UiSurfaceSpecDto(
-            Mode: UiSurfaceMode.DisplayAndTrack,
-            PrimaryKind: UiPrimaryKind.TimeSeriesChart,
-            TitleLocalized: spec.TitleLocalized,
-            SubmitButtonLabelLocalized: LocalizeCloseLabel(locale),
-            TimeSeriesChart: chart);
-    }
-
-    private static TimeSeriesChartPointItemDto MapTrainingPoint(
-        TrainingProgressionPointDto point,
-        bool suppressOneRepMaxCurve)
-    {
-        decimal plotted = !suppressOneRepMaxCurve && point.EstimatedOneRepMaxKg is decimal e1rm
-            ? e1rm
-            : point.TonnageKg;
-        string flag = "normal";
-        if (point.HasPainFlag)
-        {
-            flag = "pain_flagged";
-        }
-        else if (point.IsDeloadSession)
-        {
-            flag = "deload";
-        }
-
-        return new TimeSeriesChartPointItemDto(
-            TimestampIso: point.PerformedAtUtc.ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ", CultureInfo.InvariantCulture),
-            ValueDecimalText: plotted.ToString(CultureInfo.InvariantCulture),
-            FlagCode: flag,
-            SegmentIndex: 0);
     }
 
     private static List<TimeSeriesMarkerItemDto> BuildBiomarkerMarkers(ClinicalBiomarkerChartSpecDto spec)

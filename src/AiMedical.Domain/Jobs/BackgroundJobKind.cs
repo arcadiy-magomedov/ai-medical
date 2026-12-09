@@ -6,14 +6,9 @@ namespace AiMedical.Domain.Jobs;
 public enum BackgroundJobKind
 {
     /// <summary>
-    /// Multi-stage clinical or specialty persona consultation.
+    /// Clinical consultation turn.
     /// </summary>
     ClinicalConsultation = 0,
-
-    /// <summary>
-    /// Personal Trainer coaching and routine prescription turn.
-    /// </summary>
-    TrainerCoaching = 1,
 
     /// <summary>
     /// Hybrid born-digital + Vision-LLM document and prose ingestion.

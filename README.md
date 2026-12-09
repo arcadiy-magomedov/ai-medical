@@ -1,19 +1,19 @@
 # ai-medical
 
-Private Telegram medical and personal-trainer bot that runs on your own machine or Linux server using outbound HTTPS long-polling with zero public inbound ports.
+Private single-chat Telegram medical consultant that runs on your own machine or Linux server using outbound HTTPS long-polling with zero public inbound ports.
 
-- **Private Telegram medical & personal-trainer bot:** Analyzes lab PDFs/images, tracks clinical history, and coaches strength workouts via `/trainer` in your language.
-- **Per-user encrypted SQLite vaults:** Stores each account's records and documents in an isolated SQLCipher database and encrypted blob vault under `--data-root`.
-- **Dedicated specialist Forum Topics & Managed Bots:** Organizes conversations via Telegram Private-Chat Forum Topics (**General Physician**, **Personal Trainer**, **Nutritionist**, **Diabetologist**, plus household dependants via `/dependant add`) with 1-tap topic links (`/topics`) and optional standalone Managed Specialist Bots (`/agents`) where local personas collaborate in-process (`/consult` or automatic consultation).
-- **Native Telegram AI Agent UX:** Streams live "Thinking..." and stage progress drafts (`sendMessageDraft` / `sendRichMessageDraft`) with native Stop cancellation, renders structured Rich Messages (tables & collapsible `<details>` notices), and registers localized `/` menu commands (`setMyCommands`).
-- **Grounded clinical & workout-diary guidance:** Combines deterministic clinical/training math and medical reference citations with logged workout sets, routines, and progress charts.
+- **Single private-chat medical consultant:** Analyzes lab PDFs, specialist notes, and clinical photos in your language with zero Forum Topics setup or managed-bot sprawl.
+- **Per-user encrypted SQLite vaults:** Stores each account's records and documents in an isolated SQLCipher database and AES-256-GCM encrypted blob vault under `--data-root`.
+- **Fast, concise internal specialist routing:** A deterministic pre-flight router selects the optimal clinical focus (**General Physician**, **Diabetologist**, **Clinical Nutritionist**, **Dermatologist**, **Gastroenterologist**, plus automatic **Pediatrics** overlay under age 18) and executes one focused specialist call guarded by a fast deterministic safety and citation gate.
+- **Household profiles in one chat:** Catch DOB/name mismatches on uploaded PDFs and switch between `Self` and family members via `/patients` or `/dependant` in the same private chat.
+- **Native Telegram AI UX:** Streams live stage drafts (`sendMessageDraft`) with native Stop cancellation, renders concise Rich Markdown messages and in-memory PNG trend charts, and supports optional `$0/month` static Mini App intake forms and HITL lab review tables.
 
 ## Setup
 
 ### Prerequisites
 
 - **.NET 10 SDK** (only required when running from source)
-- **Telegram Bot token** from `@BotFather` with **Threaded Mode (Forum Topics)** enabled
+- **Standard Telegram Bot token** from `@BotFather` (no Threaded Mode / Forum Topics required)
 - **One LLM backend:** GitHub Copilot login (`copilot`, default), an OpenAI-compatible API (`openai_compatible`), or Azure AI Foundry (`azure_foundry`)
 
 ### Configuration

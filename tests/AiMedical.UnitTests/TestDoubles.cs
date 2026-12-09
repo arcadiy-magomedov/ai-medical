@@ -12,14 +12,12 @@ using AiMedical.Bot.Host.Transport;
 using AiMedical.Domain.Clinical;
 using AiMedical.Domain.Ports;
 using AiMedical.Domain.Primitives;
-using AiMedical.Domain.Training;
 using AiMedical.Grounding.Orchestration;
 using AiMedical.Grounding.Provenance;
 using AiMedical.Grounding.Security;
 using AiMedical.Harness.Abstractions;
 using AiMedical.Harness.Clinical;
 using AiMedical.Harness.Localization;
-using AiMedical.Harness.Training;
 using AiMedical.Storage.Repositories;
 using AiMedical.Storage.Security;
 using Azure.Core;
@@ -73,15 +71,6 @@ internal static class TestDoubles
             {
                 ControlPlane = ControlRepo,
             };
-            var trainerOrchestrator = new PersonalTrainerHarnessOrchestrator(
-                AgentTransport,
-                EvidenceProvider,
-                timeProvider,
-                logger: loggerFactory?.CreateLogger<PersonalTrainerHarnessOrchestrator>())
-            {
-                PrehydratePrerequisites = true,
-                ControlPlane = ControlRepo,
-            };
 
             Dispatcher = new BotUpdateDispatcher(
                 Transport,
@@ -90,7 +79,6 @@ internal static class TestDoubles
                 connectionFactory,
                 BlobStore,
                 clinicalOrchestrator,
-                trainerOrchestrator,
                 timeProvider,
                 secretRedactor: secretRedactor,
                 logger: logger ?? loggerFactory?.CreateLogger<BotUpdateDispatcher>(),
@@ -849,29 +837,32 @@ internal static class TestDoubles
             TimeProvider timeProvider) =>
             new((req, ct) => DispatchDefaultRoleAsync(req, evidenceProvider, timeProvider, ct));
 
-        public static async Task<object> DispatchDefaultRoleAsync(
+        public static Task<object> DispatchDefaultRoleAsync(
             AgentTurnRequest req,
             StaticBiomedicalEvidenceProvider evidenceProvider,
             TimeProvider timeProvider,
             CancellationToken ct)
         {
+            _ = timeProvider;
+            ct.ThrowIfCancellationRequested();
             string locale = LanguageMirroringService.NormalizeLocale(req.TargetLocale);
-            return req.Role switch
+            object result = req.Role switch
             {
+                AgentRoleKind.ClinicalConsultation or AgentRoleKind.ClinicalSynthesis =>
+                    BuildDefaultGroundedClinicalAdvice(evidenceProvider.ConfiguredChunks[0], locale, req.ScrubbedUserPrompt),
                 AgentRoleKind.ClinicalTriageRouter => new ClinicalTriagePlanDto(false, null, [], false, null, [ClinicalSpecialistKind.EndocrinologyMetabolic], ["chronic kidney disease eGFR KDIGO guideline"]),
                 AgentRoleKind.ClinicalLabAnalyst => new LabAnalystReportDto([], [], [], ["Deterministic ClinicalEngine baseline evaluated."], ["fasting plasma glucose reference interval"]),
                 AgentRoleKind.SpecialistEndocrinology or AgentRoleKind.SpecialistGastroenterology or AgentRoleKind.SpecialistDermatology or AgentRoleKind.SpecialistPediatrics =>
                     new SpecialistOpinionDto(ClinicalSpecialistKind.EndocrinologyMetabolic, ["Aligned with KDIGO and CALIPER intervals."], [], [], [], [evidenceProvider.ConfiguredChunks[0].ChunkId], [LocalizedQuestion(locale)]),
-                AgentRoleKind.ClinicalSynthesis => BuildDefaultGroundedClinicalAdvice(evidenceProvider.ConfiguredChunks[0], locale, req.ScrubbedUserPrompt),
                 AgentRoleKind.ClinicalEntailmentVerifier => new EntailmentVerdictDto(VerdictDecision.Allow, true, true, true, true, [], []),
                 AgentRoleKind.ClinicalVisionIntake => new ClinicalVisionIntakeResultDto(
                     ClinicalVisionImageKind.PhysicalFindingOrSkin,
                     "Localized erythematous papular skin eruption on facial skin without mucosal blistering or gross angioedema; 2D ambient lighting limits induration assessment.",
                     HasVisibleUrgentWarningSign: false),
-                AgentRoleKind.PersonalTrainerCoach => await BuildDefaultTrainerDraftViaToolsAsync(req, locale, timeProvider, ct).ConfigureAwait(false),
-                AgentRoleKind.PersonalTrainerSafetyVerifier => new TrainerSafetyVerdictDto(VerdictDecision.Allow, true, true, true, true, true, true, true, [], []),
                 _ => throw new InvalidOperationException($"Unexpected role {req.Role} in test transport."),
             };
+
+            return Task.FromResult(result);
         }
 
         private static GroundedClinicalAdviceDto BuildDefaultGroundedClinicalAdvice(
@@ -882,6 +873,8 @@ internal static class TestDoubles
             bool isPediatric = scrubbedPrompt.Contains("IsPediatric=True", StringComparison.OrdinalIgnoreCase);
             Guid claimId = UuidV7.NewUuidV7();
             string statement = LocalizedClinicalStatement(locale);
+            string? calcProvId = ExtractFirstCalculationProvenanceId(scrubbedPrompt);
+            bool chunkPresentInPrompt = scrubbedPrompt.Contains(UuidV7.FormatCanonical(chunk.ChunkId), StringComparison.OrdinalIgnoreCase);
 
             return new GroundedClinicalAdviceDto(
                 DetectedLocale: locale,
@@ -895,12 +888,32 @@ internal static class TestDoubles
                     Kind: ClinicalClaimKind.GuidelineRecommendation,
                     Statement: statement,
                     LabObservationIds: [],
-                    CalculationProvenanceIds: [],
-                    EvidenceChunkIds: [chunk.ChunkId],
-                    Citations: [new EvidenceCitationDto(chunk.SourceId, chunk.ChunkId, chunk.Tier, chunk.CanonicalExternalId, chunk.Title)]),
+                    CalculationProvenanceIds: calcProvId is not null ? [calcProvId] : [],
+                    EvidenceChunkIds: chunkPresentInPrompt ? [chunk.ChunkId] : [],
+                    Citations: chunkPresentInPrompt ? [new EvidenceCitationDto(chunk.SourceId, chunk.ChunkId, chunk.Tier, chunk.CanonicalExternalId, chunk.Title)] : []),
                 ],
                 ClarifyingQuestions: [LocalizedQuestion(locale)],
                 DisclaimerText: SafetyDisclaimers.GetClinicalDisclaimer(locale, isPediatric));
+        }
+
+        private static string? ExtractFirstCalculationProvenanceId(string scrubbedPrompt)
+        {
+            const string marker = "AvailableCalculationProvenanceIds (cite ONLY the UUID/key before ' = '): ";
+            int start = scrubbedPrompt.IndexOf(marker, StringComparison.Ordinal);
+            if (start < 0)
+            {
+                return null;
+            }
+
+            string tail = scrubbedPrompt[(start + marker.Length)..];
+            int eq = tail.IndexOf(" = ", StringComparison.Ordinal);
+            if (eq <= 0)
+            {
+                return null;
+            }
+
+            string candidate = tail[..eq].Trim();
+            return candidate.Length > 0 ? candidate : null;
         }
 
         private static string LocalizedClinicalStatement(string locale) =>
@@ -930,167 +943,6 @@ internal static class TestDoubles
                     $"KDIGO eGFR / CALIPER [{locale}]: Creatinin, TSH, HbA1c — status stabil.",
             };
 
-        private static readonly string[] _defaultEquipmentAllowlist = ["barbell_rack", "dumbbells"];
-
-        private static async Task<PersonalTrainerAgentDraftDto> BuildDefaultTrainerDraftViaToolsAsync(
-            AgentTurnRequest req,
-            string locale,
-            TimeProvider timeProvider,
-            CancellationToken ct)
-        {
-            string userMessage = ExtractTrainerUserMessageLine(req.ScrubbedUserPrompt);
-            TrainingGoalDto? goal = await InvokeAllowedToolAsync<TrainingGoalDto>(req, "get_active_training_goal", null, ct).ConfigureAwait(false);
-            ReadOnlyMedicalTrainingProfileDto medical = (await InvokeAllowedToolAsync<ReadOnlyMedicalTrainingProfileDto>(
-                req,
-                "get_readonly_medical_training_profile",
-                null,
-                ct).ConfigureAwait(false))!;
-            bool isYouth = medical.IsPediatricYouthAthlete;
-
-            if (IsConversationalGoalRequest(userMessage))
-            {
-                goal = await InvokeAllowedToolAsync<TrainingGoalDto>(
-                    req,
-                    "set_training_goal",
-                    new Dictionary<string, object?>(StringComparer.Ordinal)
-                    {
-                        ["goalType"] = TrainingGoalType.Hypertrophy,
-                        ["targetSummary"] = userMessage,
-                        ["daysPerWeek"] = 4,
-                        ["sessionMinutes"] = 60,
-                        ["availableEquipment"] = _defaultEquipmentAllowlist,
-                        ["targetWeightKg"] = null,
-                    },
-                    ct).ConfigureAwait(false);
-
-                if (!RequestsRoutinePrescription(userMessage))
-                {
-                    return new PersonalTrainerAgentDraftDto(
-                        TargetLocale: locale,
-                        CoachingMessageLocalized: LocalizedGoalSavedMessage(locale),
-                        ProposedRoutine: null,
-                        DisclaimerText: SafetyDisclaimers.GetPersonalTrainerDisclaimer(locale, isYouth));
-                }
-            }
-
-            TrainingDiaryAnalysisDto diary = (await InvokeAllowedToolAsync<TrainingDiaryAnalysisDto>(
-                req,
-                "get_training_diary_analysis",
-                new Dictionary<string, object?>(StringComparer.Ordinal) { ["lookbackDays"] = 28 },
-                ct).ConfigureAwait(false))!;
-
-            return BuildRoutineTrainerDraft(locale, timeProvider, goal, medical, diary);
-        }
-
-        private static PersonalTrainerAgentDraftDto BuildRoutineTrainerDraft(
-            string locale,
-            TimeProvider timeProvider,
-            TrainingGoalDto? goal,
-            ReadOnlyMedicalTrainingProfileDto medical,
-            TrainingDiaryAnalysisDto diary)
-        {
-            bool isYouth = medical.IsPediatricYouthAthlete;
-            DateTimeOffset nowUtc = timeProvider.GetUtcNow();
-            Guid routineId = UuidV7.NewUuidV7(nowUtc);
-            Guid goalId = goal?.GoalId ?? UuidV7.NewUuidV7(nowUtc);
-
-            HashSet<string> blockedVectors = medical.ActiveInjuriesAndPainHistory
-                .SelectMany(static c => c.ContraindicatedVectorsUnmodified)
-                .ToHashSet(StringComparer.OrdinalIgnoreCase);
-            bool hingeBlocked = blockedVectors.Contains("hinge") || blockedVectors.Contains("romanian_deadlift");
-
-            (string coachMsg, string title, string dayTitle, string exName, string cue, string note) = LocalizedTrainerStrings(locale, hingeBlocked);
-            decimal defaultLoad = hingeBlocked ? 50.0m : 82.5m;
-            var exercise = new PrescribedExerciseDto(
-                ExerciseCode: hingeBlocked ? "seated_cable_row" : "romanian_deadlift",
-                LocalizedDisplayName: exName,
-                MovementPattern: hingeBlocked ? "horizontal_pull" : "hinge",
-                Sets: 3,
-                TargetRepsMin: 8,
-                TargetRepsMax: 10,
-                TargetLoadKg: isYouth && medical.ChronologicalAgeYears < 7 ? null : defaultLoad,
-                TargetRpe: 7.5m,
-                TargetRir: 2,
-                RestSeconds: 120,
-                CoachingAndSafetyCueLocalized: cue);
-
-            var proposal = new TrainingRoutineProposalDto(
-                RoutineId: routineId,
-                GoalId: goalId,
-                Title: title,
-                BasedOnDiaryThroughUtc: diary.BasedOnDiaryThroughUtc,
-                AnalyzedSessionCount: diary.AnalyzedSessionCount,
-                ExertionalRedFlagStopTriggered: false,
-                ExertionalRedFlagEscalationMessage: null,
-                AppliedMedicalConstraintNotes: [note],
-                WorkoutDays: [new PrescribedWorkoutDayDto(1, dayTitle, [exercise])],
-                CalculationProvenanceIds: [diary.CalculationProvenanceIds[0]],
-                EvidenceCitations: [],
-                UserLanguageTag: locale);
-
-            return new PersonalTrainerAgentDraftDto(
-                TargetLocale: locale,
-                CoachingMessageLocalized: coachMsg,
-                ProposedRoutine: proposal,
-                DisclaimerText: SafetyDisclaimers.GetPersonalTrainerDisclaimer(locale, isYouth));
-        }
-
-        private static string ExtractTrainerUserMessageLine(string scrubbedPrompt)
-        {
-            const string marker = "UserMessage: ";
-            int idx = scrubbedPrompt.IndexOf(marker, StringComparison.Ordinal);
-            if (idx < 0)
-            {
-                return scrubbedPrompt.Trim();
-            }
-
-            string tail = scrubbedPrompt[(idx + marker.Length)..];
-            int nl = tail.IndexOf('\n', StringComparison.Ordinal);
-            return (nl >= 0 ? tail[..nl] : tail).Trim();
-        }
-
-        private static bool IsConversationalGoalRequest(string userMessage) =>
-            userMessage.Contains("training goal", StringComparison.OrdinalIgnoreCase)
-            || userMessage.Contains("my goal is", StringComparison.OrdinalIgnoreCase)
-            || userMessage.Contains("цель тренировок", StringComparison.OrdinalIgnoreCase)
-            || userMessage.Contains("моя цель", StringComparison.OrdinalIgnoreCase)
-            || userMessage.Contains("tréninkový cíl", StringComparison.OrdinalIgnoreCase)
-            || userMessage.Contains("můj cíl", StringComparison.OrdinalIgnoreCase);
-
-        private static bool RequestsRoutinePrescription(string userMessage) =>
-            userMessage.Contains("routine", StringComparison.OrdinalIgnoreCase)
-            || userMessage.Contains("программ", StringComparison.OrdinalIgnoreCase)
-            || userMessage.Contains("план", StringComparison.OrdinalIgnoreCase)
-            || userMessage.Contains("rozpis", StringComparison.OrdinalIgnoreCase)
-            || userMessage.Contains("tréninkový blok", StringComparison.OrdinalIgnoreCase);
-
-        private static string LocalizedGoalSavedMessage(string locale) =>
-            locale switch
-            {
-                LanguageMirroringService.EnglishLocale =>
-                    "Training goal saved: hypertrophy, 4 sessions per week at 60 minutes using barbell rack and dumbbells. Ready to log workouts or build your routine.",
-                LanguageMirroringService.RussianLocale =>
-                    "Цель тренировок сохранена: гипертрофия, 4 тренировки в неделю по 60 минут (штанга и гантели). Готов записывать подходы или составить программу.",
-                LanguageMirroringService.CzechLocale =>
-                    "Tréninkový cíl byl uložen: hypertrofie, 4 tréninky týdně po 60 minutách (osa a jednoručky). Můžete zapisovat série nebo požádat o rozpis.",
-                LanguageMirroringService.UkrainianLocale =>
-                    "Мету тренувань збережено: гіпертрофія, 4 тренування на тиждень по 60 хвилин. Готовий записувати підходи або скласти план.",
-                LanguageMirroringService.GermanLocale =>
-                    "Trainingsziel gespeichert: Hypertrophie, 4 Einheiten pro Woche zu je 60 Minuten. Bereit für das Trainingstagebuch oder den Trainingsplan.",
-                LanguageMirroringService.SpanishLocale =>
-                    "Objetivo de entrenamiento guardado: hipertrofia, 4 sesiones semanales de 60 minutos. Listo para registrar series o preparar la rutina.",
-                LanguageMirroringService.FrenchLocale =>
-                    "Objectif d'entraînement enregistré : hypertrophie, 4 séances hebdomadaires de 60 minutes. Prêt à suivre vos séries ou établir le plan.",
-                LanguageMirroringService.PolishLocale =>
-                    "Cel treningowy zapisany: hipertrofia, 4 sesje tygodniowo po 60 minut. Gotowy do zapisu serii lub ułożenia planu.",
-                LanguageMirroringService.ItalianLocale =>
-                    "Obiettivo di allenamento salvato: ipertrofia, 4 sedute settimanali da 60 minuti. Pronto a registrare le serie o creare la scheda.",
-                LanguageMirroringService.PortugueseLocale =>
-                    "Objetivo de treino guardado: hipertrofia, 4 sessões semanais de 60 minutos. Pronto para registar séries ou montar o plano.",
-                _ =>
-                    $"[{locale}] Hypertrophia 4x60 min — status salvat.",
-            };
-
         private static string LocalizedQuestion(string locale) =>
             locale switch
             {
@@ -1116,94 +968,6 @@ internal static class TestDoubles
                     "Quais sintomas adicionais ou suplementos em uso devem ser revistos na próxima consulta médica?",
                 _ =>
                     $"[{locale}] Symptoma / supplementa?",
-            };
-
-        private static (string CoachMsg, string Title, string DayTitle, string ExName, string Cue, string Note) LocalizedTrainerStrings(string locale, bool hingeBlocked) =>
-            locale switch
-            {
-                LanguageMirroringService.EnglishLocale => (
-                    "Your training diary shows steady progression; load is calibrated to your medical safety profile.",
-                    "Posterior Chain Progression Block",
-                    "Day 1 — Hinge & Core Stability",
-                    hingeBlocked ? "Seated Cable Row" : "Romanian Deadlift",
-                    "Maintain a neutral spine and pain-free eccentric control.",
-                    "Applied read-only medical profile checks and <= 15% weekly volume progression cap."),
-                LanguageMirroringService.RussianLocale => (
-                    "Прогресс по дневнику стабилен, нагрузка скорректирована с учётом медицинского профиля.",
-                    "Силовой цикл задней цепи",
-                    "День 1 — Тяговый акцент и корпус",
-                    hingeBlocked ? "Тяга горизонтального блока" : "Румынская тяга",
-                    "Держите нейтральную спину и контролируйте эксцентрическую фазу без боли.",
-                    "Учтены ортопедические ограничения и плавный лимит недельного тоннажа."),
-                LanguageMirroringService.CzechLocale => (
-                    "Tréninkový deník ukazuje plynulý posun, zátěž je upravena podle zdravotního profilu.",
-                    "Silový blok zadního řetězce",
-                    "Den 1 — Tahový vzor a střed těla",
-                    hingeBlocked ? "Přítahy spodní kladky" : "Rumunský mrtvý tah",
-                    "Udržujte neutrální páteř a plynulou kontrolu pohybu bez bolesti.",
-                    "Zohledněna ortopedická omezení a bezpečný limit týdenního objemu."),
-                LanguageMirroringService.UkrainianLocale => (
-                    "Щоденник тренувань показує стабільний прогрес, навантаження узгоджено з медичним профілем.",
-                    "Силовий блок заднього ланцюга",
-                    "День 1 — Тяговий акцент і кор",
-                    hingeBlocked ? "Тяга горизонтального блока" : "Румунська тяга",
-                    "Тримайте нейтральну спину та контрольовану ексцентричну фазу без болю.",
-                    "Враховано ортопедичні обмеження та ліміт тижневого обсягу <= 15%."),
-                LanguageMirroringService.GermanLocale => (
-                    "Das Trainingstagebuch zeigt stetigen Fortschritt; die Belastung ist an das medizinische Sicherheitsprofil angepasst.",
-                    "Kraftblock Hintere Kette",
-                    "Tag 1 — Hüftstreckung und Rumpfstabilität",
-                    hingeBlocked ? "Sitzendes Kabelrudern" : "Rumänisches Kreuzheben",
-                    "Neutrale Wirbelsäule halten und schmerzfreie exzentrische Kontrolle sichern.",
-                    "Medizinisches Sicherheitsprofil und <= 15% Wochenvolumen-Limit berücksichtigt."),
-                _ => LocalizedRomanceOrFallbackTrainerStrings(locale, hingeBlocked),
-            };
-
-        private static (string CoachMsg, string Title, string DayTitle, string ExName, string Cue, string Note) LocalizedRomanceOrFallbackTrainerStrings(string locale, bool hingeBlocked) =>
-            locale switch
-            {
-                LanguageMirroringService.SpanishLocale => (
-                    "El diario de entrenamiento muestra progresión constante; la carga respeta el perfil médico de seguridad.",
-                    "Bloque de Fuerza de Cadena Posterior",
-                    "Día 1 — Bisagra de cadera y estabilidad central",
-                    hingeBlocked ? "Remo sentado en polea" : "Peso muerto rumano",
-                    "Mantenga columna neutra y control excéntrico libre de dolor.",
-                    "Aplicados controles médicos de solo lectura y límite semanal <= 15%."),
-                LanguageMirroringService.FrenchLocale => (
-                    "Le journal d'entraînement montre une progression régulière ; la charge respecte le profil médical.",
-                    "Cycle de Force Chaîne Postérieure",
-                    "Jour 1 — Charnière de hanche et gainage",
-                    hingeBlocked ? "Tirage horizontal assis" : "Soulevé de terre roumain",
-                    "Gardez le rachis neutre et un contrôle excentrique sans douleur.",
-                    "Contraintes médicales en lecture seule et plafond hebdomadaire <= 15% appliqués."),
-                LanguageMirroringService.PolishLocale => (
-                    "Dziennik treningowy wskazuje stabilną progresję; obciążenie dopasowano do profilu medycznego.",
-                    "Blok Siłowy Taśmy Tylnej",
-                    "Dzień 1 — Hip hinge i stabilizacja tułowia",
-                    hingeBlocked ? "Przyciąganie linki wyciągu" : "Martwy ciąg rumuński",
-                    "Utrzymuj neutralny kręgosłup i bezbolesną fazę ekscentryczną.",
-                    "Uwzględniono profil medyczny oraz limit tygodniowej objętości <= 15%."),
-                LanguageMirroringService.ItalianLocale => (
-                    "Il diario di allenamento mostra una progressione costante; il carico rispetta il profilo medico.",
-                    "Blocco Forza Catena Posteriore",
-                    "Giorno 1 — Hip hinge e stabilità del core",
-                    hingeBlocked ? "Pulley basso seduto" : "Stacco rumeno",
-                    "Mantenere colonna neutra e controllo eccentrico senza dolore.",
-                    "Applicati vincoli medici in sola lettura e limite settimanale <= 15%."),
-                LanguageMirroringService.PortugueseLocale => (
-                    "O diário de treino mostra progressão consistente; a carga respeita o perfil médico de segurança.",
-                    "Bloco de Força da Cadeia Posterior",
-                    "Dia 1 — Dobradiça de anca e estabilidade do core",
-                    hingeBlocked ? "Remada baixa sentado" : "Levantamento terra romeno",
-                    "Mantenha coluna neutra e controlo excêntrico sem dor.",
-                    "Aplicadas restrições médicas de leitura e limite semanal <= 15%."),
-                _ => (
-                    $"[{locale}] Progressio stabilis (RPE <= 8.0, RIR >= 2).",
-                    $"[{locale}] Bloc Posterior",
-                    $"[{locale}] 1 — Hinge",
-                    hingeBlocked ? "Cable Row" : "RDL",
-                    $"[{locale}] Spina neutralis.",
-                    $"[{locale}] Limite <= 15%."),
             };
     }
 

@@ -18,7 +18,6 @@ internal sealed class TelegramBotClientAdapter : ITelegramBotTransport
     [
         UpdateType.Message,
         UpdateType.CallbackQuery,
-        UpdateType.ManagedBot,
         UpdateType.StoppedMessageGeneration,
     ];
 
@@ -454,54 +453,6 @@ internal sealed class TelegramBotClientAdapter : ITelegramBotTransport
     }
 
     /// <inheritdoc />
-    public Task<string> GetManagedBotTokenAsync(
-        long managedBotUserId,
-        CancellationToken ct = default)
-    {
-        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(managedBotUserId, 0);
-
-        return ExecuteRedactedAsync(
-            async token =>
-            {
-                string managedToken = await _botClient.GetManagedBotToken(managedBotUserId, token).ConfigureAwait(false);
-                _redactor.RegisterDynamicSecret(managedToken);
-                return managedToken;
-            },
-            ct);
-    }
-
-    /// <inheritdoc />
-    [SuppressMessage("Design", "CA1031:Do not catch general exception types", Justification = "Best-effort managed bot access lockdown logs/continues if API flags are not yet supported on an older bot configuration.")]
-    public async Task SetManagedBotAccessSettingsAsync(
-        long managedBotUserId,
-        bool isAccessRestricted,
-        IReadOnlyList<long>? addedUserIds = null,
-        CancellationToken ct = default)
-    {
-        if (managedBotUserId <= 0)
-        {
-            return;
-        }
-
-        try
-        {
-            await _botClient.SetManagedBotAccessSettings(
-                userId: managedBotUserId,
-                isAccessRestricted: isAccessRestricted,
-                addedUserIds: addedUserIds,
-                cancellationToken: ct).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
-        {
-            throw;
-        }
-        catch
-        {
-            // Owner-only access enforcement is also guaranteed fail-closed in BotUpdateDispatcher.
-        }
-    }
-
-    /// <inheritdoc />
     public Task<int> SendPhotoPngAsync(
         ReadOnlyMemory<byte> pngBytes,
         long chatId,
@@ -662,11 +613,6 @@ internal sealed class TelegramBotClientAdapter : ITelegramBotTransport
             return MapCallbackUpdate(update.Id, callback);
         }
 
-        if (update.ManagedBot is ManagedBotUpdated managedBot)
-        {
-            return MapManagedBotUpdate(update.Id, managedBot);
-        }
-
         if (update.StoppedMessageGeneration is MessageGenerationStopped stopped)
         {
             return MapStoppedGenerationUpdate(update.Id, stopped);
@@ -674,20 +620,6 @@ internal sealed class TelegramBotClientAdapter : ITelegramBotTransport
 
         return null;
     }
-
-    private static BotInboundUpdate MapManagedBotUpdate(int updateId, ManagedBotUpdated managedBot) =>
-        new(
-            UpdateId: updateId,
-            ChatId: managedBot.User.Id,
-            IsPrivateChat: true,
-            SenderUserId: managedBot.User.Id,
-            MessageThreadId: 0,
-            SenderLanguageCode: managedBot.User.LanguageCode,
-            ManagedBotUpdate: new ManagedBotUpdatePayload(
-                OwnerTelegramUserId: managedBot.User.Id,
-                ManagedBotUserId: managedBot.Bot.Id,
-                BotUsername: managedBot.Bot.Username ?? string.Empty,
-                BotDisplayName: managedBot.Bot.FirstName));
 
     private static BotInboundUpdate MapStoppedGenerationUpdate(int updateId, MessageGenerationStopped stopped)
     {

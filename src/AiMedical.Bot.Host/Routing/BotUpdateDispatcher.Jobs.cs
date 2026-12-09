@@ -6,9 +6,7 @@ using AiMedical.Domain.Clinical;
 using AiMedical.Domain.ControlPlane;
 using AiMedical.Domain.Jobs;
 using AiMedical.Domain.Primitives;
-using AiMedical.Domain.Training;
 using AiMedical.Harness.Clinical;
-using AiMedical.Harness.Training;
 using AiMedical.Storage.Repositories;
 using Microsoft.Extensions.Logging;
 
@@ -77,10 +75,6 @@ internal sealed partial class BotUpdateDispatcher
             return false;
         }
 
-        BackgroundJobKind kind = inbox.TopicPurpose == TopicPurpose.PersonalTrainer
-            ? BackgroundJobKind.TrainerCoaching
-            : BackgroundJobKind.ClinicalConsultation;
-
         _ = await _jobRepository.EnqueueOrGetJobAsync(
             inbox.UserId,
             new EnqueueBackgroundJobRequest(
@@ -94,7 +88,7 @@ internal sealed partial class BotUpdateDispatcher
                 TopicPurpose: inbox.TopicPurpose,
                 DedicatedBotUserId: null,
                 AuthAllowlistRevision: inbox.AllowlistRevision,
-                JobKind: kind,
+                JobKind: BackgroundJobKind.ClinicalConsultation,
                 InputEnvelopeJson: inbox.EnvelopeJson,
                 CreatedAtUtc: inbox.CreatedAtUtc),
             ct).ConfigureAwait(false);
@@ -206,31 +200,7 @@ internal sealed partial class BotUpdateDispatcher
             return false;
         }
 
-        if (claimed.JobKind == BackgroundJobKind.TrainerCoaching)
-        {
-            return await ReplayTrainerJobAsync(account, claimed, patient, envelope, ct).ConfigureAwait(false);
-        }
-
         return await ReplayClinicalJobAsync(account, claimed, patient, envelope, ct).ConfigureAwait(false);
-    }
-
-    private async Task<bool> ReplayTrainerJobAsync(
-        AccountRecord account,
-        BackgroundJobRecord claimed,
-        PatientProfile patient,
-        DurableTurnEnvelope envelope,
-        CancellationToken ct)
-    {
-        SqliteTrainerPatientScope trainerScope = CreateTrainerScope(
-            account.UserId, patient, envelope.TelegramChatId, envelope.MessageThreadId, envelope.DetectedLocale);
-        IReadOnlySet<string> names = await ResolveKnownPatientNamesAsync(account.UserId, patient, ct).ConfigureAwait(false);
-        PersonalTrainerTurnResultDto result = await _trainerOrchestrator
-            .ExecuteTurnAsync(trainerScope, envelope.PromptText, elicitationBridge: null, names, consultationBroker: null, progressSink: null, ct)
-            .ConfigureAwait(false);
-        ExactClinicalAge age = patient.GetCurrentAge(_timeProvider);
-        string markdown = RichMessageFormatter.FormatTrainerTurnMarkdown(patient, age, result, [], envelope.DetectedLocale);
-        return await StageAndDeliverOutboxAsync(account.UserId, claimed, new DurableOutboxPayload(markdown, []), draft: null, ct)
-            .ConfigureAwait(false);
     }
 
     private async Task<bool> ReplayClinicalJobAsync(
@@ -262,7 +232,6 @@ internal sealed partial class BotUpdateDispatcher
                     elicitationBridge: null,
                     clinNames,
                     envelope.ActivePersona,
-                    consultationBroker: null,
                     progressSink: null,
                     recoveredAttachments,
                     miniAppIntakeBridge: null,
@@ -273,7 +242,7 @@ internal sealed partial class BotUpdateDispatcher
             PatientProfile latestPatient = await clinicalScope.GetPatientProfileAsync(ct).ConfigureAwait(false);
             ExactClinicalAge latestAge = latestPatient.GetCurrentAge(_timeProvider);
             string clinMarkdown = RichMessageFormatter.FormatClinicalTurnMarkdown(
-                envelope.ActivePersona, latestPatient, latestAge, clinResult, [], envelope.DetectedLocale);
+                latestPatient, latestAge, clinResult, envelope.DetectedLocale);
             string[] chartLoincs = clinResult.Advice.RequestedCharts?
                 .Select(static c => c.LoincCode?.Value)
                 .OfType<string>()

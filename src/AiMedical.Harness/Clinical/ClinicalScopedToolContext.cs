@@ -39,11 +39,6 @@ public sealed record ClinicalScopedToolContext(
     public SpecialistPersonaKind ActivePersona { get; init; } = SpecialistPersonaKind.GeneralPhysician;
 
     /// <summary>
-    /// Gets or initializes the optional bounded local persona consultation broker for specialist-to-specialist collaboration.
-    /// </summary>
-    public ISpecialistConsultationBroker? ConsultationBroker { get; init; }
-
-    /// <summary>
     /// Gets or initializes the optional real-time streaming progress sink.
     /// </summary>
     public ITurnProgressSink? ProgressSink { get; init; }

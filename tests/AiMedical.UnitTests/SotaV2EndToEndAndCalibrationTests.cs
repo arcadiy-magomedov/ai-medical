@@ -43,32 +43,6 @@ public sealed partial class SotaV2EndToEndAndCalibrationTests : IDisposable
     }
 
     [Fact]
-    [Trait("Tier", "Unit")]
-    public async Task ManagedBotHostManager_DoubleDisposeAsync_IsIdempotent_AndNeverThrowsObjectDisposed_Async()
-    {
-        SqlCipherConnectionFactory connFactory = new(_keyManager);
-        using DisposableHostGraph graph = new(_keyManager, connFactory, _workspace.Clock);
-        IOptions<TelegramOptions> tgOptions = Options.Create(new TelegramOptions
-        {
-            BotToken = TestConstants.GuardSafeTelegramBotToken,
-            BotUsername = TestConstants.DefaultBotUsername,
-        });
-
-        ManagedBotHostManager manager = new(
-            graph.Transport,
-            new StubManagedBotTransportFactory(),
-            graph.ControlRepo,
-            graph.Dispatcher,
-            tgOptions,
-            new BotSecretRedactor(),
-            NullLogger<ManagedBotHostManager>.Instance);
-
-        await manager.DisposeAsync().ConfigureAwait(true);
-        await manager.DisposeAsync().ConfigureAwait(true);
-        Assert.Null(manager.CoordinatorIdentity);
-    }
-
-    [Fact]
     public async Task DurableJobEngine_LeaseFencing_EffectReceipts_AndOutbox_EnforceSingleOwnerDelivery_Async()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
@@ -395,9 +369,4 @@ public sealed partial class SotaV2EndToEndAndCalibrationTests : IDisposable
             lo,
             hi,
             method);
-
-    private sealed class StubManagedBotTransportFactory : IManagedBotTransportFactory
-    {
-        public ITelegramBotTransport CreateTransportForToken(string botToken) => new FakeTelegramBotTransport();
-    }
 }

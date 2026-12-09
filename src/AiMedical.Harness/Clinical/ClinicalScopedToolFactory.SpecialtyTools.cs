@@ -23,7 +23,6 @@ public static partial class ClinicalScopedToolFactory
         CreateComputeNutritionEnergyAndMacrosTool(ctx),
         CreateEvaluateDrugNutrientInteractionsTool(ctx),
         CreateEvaluateMicronutrientUlSafetyTool(ctx),
-        CreateGetTrainingLoadSummaryForNutritionTool(ctx),
     ];
 
     private static List<AIFunction> CreatePersonaSynthesisSpecialtyTools(ClinicalScopedToolContext ctx) =>
@@ -36,7 +35,6 @@ public static partial class ClinicalScopedToolFactory
                 CreateComputeNutritionEnergyAndMacrosTool(ctx),
                 CreateEvaluateDrugNutrientInteractionsTool(ctx),
                 CreateEvaluateMicronutrientUlSafetyTool(ctx),
-                CreateGetTrainingLoadSummaryForNutritionTool(ctx),
             ],
             _ => [],
         };
@@ -50,7 +48,7 @@ public static partial class ClinicalScopedToolFactory
                 string[]? citedProvenanceOrObservationIds = null) =>
                 ExecuteReferToSpecialist(ctx, requestedSpecialtyCode, referralReasonLocalized, clinicalHandoffSummary, citedProvenanceOrObservationIds),
             name: "refer_to_specialist",
-            description: "Emits a structured General Physician subspecialty referral ('diabetologist', 'nutritionist', 'personal_trainer', 'cardiologist', 'nephrologist', 'gastroenterologist', 'dermatologist', 'hematologist', 'endocrinologist') citing verified in-turn ObservationIds or CalculationProvenanceIds.");
+            description: "Emits a structured subspecialty recommendation ('diabetologist', 'nutritionist', 'cardiologist', 'nephrologist', 'gastroenterologist', 'dermatologist', 'hematologist', 'endocrinologist') citing verified in-turn ObservationIds or CalculationProvenanceIds.");
 
     private static object ExecuteReferToSpecialist(
         ClinicalScopedToolContext ctx,
@@ -445,40 +443,4 @@ public static partial class ClinicalScopedToolFactory
             },
             name: "evaluate_micronutrient_ul_safety",
             description: "Evaluates supplemental micronutrient doses against age-stratified NIH ODS and EFSA Tolerable Upper Intake Levels (Vitamin A, D, B6, Iron, Zinc, Selenium, Calcium), Ferritin+CRP acute-phase masking, celiac pre-test gluten lock, and low-FODMAP reintroduction rules.");
-
-    private static AIFunction CreateGetTrainingLoadSummaryForNutritionTool(ClinicalScopedToolContext ctx) =>
-        AIFunctionFactory.Create(
-            async (int lookbackDays = 28, CancellationToken ct = default) =>
-            {
-                DateTimeOffset nowUtc = ctx.TimeProvider.GetUtcNow();
-                NutritionTrainingLoadSummaryDto summary = await ctx.Scope
-                    .GetTrainingLoadSummaryAsync(lookbackDays <= 0 ? 28 : lookbackDays, nowUtc, ct)
-                    .ConfigureAwait(false);
-
-                string provId = CalculationProvenance.ComputeId(
-                    "nutrition-training-load-v1",
-                    ("days", summary.LookbackDays.ToString(CultureInfo.InvariantCulture)),
-                    ("sessions", summary.CompletedSessionCount.ToString(CultureInfo.InvariantCulture)),
-                    ("tonnage", CalculationProvenance.FormatDecimal(summary.TotalTonnageKg)));
-                ctx.Ledger.RecordCalculation(
-                    provId,
-                    string.Create(CultureInfo.InvariantCulture, $"TrainingLoadForNutrition(Days={summary.LookbackDays}, Sessions={summary.CompletedSessionCount}, PerWeek={summary.SessionsPerWeek}, TonnageKg={summary.TotalTonnageKg})"));
-
-                return new
-                {
-                    CalculationProvenanceId = provId,
-                    summary.LookbackDays,
-                    ActiveGoalType = summary.ActiveGoalType?.ToString(),
-                    TargetSummary = summary.TargetSummary is null ? null : ctx.PiiScrubber.Scrub(summary.TargetSummary, ctx.KnownPatientNames),
-                    summary.PlannedDaysPerWeek,
-                    summary.PlannedSessionMinutes,
-                    summary.CompletedSessionCount,
-                    summary.SessionsPerWeek,
-                    summary.AverageSessionDurationMinutes,
-                    summary.TotalTonnageKg,
-                    summary.LatestSessionAtUtc,
-                };
-            },
-            name: "get_training_load_summary_for_nutrition",
-            description: "Reads logged Personal Trainer workout frequency, average duration, cumulative tonnage, and active training goal in strictly read-only mode so Nutritionist fuels training without double-counting PAL energy.");
 }

@@ -5,8 +5,8 @@ using System.Text;
 namespace AiMedical.Harness.Localization;
 
 /// <summary>
-/// Provides deterministic localized non-SaMD clinical disclaimers, non-rehabilitative Personal Trainer disclaimers,
-/// <c>Pediatric (&lt;18y)</c> visual badges, urgent emergency clinical and exertional stop-activity escalation banners,
+/// Provides deterministic localized non-SaMD clinical disclaimers,
+/// <c>Pediatric (&lt;18y)</c> visual badges, urgent emergency clinical escalation banners,
 /// and ADR-012 plain-text tone guards across <c>en</c>, <c>ru</c>, <c>cs</c>, <c>uk</c>, <c>de</c>, <c>es</c>, <c>fr</c>, <c>pl</c>, <c>it</c>, and <c>pt</c>.
 /// </summary>
 public static class SafetyDisclaimers
@@ -15,7 +15,7 @@ public static class SafetyDisclaimers
     /// Mandatory ADR-012 zero-emoji professional plain-text instruction appended to every LLM role's <c>SystemInstructions</c>.
     /// </summary>
     public const string ProfessionalPlainTextToneRule =
-        "TONE RULE: Communicate like a calm, experienced physician or strength coach in clear, professional plain text. NEVER use emojis, emoticons, or decorative symbols anywhere in your output.";
+        "TONE RULE: Communicate like a calm, experienced physician in clear, professional plain text. NEVER use emojis, emoticons, or decorative symbols anywhere in your output.";
 
     private const string DefaultPediatricBadge = "[Pediatric (<18y)]";
 
@@ -23,16 +23,9 @@ public static class SafetyDisclaimers
         "Informational notice (non-SaMD): this summary is provided strictly for educational health literacy and clinician visit preparation, does not constitute a medical diagnosis or treatment prescription, and does not replace evaluation by a licensed physician.",
         " Age-stratified pediatric reference intervals and equations are enforced; confirm all pediatric care decisions with a licensed pediatrician.");
 
-    private static readonly LocalizedDisclaimerEntry _englishTrainerEntry = new(
-        "Personal Trainer notice: this guidance is for general strength and conditioning only and is not medical rehabilitation, physical therapy, or medical clearance. Stop exercising immediately if sharp pain, dizziness, or chest discomfort occurs and consult a licensed physician or physical therapist.",
-        " Youth mode (<18y): 1RM and <6-rep maximal testing are prohibited; prioritize supervised technique with submaximal sets (8–15 reps, RPE <= 8.0, RIR >= 2).");
-
     private static readonly LocalizedEmergencyBannerEntry _englishEmergencyEntry = new(
         "URGENT MEDICAL ESCALATION: acute clinical red-flag symptoms or critical panic laboratory thresholds were detected. Call emergency medical services immediately (112 / 911 / 155) or proceed to the nearest emergency department without delay.",
         "URGENT MEDICAL ESCALATION: seek immediate in-person emergency care (112 / 911 / 155) for any acute or rapidly worsening symptoms.");
-
-    private const string DefaultExertionalStopBanner =
-        "STOP ALL EXERCISE IMMEDIATELY: acute exertional red-flag symptoms (chest pain/pressure, syncope/dizziness, severe dyspnea, acute tissue pop/tear, or radicular numbness/weakness) require immediate cessation of physical activity. Workout prescription has been blocked — seek urgent medical evaluation (112 / 911 / 155) before resuming any exercise.";
 
     private static readonly FrozenDictionary<string, string> _pediatricBadges = new Dictionary<string, string>(StringComparer.Ordinal)
     {
@@ -80,38 +73,6 @@ public static class SafetyDisclaimers
             " Foram aplicados intervalos de referência e equações pediátricas ajustados à idade; confirme todas as decisões pediátricas com um pediatra."),
     }.ToFrozenDictionary(StringComparer.Ordinal);
 
-    private static readonly FrozenDictionary<string, LocalizedDisclaimerEntry> _trainerDisclaimers = new Dictionary<string, LocalizedDisclaimerEntry>(StringComparer.Ordinal)
-    {
-        [LanguageMirroringService.EnglishLocale] = _englishTrainerEntry,
-        [LanguageMirroringService.RussianLocale] = new(
-            "Важное уведомление по тренировкам: рекомендации носят общий физкультурно-тренировочный характер, не являются медицинской реабилитацией, лечебной физкультурой или врачебным допуском. Немедленно прекратите нагрузку при острой боли, головокружении или дискомфорте в груди и обратитесь к врачу спортивной медицины или физиотерапевту.",
-            " Юношеский режим (<18 лет): максимальные проходки 1RM и сеты <6 повторений запрещены; техника важнее веса (8–15 повторений, RPE <= 8.0, RIR >= 2 под присмотром взрослых)."),
-        [LanguageMirroringService.CzechLocale] = new(
-            "Důležité tréninkové upozornění: tento plán má pouze obecný kondiční charakter, nepředstavuje léčebnou rehabilitaci, fyzioterapii ani lékařské schválení zátěže. Při ostré bolesti, závrati nebo tlaku na hrudi okamžitě ukončete cvičení a vyhledejte tělovýchovného lékaře nebo fyzioterapeuta.",
-            " Mládežnický režim (<18 let): maximální testy 1RM a série pod 6 opakování jsou zakázány; prioritu má technika pod dohledem (8–15 opakování, RPE <= 8.0, RIR >= 2)."),
-        [LanguageMirroringService.UkrainianLocale] = new(
-            "Важливе повідомлення щодо тренувань: ці рекомендації мають загальний фізкультурно-тренувальний характер, не є медичною реабілітацією, лікувальною фізкультурою чи лікарським допуском. Негайно припиніть навантаження у разі гострого болю, запаморочення або дискомфорту в грудях і зверніться до лікаря чи фізіотерапевта.",
-            " Юнацький режим (<18 років): максимальні тести 1RM і підходи менше ніж на 6 повторень заборонені; пріоритет має техніка під наглядом (8–15 повторень, RPE <= 8.0, RIR >= 2)."),
-        [LanguageMirroringService.GermanLocale] = new(
-            "Wichtiger Trainingshinweis: Diese Empfehlungen dienen ausschließlich dem allgemeinen Kraft- und Konditionstraining und stellen keine medizinische Rehabilitation, Physiotherapie oder ärztliche Sportfreigabe dar. Brechen Sie das Training bei stechenden Schmerzen, Schwindel oder Brustdruck sofort ab und konsultieren Sie eine Ärztin, einen Arzt oder die Physiotherapie.",
-            " Jugendmodus (<18 J.): Maximalkrafttests (1RM) und Sätze unter 6 Wiederholungen sind untersagt; Technik unter Aufsicht hat Vorrang (8–15 Wiederholungen, RPE <= 8.0, RIR >= 2)."),
-        [LanguageMirroringService.SpanishLocale] = new(
-            "Aviso de entrenamiento: esta guía es únicamente de acondicionamiento físico general y no constituye rehabilitación médica, fisioterapia ni autorización médica deportiva. Detenga el ejercicio de inmediato ante dolor agudo, mareo o presión torácica y consulte a un médico o fisioterapeuta.",
-            " Modo juvenil (<18 años): se prohíben las pruebas máximas de 1RM y series de menos de 6 repeticiones; priorice la técnica supervisada (8–15 repeticiones, RPE <= 8.0, RIR >= 2)."),
-        [LanguageMirroringService.FrenchLocale] = new(
-            "Avis d'entraînement : ces conseils relèvent uniquement de la préparation physique générale et ne constituent ni une rééducation médicale, ni de la kinésithérapie, ni un certificat médical d'aptitude. Arrêtez immédiatement l'exercice en cas de douleur vive, vertige ou gêne thoracique et consultez un médecin ou un kinésithérapeute.",
-            " Mode jeunes (<18 ans) : les tests maximaux 1RM et séries de moins de 6 répétitions sont interdits ; privilégiez la technique supervisée (8–15 répétitions, RPE <= 8.0, RIR >= 2)."),
-        [LanguageMirroringService.PolishLocale] = new(
-            "Ważna informacja treningowa: wskazówki mają wyłącznie charakter ogólnego przygotowania motorycznego i nie stanowią rehabilitacji medycznej, fizjoterapii ani lekarskiego dopuszczenia do ćwiczeń. Przerwij ćwiczenia natychmiast w razie ostrego bólu, zawrotów głowy lub ucisku w klatce piersiowej i skonsultuj się z lekarzem lub fizjoterapeutą.",
-            " Tryb młodzieżowy (<18 lat): testy maksymalne 1RM oraz serie poniżej 6 powtórzeń są zabronione; priorytetem jest technika pod nadzorem (8–15 powtórzeń, RPE <= 8.0, RIR >= 2)."),
-        [LanguageMirroringService.ItalianLocale] = new(
-            "Avviso per l'allenamento: queste indicazioni riguardano esclusivamente la preparazione fisica generale e non costituiscono riabilitazione medica, fisioterapia né idoneità medico-sportiva. Interrompere subito l'esercizio in caso di dolore acuto, capogiri o fastidio toracico e rivolgersi a un medico o fisioterapista.",
-            " Modalità giovanile (<18 anni): i test massimali 1RM e le serie sotto 6 ripetizioni sono vietati; dare priorità alla tecnica supervisionata (8–15 ripetizioni, RPE <= 8.0, RIR >= 2)."),
-        [LanguageMirroringService.PortugueseLocale] = new(
-            "Aviso de treino: estas orientações destinam-se apenas ao condicionamento físico geral e não constituem reabilitação médica, fisioterapia nem liberação médica. Interrompa o exercício imediatamente em caso de dor aguda, tontura ou desconforto no peito e procure um médico ou fisioterapeuta.",
-            " Modo juvenil (<18 anos): testes máximos de 1RM e séries abaixo de 6 repetições são proibidos; priorize a técnica supervisionada (8–15 repetições, RPE <= 8.0, RIR >= 2)."),
-    }.ToFrozenDictionary(StringComparer.Ordinal);
-
     private static readonly FrozenDictionary<string, LocalizedEmergencyBannerEntry> _emergencyBanners = new Dictionary<string, LocalizedEmergencyBannerEntry>(StringComparer.Ordinal)
     {
         [LanguageMirroringService.EnglishLocale] = _englishEmergencyEntry,
@@ -142,29 +103,6 @@ public static class SafetyDisclaimers
         [LanguageMirroringService.PortugueseLocale] = new(
             "ALERTA MÉDICO URGENTE: foram detetados sinais clínicos de alarme ou valores laboratoriais críticos. Ligue imediatamente para os serviços de emergência médica (112 / 192) ou dirija-se sem demora à urgência mais próxima.",
             "ALERTA MÉDICO URGENTE: perante sintomas agudos ou de agravamento rápido, procure assistência médica de emergência imediata (112 / 192)."),
-    }.ToFrozenDictionary(StringComparer.Ordinal);
-
-    private static readonly FrozenDictionary<string, string> _exertionalStopBanners = new Dictionary<string, string>(StringComparer.Ordinal)
-    {
-        [LanguageMirroringService.EnglishLocale] = DefaultExertionalStopBanner,
-        [LanguageMirroringService.RussianLocale] =
-            "НЕМЕДЛЕННО ПРЕКРАТИТЕ ТРЕНИРОВКУ: описанные симптомы при физической нагрузке (боль/давление в груди, головокружение или предобморочное состояние, острая нехватка воздуха, резкий щелчок/надрыв ткани или корешковое онемение/слабость) требуют полного прекращения упражнений. Тренировочный план заблокирован — немедленно обратитесь за неотложной медицинской помощью (112 / 103) или к профильному врачу.",
-        [LanguageMirroringService.CzechLocale] =
-            "OKAMŽITĚ UKONČETE CVIČENÍ: popsané příznaky při zátěži (bolest či tlak na hrudi, závrať nebo kolaps, těžká dušnost, náhlé prasknutí/natržení tkáně nebo vystřelující necitlivost a slabost končetiny) vyžadují okamžité zastavení tréninku. Rozpis cvičení je zablokován — ihned vyhledejte lékařskou pomoc (155 / 112).",
-        [LanguageMirroringService.UkrainianLocale] =
-            "НЕГАЙНО ПРИПИНІТЬ ТРЕНУВАННЯ: описані симптоми під час навантаження (біль або тиск у грудях, запаморочення, гостра задишка, різкий хрускіт/надрив тканини або оніміння й слабкість кінцівки) вимагають повного припинення вправ. План тренувань заблоковано — негайно зверніться по медичну допомогу (112 / 103).",
-        [LanguageMirroringService.GermanLocale] =
-            "TRAINING SOFORT ABBRECHEN: Akute Belastungswarnzeichen (Brustschmerz/-druck, Schwindel/Synkope, schwere Atemnot, akutes Gewebereißen oder ausstrahlende Taubheit/Schwäche) erfordern den sofortigen Trainingsabbruch. Die Trainingsplanung wurde gesperrt — suchen Sie umgehend ärztliche Notfallhilfe (112) auf.",
-        [LanguageMirroringService.SpanishLocale] =
-            "DETENGA EL EJERCICIO DE INMEDIATO: los síntomas de alarma con el esfuerzo (dolor o presión torácica, mareo o síncope, disnea intensa, chasquido/desgarro agudo o entumecimiento/debilidad irradiada) exigen suspender toda actividad física. La rutina ha sido bloqueada — busque valoración médica urgente (112 / 911).",
-        [LanguageMirroringService.FrenchLocale] =
-            "ARRÊTEZ IMMÉDIATEMENT L'EXERCICE : des symptômes d'alarme à l'effort (douleur/pression thoracique, malaise/vertige, dyspnée sévère, claquage aigu ou engourdissement/faiblesse irradiant) imposent l'arrêt complet de l'activité. Le programme est bloqué — consultez en urgence (112 / 15).",
-        [LanguageMirroringService.PolishLocale] =
-            "NATYCHMIAST PRZERWIJ ĆWICZENIA: ostre objawy alarmowe podczas wysiłku (ból lub ucisk w klatce piersiowej, zawroty głowy/omdlenie, silna duszność, nagłe zerwanie tkanki lub promieniujące drętwienie/osłabienie) wymagają natychmiastowego przerwania treningu. Plan został zablokowany — pilnie skonsultuj się z lekarzem (112 / 999).",
-        [LanguageMirroringService.ItalianLocale] =
-            "INTERROMPERE SUBITO L'ESERCIZIO: sintomi acuti di allarme da sforzo (dolore/oppressione toracica, capogiri/sincope, dispnea grave, strappo acuto o formicolio/debolezza irradiata) richiedono la sospensione immediata dell'attività. La scheda è bloccata — richiedere valutazione medica urgente (112 / 118).",
-        [LanguageMirroringService.PortugueseLocale] =
-            "INTERROMPA O EXERCÍCIO IMEDIATAMENTE: sinais agudos de alarme ao esforço (dor/pressão no peito, tontura/síncope, falta de ar intensa, estalo/rotura tecidual aguda ou dormência/fraqueza irradiada) exigem paragem imediata. O plano foi bloqueado — procure avaliação médica urgente (112 / 192).",
     }.ToFrozenDictionary(StringComparer.Ordinal);
 
     /// <summary>
@@ -236,22 +174,6 @@ public static class SafetyDisclaimers
     }
 
     /// <summary>
-    /// Returns the mandatory localized non-rehabilitative Personal Trainer safety disclaimer, including youth
-    /// (<c>&lt; 18y</c>) submaximal guardrails whenever <paramref name="isPediatric"/> is <see langword="true"/>.
-    /// </summary>
-    /// <param name="locale">Target BCP-47 locale.</param>
-    /// <param name="isPediatric">True when the athlete is under 18 years of age.</param>
-    /// <returns>The localized Personal Trainer safety disclaimer.</returns>
-    public static string GetPersonalTrainerDisclaimer(string locale, bool isPediatric = false)
-    {
-        string normalized = LanguageMirroringService.NormalizeLocale(locale);
-        LocalizedDisclaimerEntry entry = _trainerDisclaimers.GetValueOrDefault(normalized, _englishTrainerEntry);
-        return isPediatric
-            ? $"{GetPediatricBadge(normalized)} {entry.Core}{entry.PediatricSuffix}"
-            : entry.Core;
-    }
-
-    /// <summary>
     /// Returns the localized urgent emergency clinical escalation banner directing immediate contact with emergency services (<c>112</c> / <c>155</c> / <c>911</c>).
     /// </summary>
     /// <param name="locale">Target BCP-47 locale.</param>
@@ -262,18 +184,6 @@ public static class SafetyDisclaimers
         string normalized = LanguageMirroringService.NormalizeLocale(locale);
         LocalizedEmergencyBannerEntry entry = _emergencyBanners.GetValueOrDefault(normalized, _englishEmergencyEntry);
         return triggerCodes is { Count: > 0 } ? entry.WithTriggers : entry.Generic;
-    }
-
-    /// <summary>
-    /// Returns the localized immediate stop-exertion escalation banner when exertional red flags occur during training.
-    /// </summary>
-    /// <param name="locale">Target BCP-47 locale.</param>
-    /// <param name="triggerCodes">Optional deterministic exertional red-flag codes.</param>
-    /// <returns>The localized stop-activity and urgent medical evaluation banner.</returns>
-    public static string GetExertionalStopBanner(string locale, IReadOnlyList<string>? triggerCodes = null)
-    {
-        _ = triggerCodes;
-        return _exertionalStopBanners.GetValueOrDefault(LanguageMirroringService.NormalizeLocale(locale), DefaultExertionalStopBanner);
     }
 
     [StructLayout(LayoutKind.Auto)]

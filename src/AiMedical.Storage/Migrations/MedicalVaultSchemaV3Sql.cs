@@ -336,11 +336,10 @@ internal static class MedicalVaultSchemaV3Sql
             patient_id            TEXT    NOT NULL,
             parent_job_id         TEXT,
             bound_extraction_id   TEXT,
-            bound_routine_id      TEXT,
             telegram_chat_id      INTEGER NOT NULL,
             message_thread_id     INTEGER NOT NULL,
             topic_purpose         TEXT    NOT NULL
-                                  CHECK (topic_purpose IN ('clinical', 'personal_trainer', 'nutritionist', 'diabetologist')),
+                                  CHECK (topic_purpose IN ('clinical', 'nutritionist', 'diabetologist')),
             mode                  TEXT    NOT NULL
                                   CHECK (mode IN ('collect', 'display_and_track')),
             primary_kind          TEXT    NOT NULL,
@@ -356,8 +355,7 @@ internal static class MedicalVaultSchemaV3Sql
             updated_at_utc        TEXT    NOT NULL,
             UNIQUE (patient_id, ui_session_id),
             FOREIGN KEY (patient_id) REFERENCES patients(patient_id) ON DELETE CASCADE,
-            FOREIGN KEY (patient_id, bound_extraction_id) REFERENCES extractions(patient_id, extraction_id) ON DELETE CASCADE,
-            FOREIGN KEY (patient_id, bound_routine_id) REFERENCES training_routines(patient_id, routine_id) ON DELETE CASCADE
+            FOREIGN KEY (patient_id, bound_extraction_id) REFERENCES extractions(patient_id, extraction_id) ON DELETE CASCADE
         ) STRICT;
 
         CREATE INDEX IF NOT EXISTS ix_ui_sessions_active_status

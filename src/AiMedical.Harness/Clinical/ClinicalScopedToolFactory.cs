@@ -34,6 +34,7 @@ public static partial class ClinicalScopedToolFactory
 
         IReadOnlyList<AIFunction> rawTools = role switch
         {
+            AgentRoleKind.ClinicalConsultation => CreateConsultationTools(context),
             AgentRoleKind.ClinicalTriageRouter => [.. CreateTriageVaultReadTools(context), .. CreateDataGatedFlatQueryTools(context), .. CreateTriageSpecialtyTools(context), CreateUpdatePatientDemographicsTool(context), CreatePresentIntakeFormTool(context)],
             AgentRoleKind.ClinicalLabAnalyst => [.. CreateVaultReadTools(context), .. CreateDataGatedFlatQueryTools(context), .. CreateCalculatorTools(context), .. CreateDomainSpecialtyCalculatorTools(context), CreateComputeSeriesComparisonTool(context), CreateCodeExecSandboxTool(context)],
             AgentRoleKind.SpecialistEndocrinology
@@ -47,6 +48,19 @@ public static partial class ClinicalScopedToolFactory
 
         return TelemetryDelegatingAIFunction.WrapAll(rawTools, context.TimeProvider);
     }
+
+    private static List<AIFunction> CreateConsultationTools(ClinicalScopedToolContext ctx) =>
+    [
+        .. CreateVaultReadTools(ctx),
+        .. CreateDataGatedFlatQueryTools(ctx),
+        .. CreateCalculatorTools(ctx),
+        .. CreateDomainSpecialtyCalculatorTools(ctx),
+        CreateComputeSeriesComparisonTool(ctx),
+        CreateCodeExecSandboxTool(ctx),
+        CreateBiomedicalSearchTool(ctx),
+        CreateUpdatePatientDemographicsTool(ctx),
+        CreatePresentIntakeFormTool(ctx),
+    ];
 
     private static AIFunction CreatePresentIntakeFormTool(ClinicalScopedToolContext ctx) =>
         PresentIntakeFormToolBuilder.Create(
@@ -66,60 +80,14 @@ public static partial class ClinicalScopedToolFactory
             ctx.MiniAppIntakeBridge,
             sub => ctx.Ledger.RecordIntakeSubmission(sub, ctx.PiiScrubber, ctx.KnownPatientNames));
 
-    private static List<AIFunction> CreateSynthesisTools(ClinicalScopedToolContext ctx)
-    {
-        List<AIFunction> tools = [.. CreateVaultReadTools(ctx), .. CreateDataGatedFlatQueryTools(ctx), .. CreatePersonaSynthesisSpecialtyTools(ctx), CreateComputeSeriesComparisonTool(ctx), CreateBiomedicalSearchTool(ctx)];
-        if (ctx.ConsultationBroker is { } broker && broker.CurrentDepth < broker.MaxDepth)
-        {
-            tools.Add(CreateConsultSpecialistPersonaTool(ctx, broker));
-        }
-
-        return tools;
-    }
-
-    private static AIFunction CreateConsultSpecialistPersonaTool(
-        ClinicalScopedToolContext ctx,
-        ISpecialistConsultationBroker broker) =>
-        AIFunctionFactory.Create(
-            async (string targetPersona, string question, CancellationToken ct) =>
-            {
-                if (!SpecialistPersonaPromptCatalog.TryParsePersonaAlias(targetPersona, out SpecialistPersonaKind target))
-                {
-                    return new
-                    {
-                        Status = "invalid_persona",
-                        TargetPersona = string.Empty,
-                        Summary = "Supported local specialist personas: general_physician, personal_trainer, nutritionist, diabetologist.",
-                        Citations = (IReadOnlyList<string>)[],
-                    };
-                }
-
-                if (target == ctx.ActivePersona)
-                {
-                    return new
-                    {
-                        Status = "self_consultation_blocked",
-                        TargetPersona = target.ToString(),
-                        Summary = "Cannot consult the currently active persona recursively.",
-                        Citations = (IReadOnlyList<string>)[],
-                    };
-                }
-
-                string scrubbedQuestion = ctx.PiiScrubber.Scrub(question, ctx.KnownPatientNames);
-                SpecialistConsultationRecord record = await broker
-                    .ConsultAsync(ctx.ActivePersona, target, scrubbedQuestion, ct)
-                    .ConfigureAwait(false);
-
-                return new
-                {
-                    Status = "ok",
-                    TargetPersona = target.ToString(),
-                    Summary = record.VerifiedSummary,
-                    record.Citations,
-                };
-            },
-            name: "consult_specialist_persona",
-            description: "Consults another local specialist persona (general_physician, personal_trainer, nutritionist, or diabetologist) in-process for cross-specialty coordination.");
+    private static List<AIFunction> CreateSynthesisTools(ClinicalScopedToolContext ctx) =>
+    [
+        .. CreateVaultReadTools(ctx),
+        .. CreateDataGatedFlatQueryTools(ctx),
+        .. CreatePersonaSynthesisSpecialtyTools(ctx),
+        CreateComputeSeriesComparisonTool(ctx),
+        CreateBiomedicalSearchTool(ctx),
+    ];
 
     private static List<AIFunction> CreateTriageVaultReadTools(ClinicalScopedToolContext ctx) =>
     [

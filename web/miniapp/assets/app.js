@@ -4,87 +4,30 @@ const COPY = {
     payloadTooLarge: "Submission exceeds Telegram's 4 KB limit. Shorten optional notes and try again.",
     unanswered: "Unanswered",
     submitted: "Sent to Telegram! Returning to chat...",
-    saveProgressBtn: "Save Progress",
-    flagPainBtn: "Flag Pain / Symptom",
-    submitPainBtn: "Record Symptom Check",
-    painSliderLabel: "Pain or discomfort (0–10)",
-    safetyHoldTitle: "STOP EXERCISE — SAFETY HOLD ACTIVE",
-    safetyHoldBody: "Pain >= 4/10 or an exertional warning symptom was flagged. Remaining sets are locked and timers paused. Stop physical exertion immediately and seek medical evaluation (112 / 911 / 155) if acute symptoms persist.",
-    safetyHoldAck: "Understood — Send Hold to Coach",
-    restTimerPrefix: "Rest Timer: ",
-    skipRest: "Skip",
-    discardBtn: "Discard Draft",
-    symptoms: {
-      chest_pain_pressure: "Chest pain or pressure",
-      dizziness_near_syncope: "Dizziness or near-fainting",
-      severe_dyspnea: "Severe shortness of breath",
-      acute_joint_pop_instability: "Acute joint pop or instability"
-    }
+    discardBtn: "Discard Draft"
   },
   ru: {
     reopenPrompt: "Нажмите кнопку клавиатуры Telegram ниже, чтобы открыть карточку — черновик сохранён.",
     payloadTooLarge: "Размер ответа превышает лимит 4 КБ. Сократите заметку и повторите.",
     unanswered: "Без ответа",
     submitted: "Отправлено в Telegram! Возвращаемся в чат...",
-    saveProgressBtn: "Сохранить прогресс",
-    flagPainBtn: "Сообщить о боли / симптоме",
-    submitPainBtn: "Зафиксировать симптом",
-    painSliderLabel: "Уровень боли / дискомфорта (0–10)",
-    safetyHoldTitle: "ОСТАНОВИТЕ ТРЕНИРОВКУ — БЛОКИРОВКА БЕЗОПАСНОСТИ",
-    safetyHoldBody: "Отмечена боль >= 4/10 или опасный симптом при нагрузке. Оставшиеся подходы заблокированы, таймер остановлен. Немедленно прекратите нагрузку и при острых симптомах вызовите помощь (112 / 103).",
-    safetyHoldAck: "Понятно — отправить стоп тренеру",
-    restTimerPrefix: "Отдых: ",
-    skipRest: "Пропустить",
-    discardBtn: "Отклонить черновик",
-    symptoms: {
-      chest_pain_pressure: "Боль или давление в груди",
-      dizziness_near_syncope: "Головокружение / предобморок",
-      severe_dyspnea: "Сильная одышка",
-      acute_joint_pop_instability: "Резкий щелчок / нестабильность сустава"
-    }
+    discardBtn: "Отклонить черновик"
   },
   cs: {
     reopenPrompt: "Klepněte na tlačítko klávesnice v Telegramu pro otevření relace — návrh je uložen.",
     payloadTooLarge: "Odpověď překračuje limit 4 KB. Zkraťte prosím poznámku.",
     unanswered: "Nezodpovězeno",
     submitted: "Odesláno do Telegramu! Návrat do chatu...",
-    saveProgressBtn: "Uložit postup",
-    flagPainBtn: "Nahlásit bolest / příznak",
-    submitPainBtn: "Uložit hlášení příznaku",
-    painSliderLabel: "Intenzita bolesti (0–10)",
-    safetyHoldTitle: "UKONČETE CVIČENÍ — BEZPEČNOSTNÍ STOP",
-    safetyHoldBody: "Byla zaznamenána bolest >= 4/10 nebo varovný příznak při zátěži. Zbývající série jsou uzamčeny. Okamžitě ukončete zátěž a při akutních obtížích volejte 155 / 112.",
-    safetyHoldAck: "Rozumím — odeslat stop trenérovi",
-    restTimerPrefix: "Odpočinek: ",
-    skipRest: "Přeskočit",
-    discardBtn: "Zahodit návrh",
-    symptoms: {
-      chest_pain_pressure: "Bolest nebo tlak na hrudi",
-      dizziness_near_syncope: "Závrať nebo kolaps",
-      severe_dyspnea: "Těžká dušnost",
-      acute_joint_pop_instability: "Náhlé lupnutí / nestabilita kloubu"
-    }
+    discardBtn: "Zahodit návrh"
   }
 };
-
-export function evaluateOfflineWorkoutSafetyHold(painSeverity0To10, warningSymptoms) {
-  const numericSeverity = Number(painSeverity0To10);
-  const hasHighPain = Number.isFinite(numericSeverity) && numericSeverity >= 4;
-  const hasWarning = Array.isArray(warningSymptoms) && warningSymptoms.length > 0;
-  return hasHighPain || hasWarning;
-}
 
 const runtime = {
   locale: "en",
   sid: null,
   nonce: null,
   envelope: null,
-  draft: {},
-  safetyHeld: false,
-  pendingPainPayload: null,
-  restTimerId: null,
-  restRemainingSec: 0,
-  workoutSetControls: []
+  draft: {}
 };
 
 function t(key) {
@@ -189,43 +132,6 @@ async function sendWebAppSubmission(kind, payload, clearDraftOnComplete) {
   }
   setStatusMessage(t("submitted"));
   tg.sendData(wireJson);
-}
-
-function triggerImmediateOfflineSafetyHold(painPayload) {
-  runtime.safetyHeld = true;
-  if (painPayload) {
-    runtime.pendingPainPayload = painPayload;
-  }
-  if (runtime.restTimerId !== null) {
-    clearInterval(runtime.restTimerId);
-    runtime.restTimerId = null;
-  }
-  for (const ctrl of runtime.workoutSetControls) {
-    if (!ctrl.checkbox.checked) {
-      ctrl.checkbox.disabled = true;
-      ctrl.repsInput.disabled = true;
-      ctrl.loadInput.disabled = true;
-    }
-  }
-  const modal = document.getElementById("safety-hold-modal");
-  const titleNode = document.getElementById("safety-hold-title");
-  const bodyNode = document.getElementById("safety-hold-body");
-  const ackBtn = document.getElementById("safety-hold-ack-btn");
-  if (modal && titleNode && bodyNode && ackBtn) {
-    titleNode.textContent = t("safetyHoldTitle");
-    bodyNode.textContent = t("safetyHoldBody");
-    ackBtn.textContent = t("safetyHoldAck");
-    ackBtn.onclick = async () => {
-      modal.hidden = true;
-      if (runtime.pendingPainPayload) {
-        await sendWebAppSubmission("workout_pain_flagged", runtime.pendingPainPayload, true);
-      }
-    };
-    modal.hidden = false;
-  }
-  if (window.Telegram && window.Telegram.WebApp && window.Telegram.WebApp.HapticFeedback) {
-    window.Telegram.WebApp.HapticFeedback.notificationOccurred("error");
-  }
 }
 
 function renderHeaderBadge(badge) {
@@ -466,243 +372,6 @@ function buildBodyMapElement(bodyMapSpec, selectedZones, onDraftChange) {
   return wrap;
 }
 
-function startRestTimer(seconds, timerBar, timerText) {
-  if (runtime.safetyHeld) {
-    return;
-  }
-  if (runtime.restTimerId !== null) {
-    clearInterval(runtime.restTimerId);
-  }
-  runtime.restRemainingSec = seconds;
-  runtime.draft.restEndEpochMs = Date.now() + seconds * 1000;
-  persistSessionDraft();
-  timerBar.hidden = false;
-  const renderTick = () => {
-    const mins = String(Math.floor(runtime.restRemainingSec / 60)).padStart(2, "0");
-    const secs = String(runtime.restRemainingSec % 60).padStart(2, "0");
-    timerText.textContent = `${t("restTimerPrefix")}${mins}:${secs}`;
-  };
-  renderTick();
-  runtime.restTimerId = setInterval(() => {
-    runtime.restRemainingSec -= 1;
-    if (runtime.restRemainingSec <= 0) {
-      clearInterval(runtime.restTimerId);
-      runtime.restTimerId = null;
-      runtime.draft.restEndEpochMs = null;
-      persistSessionDraft();
-      timerBar.hidden = true;
-      return;
-    }
-    renderTick();
-  }, 1000);
-}
-
-function renderWorkoutTracker(root, spec, currentStateObj) {
-  const tracker = spec.workoutTracker;
-  runtime.workoutSetControls = [];
-  const timerBar = el("div", "timer-bar");
-  timerBar.hidden = true;
-  const timerText = el("span", "");
-  const skipBtn = el("button", "btn btn-outline", t("skipRest"));
-  skipBtn.type = "button";
-  skipBtn.addEventListener("click", () => {
-    if (runtime.restTimerId !== null) {
-      clearInterval(runtime.restTimerId);
-      runtime.restTimerId = null;
-    }
-    runtime.draft.restEndEpochMs = null;
-    persistSessionDraft();
-    timerBar.hidden = true;
-  });
-  timerBar.append(timerText, skipBtn);
-  root.appendChild(timerBar);
-
-  if (typeof runtime.draft.restEndEpochMs === "number") {
-    const rem = Math.ceil((runtime.draft.restEndEpochMs - Date.now()) / 1000);
-    if (rem > 0) {
-      startRestTimer(rem, timerBar, timerText);
-    }
-  }
-
-  const savedSets = Object.assign({}, (currentStateObj && currentStateObj.sets) || {}, runtime.draft.sets || {});
-  const collectWorkoutSetsSnapshot = () => {
-    const list = [];
-    for (const ctrl of runtime.workoutSetControls) {
-      list.push({
-        exerciseCode: ctrl.exerciseCode,
-        setOrder: ctrl.setOrder,
-        completed: ctrl.checkbox.checked,
-        actualReps: Number.parseInt(ctrl.repsInput.value || "0", 10) || 0,
-        actualLoadKgText: ctrl.loadInput.value.trim() || null,
-        actualRpeText: ctrl.targetRpeText || null
-      });
-    }
-    return list;
-  };
-
-  const syncWorkoutDraft = () => {
-    const map = {};
-    for (const item of collectWorkoutSetsSnapshot()) {
-      map[`${item.exerciseCode}:${item.setOrder}`] = item;
-    }
-    runtime.draft.sets = map;
-    persistSessionDraft();
-  };
-
-  for (const ex of tracker.exercises || []) {
-    const card = el("section", "card");
-    const head = el("div", "exercise-header");
-    const svgImg = el("img", "exercise-svg");
-    svgImg.src = `/svg/exercises/${encodeURIComponent(ex.illustrationSvgId || "core_carry")}.svg`;
-    svgImg.alt = ex.displayName;
-    const titleWrap = el("div", "");
-    titleWrap.appendChild(el("h2", "surface-title", ex.displayName));
-    if (ex.coachingCueLocalized) {
-      titleWrap.appendChild(el("p", "coaching-cue", ex.coachingCueLocalized));
-    }
-    head.append(svgImg, titleWrap);
-    card.appendChild(head);
-
-    for (const s of ex.sets || []) {
-      const key = `${ex.exerciseCode}:${s.setOrder}`;
-      const prior = savedSets[key];
-      const row = el("div", "set-row");
-      const cb = el("input", "");
-      cb.type = "checkbox";
-      cb.checked = Boolean(prior && prior.completed);
-
-      const targetText = `${s.setOrder}. ${s.targetRepsMin}-${s.targetRepsMax} reps` +
-        (s.targetLoadKgText ? ` @ ${s.targetLoadKgText} kg` : "");
-      const lbl = el("span", "", targetText);
-
-      const repsInp = el("input", "number-input");
-      repsInp.type = "number";
-      repsInp.value = prior ? String(prior.actualReps) : String(s.targetRepsMax);
-
-      const loadInp = el("input", "number-input");
-      loadInp.type = "text";
-      loadInp.inputMode = "decimal";
-      loadInp.value = prior && prior.actualLoadKgText ? prior.actualLoadKgText : (s.targetLoadKgText || "");
-
-      repsInp.addEventListener("input", syncWorkoutDraft);
-      loadInp.addEventListener("input", syncWorkoutDraft);
-      cb.addEventListener("change", () => {
-        if (runtime.safetyHeld) {
-          cb.checked = false;
-          return;
-        }
-        syncWorkoutDraft();
-        if (cb.checked) {
-          startRestTimer(ex.restSeconds || 90, timerBar, timerText);
-        }
-      });
-
-      runtime.workoutSetControls.push({
-        exerciseCode: ex.exerciseCode,
-        setOrder: s.setOrder,
-        targetRpeText: s.targetRpeText,
-        checkbox: cb,
-        repsInput: repsInp,
-        loadInput: loadInp
-      });
-      row.append(cb, lbl, repsInp, loadInp);
-      card.appendChild(row);
-    }
-
-    card.appendChild(buildInlinePainSafetySheet(ex.exerciseCode));
-    root.appendChild(card);
-  }
-
-  const actionsCard = el("section", "card");
-  const saveBtn = el("button", "btn btn-outline", t("saveProgressBtn"));
-  saveBtn.type = "button";
-  saveBtn.addEventListener("click", async () => {
-    await sendWebAppSubmission("workout_progress_saved", { sets: collectWorkoutSetsSnapshot() }, false);
-  });
-
-  const finishBtn = el("button", "btn btn-primary", spec.submitButtonLabelLocalized);
-  finishBtn.type = "button";
-  finishBtn.addEventListener("click", async () => {
-    finishBtn.disabled = true;
-    await sendWebAppSubmission("workout_session_completed", { sets: collectWorkoutSetsSnapshot() }, true);
-  });
-
-  actionsCard.append(saveBtn, finishBtn);
-  root.appendChild(actionsCard);
-
-  if (runtime.envelope.status === "safety_held" || (currentStateObj && currentStateObj.safetyHoldTriggered)) {
-    triggerImmediateOfflineSafetyHold(null);
-  }
-}
-
-function buildInlinePainSafetySheet(exerciseCode) {
-  const container = el("div", "");
-  const toggleBtn = el("button", "btn btn-outline", t("flagPainBtn"));
-  toggleBtn.type = "button";
-  const sheet = el("div", "pain-sheet");
-  sheet.hidden = true;
-
-  toggleBtn.addEventListener("click", () => {
-    sheet.hidden = !sheet.hidden;
-  });
-
-  sheet.appendChild(el("label", "field-label", t("painSliderLabel")));
-  const slider = el("input", "");
-  slider.type = "range";
-  slider.min = "0";
-  slider.max = "10";
-  slider.value = "0";
-  const valLabel = el("span", "scale-badge", "0 / 10");
-  slider.addEventListener("input", () => {
-    valLabel.textContent = `${slider.value} / 10`;
-  });
-  const sliderRow = el("div", "scale-row");
-  sliderRow.append(slider, valLabel);
-  sheet.appendChild(sliderRow);
-
-  const selectedWarnings = new Set();
-  const symDict = (COPY[runtime.locale] || COPY.en).symptoms;
-  const chipWrap = el("div", "chip-row");
-  for (const [code, label] of Object.entries(symDict)) {
-    const chip = el("button", "chip-btn", label);
-    chip.type = "button";
-    chip.addEventListener("click", () => {
-      if (selectedWarnings.has(code)) {
-        selectedWarnings.delete(code);
-      } else {
-        selectedWarnings.add(code);
-      }
-      chip.classList.toggle("selected", selectedWarnings.has(code));
-    });
-    chipWrap.appendChild(chip);
-  }
-  sheet.appendChild(chipWrap);
-
-  const submitPain = el("button", "btn btn-danger", t("submitPainBtn"));
-  submitPain.type = "button";
-  submitPain.addEventListener("click", async () => {
-    const severity = Number.parseInt(slider.value, 10) || 0;
-    const warnings = Array.from(selectedWarnings);
-    const painPayload = {
-      exerciseCode,
-      setOrder: 1,
-      painSeverity0To10: severity,
-      warningSymptoms: warnings,
-      locationNote: null
-    };
-    sheet.hidden = true;
-    if (evaluateOfflineWorkoutSafetyHold(severity, warnings)) {
-      triggerImmediateOfflineSafetyHold(painPayload);
-      return;
-    }
-    await sendWebAppSubmission("workout_pain_flagged", painPayload, false);
-  });
-  sheet.appendChild(submitPain);
-
-  container.append(toggleBtn, sheet);
-  return container;
-}
-
 function renderEditableTable(root, spec) {
   const block = spec.editableTable;
   const card = el("section", "card");
@@ -899,8 +568,6 @@ function renderEnvelope(envelope) {
   const spec = envelope.surfaceSpec;
   if (spec.primaryKind === "intake_form") {
     renderCollectIntakeSurface(root, spec);
-  } else if (spec.primaryKind === "workout_session_tracker" && spec.workoutTracker) {
-    renderWorkoutTracker(root, spec, stateObj);
   } else if (spec.primaryKind === "editable_table" && spec.editableTable) {
     renderEditableTable(root, spec);
   } else if (spec.primaryKind === "time_series_chart" && spec.timeSeriesChart) {

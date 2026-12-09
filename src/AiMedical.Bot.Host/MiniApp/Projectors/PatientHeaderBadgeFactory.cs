@@ -44,7 +44,6 @@ internal static class PatientHeaderBadgeFactory
     private static SpecialistPersonaKind ResolvePersonaFromPurpose(TopicPurpose purpose) =>
         purpose switch
         {
-            TopicPurpose.PersonalTrainer => SpecialistPersonaKind.PersonalTrainer,
             TopicPurpose.Nutritionist => SpecialistPersonaKind.Nutritionist,
             TopicPurpose.Diabetologist => SpecialistPersonaKind.Diabetologist,
             _ => SpecialistPersonaKind.GeneralPhysician,

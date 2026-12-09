@@ -11,7 +11,6 @@ namespace AiMedical.Domain.Ui;
 /// <param name="SubmitButtonLabelLocalized">Localized primary action button label.</param>
 /// <param name="FormGroup">Optional catalog-backed intake form block.</param>
 /// <param name="BodyMapSelector">Optional anatomical body-map selector block.</param>
-/// <param name="WorkoutTracker">Optional live workout companion block.</param>
 /// <param name="EditableTable">Optional HITL extraction table block.</param>
 /// <param name="TimeSeriesChart">Optional longitudinal chart explorer block.</param>
 /// <param name="ChecklistTracker">Optional regimen/action checklist block.</param>
@@ -22,7 +21,6 @@ public sealed record UiSurfaceSpecDto(
     [property: JsonPropertyName("submitButtonLabelLocalized")] string SubmitButtonLabelLocalized,
     [property: JsonPropertyName("formGroup")] FormGroupBlockDto? FormGroup = null,
     [property: JsonPropertyName("bodyMapSelector")] BodyMapSelectorBlockDto? BodyMapSelector = null,
-    [property: JsonPropertyName("workoutTracker")] WorkoutSessionTrackerBlockDto? WorkoutTracker = null,
     [property: JsonPropertyName("editableTable")] EditableTableBlockDto? EditableTable = null,
     [property: JsonPropertyName("timeSeriesChart")] TimeSeriesChartBlockDto? TimeSeriesChart = null,
     [property: JsonPropertyName("checklistTracker")] ChecklistTrackerBlockDto? ChecklistTracker = null);

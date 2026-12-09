@@ -17,14 +17,18 @@ internal sealed class BotSessionStateStore
     private static readonly TimeSpan _stateExpiry = TimeSpan.FromHours(1);
 
     private readonly ConcurrentDictionary<(long ChatId, int ThreadId), DependantWizardState> _dependantWizards = new();
-    private readonly ConcurrentDictionary<string, WorkoutSetCallbackTarget> _workoutSetTargets = new(StringComparer.Ordinal);
-    private readonly ConcurrentDictionary<(long ChatId, int ThreadId), PendingWorkoutMutationPrompt> _workoutMutationPrompts = new();
     private readonly ConcurrentDictionary<string, QuarantinedUploadContext> _quarantinedUploads = new(StringComparer.Ordinal);
-    private readonly ConcurrentDictionary<string, UnmappedTopicBindTarget> _unmappedTopicTargets = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<(Guid UserId, long ChatId), Guid> _selectedPatientByChat = new();
     private readonly ConcurrentDictionary<long, List<DateTimeOffset>> _failedInviteAttemptsBySender = new();
 
     public static string NewToken8() =>
         Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(4));
+
+    public void SetSelectedPatient(Guid userId, long chatId, Guid patientId) =>
+        _selectedPatientByChat[(userId, chatId)] = patientId;
+
+    public Guid? TryGetSelectedPatient(Guid userId, long chatId) =>
+        _selectedPatientByChat.TryGetValue((userId, chatId), out Guid patientId) ? patientId : null;
 
     public bool IsInviteAttemptAllowed(long senderUserId, DateTimeOffset nowUtc)
     {
@@ -71,46 +75,6 @@ internal sealed class BotSessionStateStore
     public bool ClearDependantWizard(long chatId, int threadId) =>
         _dependantWizards.TryRemove((chatId, threadId), out _);
 
-    public string RegisterWorkoutSetTarget(WorkoutSetCallbackTarget target)
-    {
-        string token = NewToken8();
-        _workoutSetTargets[token] = target;
-        return token;
-    }
-
-    public void AttachConfirmationMessageId(string token8, int confirmationMessageId)
-    {
-        if (_workoutSetTargets.TryGetValue(token8, out WorkoutSetCallbackTarget? existing))
-        {
-            _workoutSetTargets[token8] = existing with { ConfirmationMessageId = confirmationMessageId };
-        }
-    }
-
-    public WorkoutSetCallbackTarget? TryGetWorkoutSetTarget(string token8, DateTimeOffset nowUtc)
-    {
-        if (!_workoutSetTargets.TryGetValue(token8, out WorkoutSetCallbackTarget? target))
-        {
-            return null;
-        }
-
-        if (target.ExpiresAtUtc <= nowUtc)
-        {
-            _workoutSetTargets.TryRemove(token8, out _);
-            return null;
-        }
-
-        return target;
-    }
-
-    public void SetPendingWorkoutMutation(long chatId, int threadId, PendingWorkoutMutationPrompt prompt) =>
-        _workoutMutationPrompts[(chatId, threadId)] = prompt;
-
-    public PendingWorkoutMutationPrompt? TryGetPendingWorkoutMutation(long chatId, int threadId) =>
-        _workoutMutationPrompts.TryGetValue((chatId, threadId), out PendingWorkoutMutationPrompt? prompt) ? prompt : null;
-
-    public bool ClearPendingWorkoutMutation(long chatId, int threadId) =>
-        _workoutMutationPrompts.TryRemove((chatId, threadId), out _);
-
     public string RegisterQuarantinedUpload(QuarantinedUploadContext context)
     {
         string token = NewToken8();
@@ -137,28 +101,8 @@ internal sealed class BotSessionStateStore
     public bool RemoveQuarantinedUpload(string token8) =>
         _quarantinedUploads.TryRemove(token8, out _);
 
-    public string RegisterUnmappedTopicBindTarget(Guid userId, long chatId, int threadId, Guid patientId, DateTimeOffset nowUtc)
-    {
-        string token = NewToken8();
-        _unmappedTopicTargets[token] = new UnmappedTopicBindTarget(userId, chatId, threadId, patientId, nowUtc.Add(_stateExpiry));
-        return token;
-    }
-
-    public UnmappedTopicBindTarget? TryConsumeUnmappedTopicBindTarget(string token8, DateTimeOffset nowUtc)
-    {
-        if (!_unmappedTopicTargets.TryRemove(token8, out UnmappedTopicBindTarget? target))
-        {
-            return null;
-        }
-
-        return target.ExpiresAtUtc > nowUtc ? target : null;
-    }
-
-    public void ClearAllWizardsForThread(long chatId, int threadId)
-    {
+    public void ClearAllWizardsForThread(long chatId, int threadId) =>
         ClearDependantWizard(chatId, threadId);
-        ClearPendingWorkoutMutation(chatId, threadId);
-    }
 
     public static DateTimeOffset ComputeDefaultExpiry(DateTimeOffset nowUtc) =>
         nowUtc.Add(_stateExpiry);
@@ -174,30 +118,6 @@ internal sealed class BotSessionStateStore
         public string? PendingQuarantineToken { get; set; }
     }
 
-    internal sealed record WorkoutSetCallbackTarget(
-        Guid UserId,
-        Guid PatientId,
-        long ChatId,
-        int MessageThreadId,
-        int? ConfirmationMessageId,
-        Guid WorkoutSetId,
-        string ExerciseDisplayName,
-        int CurrentReps,
-        decimal? CurrentLoadKg,
-        DateTimeOffset ExpiresAtUtc);
-
-    internal enum WorkoutMutationKind
-    {
-        EditSet = 0,
-        FlagPain = 1,
-    }
-
-    internal sealed record PendingWorkoutMutationPrompt(
-        WorkoutMutationKind Kind,
-        string TargetToken8,
-        string? PainLocation = null,
-        int? PainSeverity = null);
-
     internal sealed record QuarantinedUploadContext(
         Guid StagingId,
         Guid UserId,
@@ -212,12 +132,5 @@ internal sealed class BotSessionStateStore
         string MimeType,
         ExtractedClinicalPdfDocument ExtractedDocument,
         DocumentIdentityCheckResult IdentityCheck,
-        DateTimeOffset ExpiresAtUtc);
-
-    internal sealed record UnmappedTopicBindTarget(
-        Guid UserId,
-        long ChatId,
-        int MessageThreadId,
-        Guid PatientId,
         DateTimeOffset ExpiresAtUtc);
 }

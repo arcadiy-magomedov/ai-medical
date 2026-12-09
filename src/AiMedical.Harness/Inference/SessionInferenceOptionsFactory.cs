@@ -357,7 +357,7 @@ public sealed class SessionInferenceOptionsFactory
     private static string ResolveReasoningEffortForRole(AgentRoleKind role) =>
         role switch
         {
-            AgentRoleKind.ClinicalSynthesis or AgentRoleKind.PersonalTrainerCoach => "medium",
+            AgentRoleKind.ClinicalConsultation or AgentRoleKind.ClinicalSynthesis => "medium",
             _ => "low",
         };
 

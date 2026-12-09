@@ -34,7 +34,6 @@ internal sealed partial class TelegramPollingBackgroundService : BackgroundServi
     private readonly TimeProvider _timeProvider;
     private readonly BotSecretRedactor _redactor;
     private readonly IHostApplicationLifetime? _appLifetime;
-    private readonly IManagedBotHostManager? _managedBotHostManager;
     private readonly ILogger<TelegramPollingBackgroundService> _logger;
     private readonly ConcurrentDictionary<long, Task> _inFlightDispatches = new();
     private long _nextDispatchSequence;
@@ -51,8 +50,7 @@ internal sealed partial class TelegramPollingBackgroundService : BackgroundServi
     /// <param name="redactor">Optional secret redactor.</param>
     /// <param name="appLifetime">Optional host application lifetime used to stop on fatal configuration mismatch.</param>
     /// <param name="logger">Optional PHI-safe logger.</param>
-    /// <param name="managedBotHostManager">Optional managed specialist bot worker coordinator.</param>
-    [SuppressMessage("Major Code Smell", "S107:Methods should not have too many parameters", Justification = "Hosted worker service receiving transport, dispatcher, control-plane, startup initializer, options, clock, lifetime, and managed bot coordinator.")]
+    [SuppressMessage("Major Code Smell", "S107:Methods should not have too many parameters", Justification = "Hosted worker service receiving transport, dispatcher, control-plane, startup initializer, options, clock, and lifetime.")]
     public TelegramPollingBackgroundService(
         ITelegramBotTransport transport,
         IBotUpdateDispatcher dispatcher,
@@ -62,8 +60,7 @@ internal sealed partial class TelegramPollingBackgroundService : BackgroundServi
         TimeProvider? timeProvider = null,
         BotSecretRedactor? redactor = null,
         IHostApplicationLifetime? appLifetime = null,
-        ILogger<TelegramPollingBackgroundService>? logger = null,
-        IManagedBotHostManager? managedBotHostManager = null)
+        ILogger<TelegramPollingBackgroundService>? logger = null)
     {
         ArgumentNullException.ThrowIfNull(transport);
         ArgumentNullException.ThrowIfNull(dispatcher);
@@ -80,11 +77,6 @@ internal sealed partial class TelegramPollingBackgroundService : BackgroundServi
         _redactor = redactor ?? new BotSecretRedactor(telegramOptions.Value);
         _appLifetime = appLifetime;
         _logger = logger ?? NullLogger<TelegramPollingBackgroundService>.Instance;
-        _managedBotHostManager = managedBotHostManager;
-        if (_managedBotHostManager is not null && _dispatcher is BotUpdateDispatcher concreteDispatcher)
-        {
-            concreteDispatcher.AttachManagedBotHostManager(_managedBotHostManager);
-        }
     }
 
     /// <summary>
@@ -121,23 +113,7 @@ internal sealed partial class TelegramPollingBackgroundService : BackgroundServi
             return;
         }
 
-        if (_managedBotHostManager is not null)
-        {
-            await _managedBotHostManager.InitializeCoordinatorAsync(verifiedIdentity, stoppingToken).ConfigureAwait(false);
-        }
-
-        try
-        {
-            await RunPollingLoopAsync(stoppingToken).ConfigureAwait(false);
-        }
-        finally
-        {
-            if (_managedBotHostManager is not null)
-            {
-                await _managedBotHostManager.DisposeAsync().ConfigureAwait(false);
-            }
-        }
-
+        await RunPollingLoopAsync(stoppingToken).ConfigureAwait(false);
         LogPollingLoopStopped(_logger);
     }
 
@@ -298,12 +274,7 @@ internal sealed partial class TelegramPollingBackgroundService : BackgroundServi
                     return null;
                 }
 
-                if (options.RequireTopicsEnabled && !me.HasTopicsEnabled && !me.CanManageBots)
-                {
-                    LogCriticalTopicsDisabled(_logger, options.NormalizedBotUsername);
-                    return null;
-                }
-
+                await _transport.DeleteMyCommandsAsync(languageCode: null, stoppingToken).ConfigureAwait(false);
                 return me;
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
@@ -368,9 +339,6 @@ internal sealed partial class TelegramPollingBackgroundService : BackgroundServi
 
     [LoggerMessage(EventId = 1103, Level = LogLevel.Critical, Message = "Bot username returned by getMe did not match configured @{ExpectedUsername}; stopping host.")]
     private static partial void LogCriticalIdentityMismatch(ILogger logger, string expectedUsername);
-
-    [LoggerMessage(EventId = 1104, Level = LogLevel.Critical, Message = "Telegram Private-Chat Forum Topics (HasTopicsEnabled) are disabled for @{BotUsername}; enable Topics in @BotFather.")]
-    private static partial void LogCriticalTopicsDisabled(ILogger logger, string botUsername);
 
     [LoggerMessage(EventId = 1105, Level = LogLevel.Critical, Message = "Telegram Bot API returned 401 Unauthorized: {RedactedError}")]
     private static partial void LogUnauthorizedCircuitBreaker(ILogger logger, string redactedError);

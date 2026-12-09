@@ -14,7 +14,6 @@ using AiMedical.Domain.Primitives;
 using AiMedical.Domain.Ui;
 using AiMedical.Harness.Clinical;
 using AiMedical.Harness.Localization;
-using AiMedical.Harness.Training;
 
 namespace AiMedical.Bot.Host.Routing;
 
@@ -77,7 +76,6 @@ internal sealed partial class BotUpdateDispatcher
         DateTimeOffset nowUtc,
         Guid? parentJobId = null,
         Guid? boundExtractionId = null,
-        Guid? boundRoutineId = null,
         CancellationToken ct = default)
     {
         if (!IsMiniAppProvisioningAvailable)
@@ -108,7 +106,6 @@ internal sealed partial class BotUpdateDispatcher
                 PatientId: patient.PatientId,
                 ParentJobId: parentJobId,
                 BoundExtractionId: boundExtractionId,
-                BoundRoutineId: boundRoutineId,
                 TelegramChatId: telegramChatId,
                 MessageThreadId: messageThreadId,
                 TopicPurpose: topicPurpose,
@@ -239,7 +236,7 @@ internal sealed partial class BotUpdateDispatcher
             return false;
         }
 
-        string cardMarkdown = RichMessageFormatter.FormatClinicalTurnMarkdown(persona, patient, age, turnResult, [], locale);
+        string cardMarkdown = RichMessageFormatter.FormatClinicalTurnMarkdown(patient, age, turnResult, locale);
         await draft.StreamVerifiedPreviewAsync(cardMarkdown, ct).ConfigureAwait(false);
 
         int msgId = await ActiveTransport.SendRichMessageAsync(
@@ -281,55 +278,6 @@ internal sealed partial class BotUpdateDispatcher
         return (sub, state.TriagePlan);
     }
 
-    [SuppressMessage("Major Code Smell", "S107:Methods should not have too many parameters", Justification = "Projects approved Personal Trainer routine into DurableOutboxPayload with static #p= Mini App button.")]
-    private async Task<DurableOutboxPayload> BuildTrainerOutboxWithOptionalMiniAppAsync(
-        Guid userId,
-        PatientProfile patient,
-        BackgroundJobRecord claimedJob,
-        PersonalTrainerTurnResultDto result,
-        ExactClinicalAge currentAge,
-        string formattedMarkdown,
-        string locale,
-        DateTimeOffset nowUtc,
-        CancellationToken ct)
-    {
-        UiSurfaceSpecDto? workoutSurface = WorkoutUiSurfaceProjector.TryProjectApprovedTurn(result, currentAge.IsPediatric);
-        if (workoutSurface is null)
-        {
-            return new DurableOutboxPayload(formattedMarkdown, []);
-        }
-
-        Guid? boundRoutineId = result.SavedRoutine?.RoutineId;
-        string btnLabel = LocalizeOpenWorkoutButton(locale);
-        (UiSessionRecord Session, BotWebAppKeyboardButton Button)? provisioned = await TryProvisionStaticMiniAppButtonAsync(
-            userId,
-            patient,
-            currentAge,
-            claimedJob.TelegramChatId,
-            claimedJob.MessageThreadId,
-            TopicPurpose.PersonalTrainer,
-            SpecialistPersonaKind.PersonalTrainer,
-            workoutSurface,
-            btnLabel,
-            locale,
-            nowUtc,
-            boundRoutineId: boundRoutineId,
-            ct: ct).ConfigureAwait(false);
-
-        if (provisioned is null)
-        {
-            return new DurableOutboxPayload(formattedMarkdown, []);
-        }
-
-        return new DurableOutboxPayload(
-            FormattedMarkdown: formattedMarkdown,
-            RequestedChartLoincCodes: [],
-            ProtectContent: true,
-            WebAppButtonText: provisioned.Value.Button.Text,
-            WebAppLaunchUrl: provisioned.Value.Button.WebAppUrl,
-            AttachedUiSessionId: provisioned.Value.Session.UiSessionId);
-    }
-
     [SuppressMessage("Major Code Smell", "S107:Methods should not have too many parameters", Justification = "Internal clinical turn envelope factory.")]
     private static DurableTurnEnvelope BuildClinicalDurableTurnEnvelope(
         long sourceUpdateId,
@@ -353,11 +301,10 @@ internal sealed partial class BotUpdateDispatcher
             TelegramChatId: chatId,
             MessageThreadId: threadId,
             RouteId: routeId,
-            TopicPurpose: SpecialistPersonaRegistry.GetByPersona(activePersona).Purpose,
+            TopicPurpose: TopicPurpose.Clinical,
             ActivePersona: activePersona,
             DetectedLocale: detectedLocale,
             PromptText: trimmedText,
-            ForceTrainerOrchestrator: false,
             ReceivedAtUtc: nowUtc,
             AttachedBlobId: attachedBlob?.BlobId,
             AttachedBlobSha256Hex: attachedBlob?.PlaintextSha256Hex,
@@ -439,14 +386,6 @@ internal sealed partial class BotUpdateDispatcher
             LanguageMirroringService.RussianLocale => "Заполнить анкету симптомов",
             LanguageMirroringService.CzechLocale => "Vyplnit dotazník příznaků",
             _ => "Open Symptom Form",
-        };
-
-    private static string LocalizeOpenWorkoutButton(string locale) =>
-        LanguageMirroringService.NormalizeLocale(locale) switch
-        {
-            LanguageMirroringService.RussianLocale => "Открыть трекер тренировки",
-            LanguageMirroringService.CzechLocale => "Otevřít tréninkový deník",
-            _ => "Open Workout Companion",
         };
 
     private static string LocalizeOpenTableEditorButton(string locale) =>

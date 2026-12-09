@@ -244,14 +244,9 @@ internal static class SpecialtyClinicalDossierBuilder
         var sb = new StringBuilder(1024);
         sb.AppendLine("[SpecialtyClinicalDossier: Clinical Nutritionist — Academy NCP / ADIME]");
 
-        NutritionTrainingLoadSummaryDto trainingLoad = await scope.GetTrainingLoadSummaryAsync(28, nowUtc, ct).ConfigureAwait(false);
         IReadOnlyList<MedicationPlanRecord> v2Plans = await scope.QueryMedicationPlansAsync(null, null, activeInWindowOnly: true, ct).ConfigureAwait(false);
-        string trainingProv = $"calc-trload-{trainingLoad.CompletedSessionCount.ToString(CultureInfo.InvariantCulture)}-{trainingLoad.LookbackDays.ToString(CultureInfo.InvariantCulture)}";
-        ledger.RecordCalculation(trainingProv, string.Create(CultureInfo.InvariantCulture, $"TrainingLoadForNutrition(Sessions28d={trainingLoad.CompletedSessionCount}, FreqPerWk={trainingLoad.SessionsPerWeek}, TonnageKg={trainingLoad.TotalTonnageKg})"));
-        sb.AppendLine(CultureInfo.InvariantCulture, $"- TrainingLoad [{trainingProv}]: SessionsPerWeek={trainingLoad.SessionsPerWeek}, CompletedSessions28d={trainingLoad.CompletedSessionCount}, AvgMinutes={trainingLoad.AverageSessionDurationMinutes}, TotalTonnageKg={trainingLoad.TotalTonnageKg}, Goal={trainingLoad.ActiveGoalType}");
-
         AnthropometricEntry? latestAnthro = anthro.OrderByDescending(static a => a.MeasuredAtUtc).FirstOrDefault();
-        AppendNutritionBaselineCalculations(sb, profile, currentAge, labs, meds, v2Plans, anthro, latestAnthro, latestEgfr, trainingLoad, nowUtc, rawUserMessage, ledger);
+        AppendNutritionBaselineCalculations(sb, profile, currentAge, labs, meds, v2Plans, anthro, latestAnthro, latestEgfr, nowUtc, rawUserMessage, ledger);
 
         if (profile.KnownAllergies.Count > 0)
         {
@@ -271,7 +266,6 @@ internal static class SpecialtyClinicalDossierBuilder
         IReadOnlyList<AnthropometricEntry> anthro,
         AnthropometricEntry? latestAnthro,
         decimal? latestEgfr,
-        NutritionTrainingLoadSummaryDto trainingLoad,
         DateTimeOffset nowUtc,
         string rawUserMessage,
         ClinicalTurnLedger ledger)
@@ -300,7 +294,7 @@ internal static class SpecialtyClinicalDossierBuilder
             new MicronutrientSafetyInput(currentAge, [], FerritinUgPerL: ferritin, CrpMgPerL: crp));
         ledger.RecordCalculation(micro.CalculationProvenanceId, string.Create(CultureInfo.InvariantCulture, $"MicronutrientLabScreen(FerritinMasked={micro.Value?.FerritinMaskedByAcutePhaseCrp})"));
 
-        AppendNutritionEnergyAndMacrosIfAnthropometricsPresent(sb, profile, currentAge, labs, meds, v2Plans, latestAnthro, latestEgfr, trainingLoad, redFlags.Value, ledger);
+        AppendNutritionEnergyAndMacrosIfAnthropometricsPresent(sb, profile, currentAge, labs, meds, v2Plans, latestAnthro, latestEgfr, redFlags.Value, ledger);
     }
 
     private static void AppendNutritionEnergyAndMacrosIfAnthropometricsPresent(
@@ -312,7 +306,6 @@ internal static class SpecialtyClinicalDossierBuilder
         IReadOnlyList<MedicationPlanRecord> v2Plans,
         AnthropometricEntry? latestAnthro,
         decimal? latestEgfr,
-        NutritionTrainingLoadSummaryDto trainingLoad,
         NutritionRedFlagAssessment? redFlagVal,
         ClinicalTurnLedger ledger)
     {
@@ -322,15 +315,13 @@ internal static class SpecialtyClinicalDossierBuilder
             return;
         }
 
-        PhysicalActivityLevel pal = ResolvePalFromSessionsPerWeek(trainingLoad.SessionsPerWeek);
-
         CalculationOutcome<EnergyRequirementResult> energy = NutritionCalculators.ComputeEnergyRequirements(
             new NutritionEnergyInput(
                 currentAge,
                 profile.SexAtBirth,
                 latestAnthro.WeightKg.Value,
                 latestAnthro.HeightCm.Value,
-                PalCategory: pal,
+                PalCategory: PhysicalActivityLevel.LightlyActive,
                 PalIncludesStructuredTraining: true,
                 HasMalnutritionRefeedingOrEatingDisorderFlag: redFlagVal?.AutonomousCaloricDeficitBlocked ?? false));
         if (!energy.IsSuccess || energy.Value is null)
@@ -349,7 +340,7 @@ internal static class SpecialtyClinicalDossierBuilder
                 latestAnthro.HeightCm.Value,
                 energy.Value.RecommendedTargetKcalPerDay,
                 EgfrMlMinPer173M2: latestEgfr,
-                ActiveResistanceTraining: trainingLoad.CompletedSessionCount > 0 || trainingLoad.ActiveGoalType is not null,
+                ActiveResistanceTraining: false,
                 ActiveGlp1RaTherapy: HasActiveGlp1Therapy(meds, v2Plans),
                 HasElevatedAtherogenicLipids: elevatedLipids,
                 HasHypertensionOrCkd: hasHtn || latestEgfr is < 60m));
@@ -359,14 +350,6 @@ internal static class SpecialtyClinicalDossierBuilder
             sb.AppendLine(CultureInfo.InvariantCulture, $"- BaselineEnergyAndMacros [{energy.CalculationProvenanceId}, {macros.CalculationProvenanceId}]: REE={energy.Value.RestingEnergyExpenditureKcal} kcal ({energy.Value.EquationUsed}), TEE={energy.Value.TotalEnergyExpenditureKcal} kcal, Guideline={m.PrimaryProteinGuideline}, Protein={m.ProteinMinGramsPerKgPerDay}-{m.ProteinMaxGramsPerKgPerDay} g/kg/d ({m.ProteinMinGramsPerDay}-{m.ProteinMaxGramsPerDay} g/d), Fiber={m.DietaryFiberTargetGramsPerDay} g/d, MaxSatFat={m.MaxSaturatedFatPercentKcal}%, MaxSodium={m.MaxSodiumMgPerDay} mg/d, Conflict={m.ConflictRequiresClinicianReview}");
         }
     }
-
-    private static PhysicalActivityLevel ResolvePalFromSessionsPerWeek(decimal sessionsPerWeek) =>
-        sessionsPerWeek switch
-        {
-            >= 4m => PhysicalActivityLevel.ModeratelyActive,
-            >= 1.5m => PhysicalActivityLevel.LightlyActive,
-            _ => PhysicalActivityLevel.Sedentary,
-        };
 
     private static string BuildGeneralPhysicianCoordinatorDossier(
         ExactClinicalAge currentAge,

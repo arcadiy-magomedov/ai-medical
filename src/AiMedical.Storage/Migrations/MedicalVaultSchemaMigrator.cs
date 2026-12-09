@@ -8,8 +8,8 @@ namespace AiMedical.Storage.Migrations;
 
 /// <summary>
 /// Applies forward-only, idempotent SQLite <c>STRICT</c> schema migrations to per-user <c>{DataRoot}/users/{userId}/medical.db</c>
-/// (clinical tables, purpose-isolated <c>copilot_sessions</c>, <c>grounding_evidence_cache</c>, and the 4 Personal Trainer tables)
-/// as well as standalone <c>{DataRoot}/reference/grounding_cache.db</c> (ADR-002, ADR-003, ADR-007, ADR-009 &amp; ADR-010).
+/// (clinical tables, purpose-isolated <c>copilot_sessions</c>, and <c>grounding_evidence_cache</c>)
+/// as well as standalone <c>{DataRoot}/reference/grounding_cache.db</c> (ADR-002, ADR-003, ADR-007).
 /// </summary>
 public static class MedicalVaultSchemaMigrator
 {
@@ -36,7 +36,7 @@ public static class MedicalVaultSchemaMigrator
                                         CHECK (length(session_binding_id) = 36 AND session_binding_id = lower(session_binding_id)),
             patient_id                  TEXT NOT NULL,
             session_purpose             TEXT NOT NULL DEFAULT 'clinical'
-                                        CHECK (session_purpose IN ('clinical', 'personal_trainer', 'nutritionist', 'diabetologist')),
+                                        CHECK (session_purpose IN ('clinical', 'nutritionist', 'diabetologist')),
             copilot_session_id          TEXT NOT NULL UNIQUE
                                         CHECK (length(trim(copilot_session_id)) > 0),
             previous_copilot_session_id TEXT
@@ -534,7 +534,7 @@ public static class MedicalVaultSchemaMigrator
                                         CHECK (length(session_binding_id) = 36 AND session_binding_id = lower(session_binding_id)),
             patient_id                  TEXT NOT NULL,
             session_purpose             TEXT NOT NULL DEFAULT 'clinical'
-                                        CHECK (session_purpose IN ('clinical', 'personal_trainer')),
+                                        CHECK (session_purpose IN ('clinical', 'nutritionist', 'diabetologist')),
             copilot_session_id          TEXT NOT NULL UNIQUE
                                         CHECK (length(trim(copilot_session_id)) > 0),
             previous_copilot_session_id TEXT
@@ -555,165 +555,6 @@ public static class MedicalVaultSchemaMigrator
             ),
             FOREIGN KEY (patient_id) REFERENCES patients(patient_id) ON DELETE CASCADE
         ) STRICT;
-
-        CREATE TABLE IF NOT EXISTS training_goals (
-            goal_id                  TEXT    NOT NULL PRIMARY KEY
-                                     CHECK (length(goal_id) = 36 AND goal_id = lower(goal_id)),
-            patient_id               TEXT    NOT NULL,
-            goal_type                TEXT    NOT NULL
-                                     CHECK (goal_type IN (
-                                         'hypertrophy',
-                                         'weight_gain_hypertrophy',
-                                         'strength',
-                                         'fat_loss',
-                                         'body_recomposition',
-                                         'endurance',
-                                         'rehab_mobility',
-                                         'general_fitness'
-                                     )),
-            target_summary           TEXT    NOT NULL
-                                     CHECK (length(trim(target_summary)) BETWEEN 1 AND 500),
-            target_weight_kg         REAL    CHECK (target_weight_kg IS NULL OR (target_weight_kg > 0.0 AND target_weight_kg <= 450.0)),
-            days_per_week            INTEGER NOT NULL CHECK (days_per_week BETWEEN 1 AND 7),
-            session_minutes          INTEGER NOT NULL CHECK (session_minutes BETWEEN 15 AND 240),
-            available_equipment_json TEXT    NOT NULL DEFAULT '[]'
-                                     CHECK (json_valid(available_equipment_json) AND json_type(available_equipment_json) = 'array'),
-            status                   TEXT    NOT NULL DEFAULT 'active'
-                                     CHECK (status IN ('active', 'achieved', 'archived')),
-            created_at_utc           TEXT    NOT NULL,
-            updated_at_utc           TEXT    NOT NULL,
-            UNIQUE (patient_id, goal_id),
-            FOREIGN KEY (patient_id) REFERENCES patients(patient_id) ON DELETE RESTRICT
-        ) STRICT;
-
-        CREATE INDEX IF NOT EXISTS ix_training_goals_patient_status
-            ON training_goals(patient_id, status, updated_at_utc DESC);
-
-        CREATE TABLE IF NOT EXISTS training_routines (
-            routine_id                        TEXT    NOT NULL PRIMARY KEY
-                                              CHECK (length(routine_id) = 36 AND routine_id = lower(routine_id)),
-            patient_id                        TEXT    NOT NULL,
-            goal_id                           TEXT    NOT NULL,
-            title                             TEXT    NOT NULL
-                                              CHECK (length(trim(title)) BETWEEN 1 AND 200),
-            based_on_diary_through_utc        TEXT    NOT NULL,
-            analyzed_session_count            INTEGER NOT NULL CHECK (analyzed_session_count >= 0),
-            medical_constraints_snapshot_json TEXT    NOT NULL
-                                              CHECK (
-                                                  json_valid(medical_constraints_snapshot_json)
-                                                  AND json_type(medical_constraints_snapshot_json) = 'object'
-                                              ),
-            prescribed_plan_json              TEXT    NOT NULL
-                                              CHECK (
-                                                  json_valid(prescribed_plan_json)
-                                                  AND json_type(prescribed_plan_json) = 'object'
-                                              ),
-            status                            TEXT    NOT NULL DEFAULT 'active'
-                                              CHECK (status IN ('active', 'superseded', 'archived')),
-            created_at_utc                    TEXT    NOT NULL,
-            UNIQUE (patient_id, routine_id),
-            FOREIGN KEY (patient_id) REFERENCES patients(patient_id) ON DELETE RESTRICT,
-            FOREIGN KEY (patient_id, goal_id)
-                REFERENCES training_goals(patient_id, goal_id) ON DELETE RESTRICT
-        ) STRICT;
-
-        CREATE UNIQUE INDEX IF NOT EXISTS ux_training_routines_single_active
-            ON training_routines(patient_id)
-            WHERE status = 'active';
-
-        CREATE INDEX IF NOT EXISTS ix_training_routines_patient_created
-            ON training_routines(patient_id, created_at_utc DESC);
-
-        CREATE TABLE IF NOT EXISTS workout_sessions (
-            workout_session_id  TEXT    NOT NULL PRIMARY KEY
-                                CHECK (length(workout_session_id) = 36 AND workout_session_id = lower(workout_session_id)),
-            patient_id          TEXT    NOT NULL,
-            routine_id          TEXT,
-            performed_at_utc    TEXT    NOT NULL,
-            duration_minutes    INTEGER CHECK (duration_minutes IS NULL OR (duration_minutes BETWEEN 1 AND 720)),
-            perceived_readiness INTEGER CHECK (perceived_readiness IS NULL OR (perceived_readiness BETWEEN 1 AND 10)),
-            session_rpe         INTEGER CHECK (session_rpe IS NULL OR (session_rpe BETWEEN 1 AND 10)),
-            bodyweight_kg       REAL    CHECK (bodyweight_kg IS NULL OR (bodyweight_kg >= 0.3 AND bodyweight_kg <= 450.0)),
-            raw_user_feedback   TEXT    NOT NULL
-                                CHECK (length(trim(raw_user_feedback)) > 0),
-            notes               TEXT,
-            created_at_utc      TEXT    NOT NULL,
-            UNIQUE (patient_id, workout_session_id),
-            FOREIGN KEY (patient_id) REFERENCES patients(patient_id) ON DELETE RESTRICT,
-            FOREIGN KEY (patient_id, routine_id)
-                REFERENCES training_routines(patient_id, routine_id) ON DELETE RESTRICT
-        ) STRICT;
-
-        CREATE INDEX IF NOT EXISTS ix_workout_sessions_patient_performed
-            ON workout_sessions(patient_id, performed_at_utc DESC);
-
-        CREATE INDEX IF NOT EXISTS ix_workout_sessions_patient_routine
-            ON workout_sessions(patient_id, routine_id, performed_at_utc DESC)
-            WHERE routine_id IS NOT NULL;
-
-        CREATE TABLE IF NOT EXISTS workout_sets (
-            workout_set_id        TEXT    NOT NULL PRIMARY KEY
-                                  CHECK (length(workout_set_id) = 36 AND workout_set_id = lower(workout_set_id)),
-            workout_session_id    TEXT    NOT NULL,
-            patient_id            TEXT    NOT NULL,
-            set_order             INTEGER NOT NULL CHECK (set_order >= 1),
-            exercise_code         TEXT    NOT NULL
-                                  CHECK (
-                                      length(exercise_code) BETWEEN 2 AND 80
-                                      AND exercise_code GLOB '[a-z0-9_]*'
-                                      AND exercise_code NOT GLOB '_*'
-                                      AND exercise_code NOT GLOB '*_'
-                                  ),
-            exercise_display_name TEXT    NOT NULL
-                                  CHECK (length(trim(exercise_display_name)) > 0),
-            movement_pattern      TEXT    NOT NULL
-                                  CHECK (movement_pattern IN (
-                                      'hinge',
-                                      'squat',
-                                      'horizontal_push',
-                                      'horizontal_pull',
-                                      'vertical_push',
-                                      'vertical_pull',
-                                      'lunge_single_leg',
-                                      'carry',
-                                      'core',
-                                      'isolation',
-                                      'cardio',
-                                      'mobility'
-                                  )),
-            is_unilateral         INTEGER NOT NULL DEFAULT 0
-                                  CHECK (is_unilateral IN (0, 1)),
-            reps                  INTEGER NOT NULL CHECK (reps >= 0 AND reps <= 1000),
-            load_kg               REAL    CHECK (load_kg IS NULL OR (load_kg >= 0.0 AND load_kg <= 1000.0)),
-            duration_seconds      INTEGER CHECK (duration_seconds IS NULL OR (duration_seconds > 0 AND duration_seconds <= 86400)),
-            distance_meters       REAL    CHECK (distance_meters IS NULL OR (distance_meters > 0.0 AND distance_meters <= 250000.0)),
-            rir                   INTEGER CHECK (rir IS NULL OR (rir BETWEEN 0 AND 10)),
-            rpe                   REAL    CHECK (rpe IS NULL OR (rpe >= 1.0 AND rpe <= 10.0)),
-            pain_flag             INTEGER NOT NULL DEFAULT 0
-                                  CHECK (pain_flag IN (0, 1)),
-            pain_location         TEXT NULL,
-            pain_severity         INTEGER NULL
-                                  CHECK (pain_severity IS NULL OR pain_severity BETWEEN 1 AND 10),
-            pain_notes            TEXT NULL,
-            UNIQUE (workout_session_id, set_order),
-            CHECK (reps > 0 OR duration_seconds IS NOT NULL OR distance_meters IS NOT NULL),
-            FOREIGN KEY (patient_id) REFERENCES patients(patient_id) ON DELETE RESTRICT,
-            FOREIGN KEY (patient_id, workout_session_id)
-                REFERENCES workout_sessions(patient_id, workout_session_id) ON DELETE CASCADE
-        ) STRICT;
-
-        CREATE INDEX IF NOT EXISTS ix_workout_sets_patient_exercise_session
-            ON workout_sets(patient_id, exercise_code, is_unilateral, workout_session_id, set_order);
-
-        CREATE INDEX IF NOT EXISTS ix_workout_sets_patient_session_order
-            ON workout_sets(patient_id, workout_session_id, set_order);
-
-        CREATE INDEX IF NOT EXISTS ix_workout_sets_patient_pattern_session
-            ON workout_sets(patient_id, movement_pattern, workout_session_id);
-
-        CREATE INDEX IF NOT EXISTS ix_workout_sets_patient_pain
-            ON workout_sets(patient_id, exercise_code, movement_pattern, workout_session_id)
-            WHERE pain_flag = 1;
 
         CREATE VIEW IF NOT EXISTS v_patient_clinical_timeline AS
         SELECT
@@ -754,20 +595,7 @@ public static class MedicalVaultSchemaMigrator
             episode_id                AS entity_id,
             symptom_canonical_en      AS summary_en,
             body_system               AS qualifier
-        FROM symptom_episodes
-        UNION ALL
-        SELECT
-            patient_id,
-            performed_at_utc          AS event_at_utc,
-            performed_at_utc          AS window_end_utc,
-            'workout_session'         AS event_kind,
-            workout_session_id        AS entity_id,
-            raw_user_feedback         AS summary_en,
-            CASE
-                WHEN session_rpe IS NOT NULL THEN 'rpe_' || CAST(session_rpe AS TEXT)
-                ELSE 'logged'
-            END                       AS qualifier
-        FROM workout_sessions;
+        FROM symptom_episodes;
         """;
 
     /// <summary>

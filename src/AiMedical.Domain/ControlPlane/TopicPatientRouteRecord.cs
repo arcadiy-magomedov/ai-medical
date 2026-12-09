@@ -8,14 +8,14 @@ namespace AiMedical.Domain.ControlPlane;
 public sealed record TopicPatientRouteRecord
 {
     /// <summary>
-    /// Initializes a new instance of the <see cref="TopicPatientRouteRecord"/> record and enforces ADR-009/010 thread-purpose invariants.
+    /// Initializes a new instance of the <see cref="TopicPatientRouteRecord"/> record and validates non-negative thread bounds.
     /// </summary>
     /// <param name="routeId">Canonical UUIDv7 route identifier.</param>
     /// <param name="userId">Owning account UUIDv7 identifier.</param>
     /// <param name="telegramChatId">Positive private Telegram chat ID.</param>
-    /// <param name="messageThreadId">Normalized thread ID (<c>&gt; 0</c> for dedicated Forum Topics including Generalist, dependants, and Personal Trainer; <c>0</c> permitted only for legacy <c>Self</c> <see cref="TopicPurpose.Clinical"/> routes).</param>
+    /// <param name="messageThreadId">Normalized thread ID (<c>0</c> for single private chat; <c>&gt; 0</c> for legacy topic threads).</param>
     /// <param name="patientId">Target patient UUIDv7 identifier.</param>
-    /// <param name="topicPurpose">Bound capability purpose (<see cref="TopicPurpose.Clinical"/> or <see cref="TopicPurpose.PersonalTrainer"/>).</param>
+    /// <param name="topicPurpose">Bound capability purpose (<see cref="TopicPurpose.Clinical"/>).</param>
     /// <param name="routeStatus">Current route lifecycle status.</param>
     /// <param name="createdAtUtc">UTC creation timestamp.</param>
     /// <param name="updatedAtUtc">UTC last-updated timestamp.</param>
@@ -85,7 +85,7 @@ public sealed record TopicPatientRouteRecord
     public Guid PatientId { get; }
 
     /// <summary>
-    /// Gets the bound <see cref="TopicPurpose"/> (<c>Clinical</c> or <c>PersonalTrainer</c>).
+    /// Gets the bound <see cref="TopicPurpose"/>.
     /// </summary>
     public TopicPurpose TopicPurpose { get; }
 
@@ -105,26 +105,19 @@ public sealed record TopicPatientRouteRecord
     public DateTimeOffset UpdatedAtUtc { get; }
 
     /// <summary>
-    /// Validates <paramref name="messageThreadId"/> against <paramref name="topicPurpose"/> (enforcing <c>messageThreadId &gt; 0</c> for all non-clinical specialist routes such as <see cref="TopicPurpose.PersonalTrainer"/>).
+    /// Validates <paramref name="messageThreadId"/> against <paramref name="topicPurpose"/>.
     /// </summary>
     /// <param name="messageThreadId">The candidate normalized Telegram message thread ID.</param>
     /// <param name="topicPurpose">The target topic capability purpose.</param>
     public static void ValidateThreadForPurpose(int messageThreadId, TopicPurpose topicPurpose)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(messageThreadId);
-
-        if (topicPurpose != TopicPurpose.Clinical && messageThreadId == 0)
-        {
-            throw new ArgumentException(
-                $"Specialist '{topicPurpose}' routes must bind to a dedicated Forum Topic with MessageThreadId > 0.",
-                nameof(messageThreadId));
-        }
+        _ = topicPurpose;
     }
 
     /// <summary>
-    /// Validates <paramref name="messageThreadId"/> against both <paramref name="topicPurpose"/> and <paramref name="relationship"/>:
-    /// <see cref="TopicPurpose.Clinical"/> + <see cref="PatientRelationship.Self"/> binds to a dedicated Generalist Forum Topic (<c>MessageThreadId &gt; 0</c>) or legacy root thread (<c>MessageThreadId == 0</c>),
-    /// while <c>MessageThreadId &gt; 0</c> is strictly required for all non-clinical specialist routes (such as <see cref="TopicPurpose.PersonalTrainer"/>) and all dependant <see cref="TopicPurpose.Clinical"/> routes.
+    /// Validates <paramref name="messageThreadId"/> against <paramref name="topicPurpose"/> and <paramref name="relationship"/>.
+    /// In single-private-chat mode, <c>MessageThreadId &gt;= 0</c> is valid for both <see cref="PatientRelationship.Self"/> and household dependants.
     /// </summary>
     /// <param name="messageThreadId">The candidate normalized Telegram message thread ID.</param>
     /// <param name="topicPurpose">The target topic capability purpose.</param>
@@ -135,17 +128,6 @@ public sealed record TopicPatientRouteRecord
         PatientRelationship relationship)
     {
         ValidateThreadForPurpose(messageThreadId, topicPurpose);
-
-        if (relationship == PatientRelationship.Self && topicPurpose == TopicPurpose.Clinical)
-        {
-            return;
-        }
-
-        if (messageThreadId <= 0)
-        {
-            throw new ArgumentException(
-                "Dependant Clinical routes and all specialist persona routes require a dedicated Forum Topic with MessageThreadId > 0.",
-                nameof(messageThreadId));
-        }
+        _ = relationship;
     }
 }

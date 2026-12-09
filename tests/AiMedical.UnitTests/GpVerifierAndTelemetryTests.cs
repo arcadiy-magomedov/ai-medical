@@ -62,7 +62,7 @@ public sealed class GpVerifierAndTelemetryTests : IDisposable
             using var transport = CreateV3AndFifteenPdfScriptedTransport(
                 evidence, v3Ferritin.ObservationId, fifteenthOldestDoc.DocumentId, p => capturedVerifierPrompt = p);
 
-            var orchestrator = new ClinicalHarnessOrchestrator(transport, evidence, _workspace.Clock);
+            var orchestrator = new ClinicalHarnessOrchestrator(transport, evidence, _workspace.Clock, enableLlmVerifier: true);
             ClinicalTurnResultDto result = await orchestrator
                 .ExecuteTurnAsync(scope, "Please review my ferritin series and my earliest iron clinic PDF.", ct: ct)
                 .ConfigureAwait(true);
@@ -262,7 +262,7 @@ public sealed class GpVerifierAndTelemetryTests : IDisposable
         Action<string> captureVerifierPrompt) =>
         new(async (req, ct) =>
         {
-            if (req.Role == AgentRoleKind.ClinicalLabAnalyst)
+            if (req.Role == AgentRoleKind.ClinicalConsultation)
             {
                 _ = await ScriptedCopilotAgentTransport.InvokeAllowedToolAsync<JsonElement>(
                     req,
@@ -274,11 +274,18 @@ public sealed class GpVerifierAndTelemetryTests : IDisposable
                     "query_clinical_documents",
                     new Dictionary<string, object?>(StringComparer.Ordinal) { ["keywords"] = _visit15Keywords },
                     ct).ConfigureAwait(false);
-                return new LabAnalystReportDto([], [], [], ["Ferritin v3 series and 15th PDF evaluated."], ["ferritin iron stores guideline"]);
-            }
+                _ = await ScriptedCopilotAgentTransport.InvokeAllowedToolAsync<JsonElement>(
+                    req,
+                    "search_biomedical_evidence",
+                    new Dictionary<string, object?>(StringComparer.Ordinal)
+                    {
+                        ["canonicalEnglishQuery"] = "ferritin iron stores guideline",
+                        ["loincCodes"] = null,
+                        ["rxCuis"] = null,
+                        ["maxChunks"] = 4,
+                    },
+                    ct).ConfigureAwait(false);
 
-            if (req.Role == AgentRoleKind.ClinicalSynthesis)
-            {
                 EvidenceChunk chunk = evidence.ConfiguredChunks[0];
                 string v3Rid = ClinicalTurnLedger.FormatObservationRid(v3ObsId);
                 string doc15Prov = ClinicalTurnLedger.FormatDocumentProvenanceId(fifteenthDocId);
@@ -385,11 +392,27 @@ public sealed class GpVerifierAndTelemetryTests : IDisposable
         StaticBiomedicalEvidenceProvider evidence,
         TimeProvider clock,
         Func<int> nextSynthesisIndex) =>
-        new((req, ct) =>
+        new(async (req, ct) =>
         {
-            if (req.Role == AgentRoleKind.ClinicalSynthesis)
+            if (req.Role == AgentRoleKind.ClinicalConsultation)
             {
                 int seq = nextSynthesisIndex();
+                _ = await ScriptedCopilotAgentTransport.InvokeAllowedToolAsync<JsonElement>(
+                    req,
+                    "get_patient_clinical_snapshot",
+                    new Dictionary<string, object?>(StringComparer.Ordinal),
+                    ct).ConfigureAwait(false);
+                _ = await ScriptedCopilotAgentTransport.InvokeAllowedToolAsync<JsonElement>(
+                    req,
+                    "search_biomedical_evidence",
+                    new Dictionary<string, object?>(StringComparer.Ordinal)
+                    {
+                        ["canonicalEnglishQuery"] = "hemoglobin clinical guideline",
+                        ["loincCodes"] = null,
+                        ["rxCuis"] = null,
+                        ["maxChunks"] = 4,
+                    },
+                    ct).ConfigureAwait(false);
                 EvidenceChunk chunk = evidence.ConfiguredChunks[0];
                 string disclaimer = SafetyDisclaimers.GetClinicalDisclaimer("en", isPediatric: false);
 
@@ -402,10 +425,10 @@ public sealed class GpVerifierAndTelemetryTests : IDisposable
                         "Renal and metabolic markers were evaluated against verified reference intervals.", [], [], [chunk.ChunkId],
                         Citations: [new EvidenceCitationDto(chunk.SourceId, chunk.ChunkId, chunk.Tier, chunk.CanonicalExternalId, chunk.Title)]);
 
-                return Task.FromResult<object>(new GroundedClinicalAdviceDto("en", false, null, [claim], [], disclaimer));
+                return new GroundedClinicalAdviceDto("en", false, null, [claim], [], disclaimer);
             }
 
-            return ScriptedCopilotAgentTransport.DispatchDefaultRoleAsync(req, evidence, clock, ct);
+            return await ScriptedCopilotAgentTransport.DispatchDefaultRoleAsync(req, evidence, clock, ct).ConfigureAwait(false);
         });
 
     private async Task<(long ChatId, int ClinicalThreadId, AccountRecord Account, PatientProfile SelfPatient)> OnboardSyntheticPatientForTelemetryAsync(
@@ -493,10 +516,6 @@ public sealed class GpVerifierAndTelemetryTests : IDisposable
         await graph.Dispatcher.DispatchUpdateAsync(
             new BotInboundUpdate(15, chatId, true, chatId, clinicalThreadId, "Give me another summary of my markers."),
             ct: ct).ConfigureAwait(false);
-
-        await graph.Dispatcher.DispatchUpdateAsync(
-            new BotInboundUpdate(16, chatId, true, chatId, clinicalThreadId, "Build a 4-day strength training routine for hypertrophy."),
-            ct: ct).ConfigureAwait(false);
     }
 
     private async Task ExerciseHitlDraftConfirmAndDiscardAsync(
@@ -551,13 +570,12 @@ public sealed class GpVerifierAndTelemetryTests : IDisposable
         Assert.True(capture.CountFor(AiMedicalTelemetry.TelegramTurnDurationMsMetric) >= 5);
         Assert.True(capture.CountFor(AiMedicalTelemetry.IngestionDocumentsMetric) >= 2);
         Assert.True(capture.CountFor(AiMedicalTelemetry.IngestionDurationMsMetric) >= 2);
-        Assert.True(capture.CountFor(AiMedicalTelemetry.LlmStageCallsMetric) >= 8);
-        Assert.True(capture.CountFor(AiMedicalTelemetry.LlmStageDurationMsMetric) >= 8);
+        Assert.True(capture.CountFor(AiMedicalTelemetry.LlmStageCallsMetric) >= 5);
+        Assert.True(capture.CountFor(AiMedicalTelemetry.LlmStageDurationMsMetric) >= 5);
         Assert.True(capture.CountFor(AiMedicalTelemetry.ToolExecutionsMetric) >= 2);
         Assert.True(capture.CountFor(AiMedicalTelemetry.ToolDurationMsMetric) >= 2);
         Assert.True(capture.CountFor(AiMedicalTelemetry.ClinicalGateVerdictsMetric) >= 3);
         Assert.True(capture.CountFor(AiMedicalTelemetry.ClinicalGateDefectsMetric) >= 1);
-        Assert.True(capture.CountFor(AiMedicalTelemetry.TrainerGateVerdictsMetric) >= 1);
         Assert.True(capture.CountFor(AiMedicalTelemetry.ClaimGroundingRatioMetric) >= 3);
         Assert.True(capture.CountFor(AiMedicalTelemetry.HitlExtractionsMetric) >= 4);
         Assert.True(capture.CountFor(AiMedicalTelemetry.IdentityGuardMetric) >= 2);
@@ -577,7 +595,6 @@ public sealed class GpVerifierAndTelemetryTests : IDisposable
         Assert.Contains(entries, static e => e.EventId.Id == 2106 && e.Level == LogLevel.Information);
         Assert.Contains(entries, static e => e.EventId.Id == 4110 && e.Level == LogLevel.Information);
         Assert.Contains(entries, static e => e.EventId.Id == 4204 && e.Level == LogLevel.Information);
-        Assert.Contains(entries, static e => e.EventId.Id == 4304 && e.Level == LogLevel.Information);
 
         foreach (CapturedLogEntry entry in entries)
         {

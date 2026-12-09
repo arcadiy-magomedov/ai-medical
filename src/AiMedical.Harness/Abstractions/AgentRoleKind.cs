@@ -41,22 +41,17 @@ public enum AgentRoleKind
     ClinicalSynthesis = 6,
 
     /// <summary>
-    /// MARC Stage 5 (<c>OnAgentStop</c>) cross-model NLI entailment and pediatric/safety verifier.
+    /// Independent cross-model <c>OnAgentStop</c> NLI entailment and pediatric/safety verifier (opt-in).
     /// </summary>
     ClinicalEntailmentVerifier = 7,
-
-    /// <summary>
-    /// Isolated Personal Trainer specialist bound strictly to <c>ITrainerPatientScope</c>.
-    /// </summary>
-    PersonalTrainerCoach = 8,
-
-    /// <summary>
-    /// Independent cross-model <c>OnAgentStop</c> Personal Trainer safety verifier.
-    /// </summary>
-    PersonalTrainerSafetyVerifier = 9,
 
     /// <summary>
     /// Multimodal clinical visual inspection and photographed/scanned document extraction agent.
     /// </summary>
     ClinicalVisionIntake = 10,
+
+    /// <summary>
+    /// Single-call internally routed clinical specialist consultation agent (<see cref="Clinical.InternalSpecialistRouter"/>).
+    /// </summary>
+    ClinicalConsultation = 11,
 }

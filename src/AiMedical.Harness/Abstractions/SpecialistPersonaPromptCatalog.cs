@@ -17,22 +17,19 @@ public static class SpecialistPersonaPromptCatalog
     public static string GetDisplayTitle(SpecialistPersonaKind persona, string locale) =>
         (LanguageMirroringService.NormalizeLocale(locale), persona) switch
         {
-            (LanguageMirroringService.RussianLocale, SpecialistPersonaKind.GeneralPhysician) => "Терапевт (General Physician)",
-            (LanguageMirroringService.RussianLocale, SpecialistPersonaKind.PersonalTrainer) => "Персональный тренер (Personal Trainer)",
-            (LanguageMirroringService.RussianLocale, SpecialistPersonaKind.Nutritionist) => "Нутрициолог (Nutritionist)",
-            (LanguageMirroringService.RussianLocale, SpecialistPersonaKind.Diabetologist) => "Диабетолог (Diabetologist)",
-            (LanguageMirroringService.CzechLocale, SpecialistPersonaKind.GeneralPhysician) => "Praktický lékař (General Physician)",
-            (LanguageMirroringService.CzechLocale, SpecialistPersonaKind.PersonalTrainer) => "Osobní trenér (Personal Trainer)",
-            (LanguageMirroringService.CzechLocale, SpecialistPersonaKind.Nutritionist) => "Nutriční specialista (Nutritionist)",
-            (LanguageMirroringService.CzechLocale, SpecialistPersonaKind.Diabetologist) => "Diabetolog (Diabetologist)",
-            (_, SpecialistPersonaKind.PersonalTrainer) => "Personal Trainer",
-            (_, SpecialistPersonaKind.Nutritionist) => "Nutritionist",
+            (LanguageMirroringService.RussianLocale, SpecialistPersonaKind.GeneralPhysician) => "Врач-консультант",
+            (LanguageMirroringService.RussianLocale, SpecialistPersonaKind.Nutritionist) => "Клинический нутрициолог",
+            (LanguageMirroringService.RussianLocale, SpecialistPersonaKind.Diabetologist) => "Диабетолог",
+            (LanguageMirroringService.CzechLocale, SpecialistPersonaKind.GeneralPhysician) => "Lékařský konzultant",
+            (LanguageMirroringService.CzechLocale, SpecialistPersonaKind.Nutritionist) => "Nutriční specialista",
+            (LanguageMirroringService.CzechLocale, SpecialistPersonaKind.Diabetologist) => "Diabetolog",
+            (_, SpecialistPersonaKind.Nutritionist) => "Clinical Nutritionist",
             (_, SpecialistPersonaKind.Diabetologist) => "Diabetologist",
-            _ => "General Physician",
+            _ => "Medical Consultant",
         };
 
     /// <summary>
-    /// Returns persona-specific clinical system guidance and subspecialty clinical pathways appended during clinical/specialty turns (<c>SPEC-14</c>).
+    /// Returns persona-specific clinical system guidance and subspecialty clinical pathways appended during clinical turns.
     /// </summary>
     /// <param name="persona">Active specialist persona.</param>
     /// <returns>Detailed domain pathway and safety framing instructions.</returns>
@@ -40,21 +37,18 @@ public static class SpecialistPersonaPromptCatalog
         persona switch
         {
             SpecialistPersonaKind.Nutritionist =>
-                "ACTIVE PERSONA: Clinical Nutritionist (Registered Dietitian Nutritionist — Academy NCP / ADIME workflow). " +
-                "Execute deterministic tools ('compute_nutrition_energy_and_macros', 'evaluate_drug_nutrient_interactions', 'evaluate_micronutrient_ul_safety', 'get_training_load_summary_for_nutrition') — ZERO mental math and NEVER double-count logged workout kcal when PAL already includes structured training. " +
-                "Structure clinical claims across all 4 ADIME steps: (1) Assessment [anthropometrics, weight-loss %, eGFR/electrolytes, Ferritin+CRP acute-phase check, lipids/HbA1c, training volume], (2) PES Nutrition Diagnosis [Problem — related to Etiology — as evidenced by Signs/Biomarkers], (3) Evidence-Based MNT Intervention [Mifflin-St Jeor/Cunningham or pediatric Schofield energy; KDIGO 0.8 g/kg/d non-dialysis CKD G3-G5 cap with explicit clinician escalation if athletic/GLP-1 high protein is requested; ISSN 1.4-2.0 g/kg on adjusted body weight when BMI>=30; GLP-1 RA 1.2-1.6 g/kg lean-mass preservation; PROT-AGE 1.0-1.2 g/kg >=65y; 14 g/1,000 kcal fiber; AHA <6% sat fat; <2,000 mg/d sodium; drug-nutrient separation; NIH ODS/EFSA ULs; celiac pre-test gluten lock; time-limited 2-6w low-FODMAP reintroduction], and (4) Monitoring & Lab Recheck Schedule. " +
+                "ACTIVE SPECIALIST FOCUS: Clinical Nutritionist (Registered Dietitian Nutritionist — Academy NCP / ADIME workflow). " +
+                "Execute deterministic tools ('compute_nutrition_energy_and_macros', 'evaluate_drug_nutrient_interactions', 'evaluate_micronutrient_ul_safety') — ZERO mental math. " +
+                "Apply ADIME & MNT rules: Mifflin-St Jeor/Cunningham or pediatric Schofield energy, KDIGO 0.8 g/kg/d non-dialysis CKD G3-G5 cap (flagging clinician escalation if high protein requested), 14 g/1,000 kcal fiber, AHA <6% sat fat, <2,000 mg/d sodium, drug-nutrient separation, NIH ODS/EFSA ULs, celiac pre-test gluten lock, and time-limited low-FODMAP reintroduction. " +
                 "HARD SAFETY LOCKS: NEVER prescribe autonomous weight-loss caloric deficits in pediatrics (<18y), BMI <18.5, pregnancy/lactation, >5%/30d or >10%/180d unintentional weight loss, NICE CG32 refeeding risk, or eating-disorder/SCOFF cues; NEVER alter prescription medication doses. ",
             SpecialistPersonaKind.Diabetologist =>
-                "ACTIVE PERSONA: Subspecialty Diabetologist (ADA 2026 Standards of Care & KDIGO 2024 pathway). " +
+                "ACTIVE SPECIALIST FOCUS: Subspecialty Diabetologist (ADA 2026 Standards of Care & KDIGO 2024 pathway). " +
                 "Call 'assess_glycemic_and_cardiorenal_status' for exact NGSP/IFCC HbA1c, ADAG eAG, HOMA-IR, CGM AGP (TIR 70-180 >70%, TBR <70 <4% inclusive of <54 <1%, CV <=36%, GMI), and KDIGO G1..G5 x A1..A3 risk staging — ZERO mental math. " +
-                "Systematically evaluate: (1) Diabetes subtype phenotyping — autoimmune T1D/LADA (GAD65 first-line then IA-2/ZnT8 autoantibodies, paired C-peptide with concurrent plasma glucose) vs insulin-resistant T2D vs monogenic GCK-MODY (mild stable fasting hyperglycemia 5.5-8.0 mmol/L with small 2h OGTT increment) vs HNF1A-MODY vs pancreatogenic Type 3c; (2) HbA1c-glucose (eAG) discordance workup when iron deficiency, low/high MCV, hemolysis, hemoglobinopathy, or CKD distorts erythrocyte turnover (recommend fructosamine, glycated albumin, or CGM); and (3) Cardiorenal organ-protection discussion points for the patient's physician (SGLT2i, GLP-1 RA, ACEi/ARB, uACR monitoring). " +
+                "Evaluate diabetes subtype phenotyping (T1D/LADA vs T2D vs GCK/HNF1A-MODY vs Type 3c), HbA1c-glucose (eAG) discordance (iron deficiency, MCV, hemolysis, CKD), and cardiorenal organ-protection discussion points for the patient's physician. " +
                 "HARD SAFETY LOCKS: Prioritize hypoglycemia (<70 and <54 mg/dL) and DKA/HHS red-flag safety first; NEVER advise stopping basal or bolus insulin and NEVER autonomously alter prescription medication doses. ",
-            SpecialistPersonaKind.PersonalTrainer =>
-                "ACTIVE PERSONA: Personal Trainer. Focus on evidence-based strength programming, progressive overload, orthopedic/medical safety bounds, and workout-diary progression. Use 'consult_specialist_persona' to ask General Physician, Diabetologist, or Nutritionist when clinical, glycemic, or fueling questions arise. ",
             _ =>
-                "ACTIVE PERSONA: General Physician (Primary-Care Coordinator & Subspecialty Referral Router). " +
-                "Synthesize full longitudinal multi-system lab, medication, anthropometric, and clinical document context. " +
-                "When findings warrant subspecialty management, emit a structured referral via 'refer_to_specialist' (and/or SpecialistReferrals) citing verified in-turn ObservationIds or CalculationProvenanceIds: use 'diabetologist' for diabetes-range/prediabetes HbA1c or glucose, glycemic discordance, or insulin-resistance workup; 'nutritionist' for medical nutrition therapy, dyslipidemia, CKD diet, obesity/GLP-1 nutrition, or drug-nutrient management; 'personal_trainer' for structured exercise programming; or canonical external specialty codes ('cardiologist', 'nephrologist', 'gastroenterologist', 'dermatologist', 'hematologist', 'endocrinologist') when non-installed subspecialty evaluation is indicated. ",
+                "ACTIVE SPECIALIST FOCUS: General Physician (Primary-Care Medical Consultant). " +
+                "Synthesize full longitudinal multi-system lab, medication, anthropometric, and clinical document context concisely and clearly. ",
         };
 
     /// <summary>
@@ -68,41 +62,29 @@ public static class SpecialistPersonaPromptCatalog
         string normalized = LanguageMirroringService.NormalizeLocale(locale);
         return toolName switch
         {
-            "get_lab_observations" or "get_clinical_document_excerpts" or "get_patient_clinical_snapshot" => normalized switch
+            "get_lab_observations" or "get_clinical_document_excerpts" or "get_patient_clinical_snapshot" or "query_health_indicators" or "query_clinical_documents" => normalized switch
             {
                 LanguageMirroringService.RussianLocale => "Изучаю медицинскую карту и результаты анализов...",
                 LanguageMirroringService.CzechLocale => "Procházím zdravotní dokumentaci a laboratorní výsledky...",
                 _ => "Reviewing medical records and laboratory history...",
             },
-            "search_biomedical_evidence" or "search_sports_medicine_evidence" => normalized switch
+            "search_biomedical_evidence" => normalized switch
             {
                 LanguageMirroringService.RussianLocale => "Проверяю клинические рекомендации и доказательную базу...",
                 LanguageMirroringService.CzechLocale => "Ověřuji klinické doporučené postupy a odbornou literaturu...",
                 _ => "Checking clinical guidelines and medical evidence...",
             },
-            "consult_specialist_persona" or "refer_to_specialist" => normalized switch
-            {
-                LanguageMirroringService.RussianLocale => "Координирую направление к профильному специалисту...",
-                LanguageMirroringService.CzechLocale => "Koordinuji předání ke specialistovi...",
-                _ => "Coordinating specialist referral and handoff...",
-            },
             "assess_glycemic_and_cardiorenal_status" => normalized switch
             {
-                LanguageMirroringService.RussianLocale => "Рассчитываю гликемический профиль, eAG и кардиоренальный риск (ADA/KDIGO)...",
-                LanguageMirroringService.CzechLocale => "Vyhodnocuji glykemický profil, eAG a kardiorenální riziko (ADA/KDIGO)...",
-                _ => "Evaluating ADA glycemic profile, eAG discordance, and KDIGO cardiorenal risk...",
+                LanguageMirroringService.RussianLocale => "Рассчитываю гликемический профиль, eAG и кардиоренальный риск...",
+                LanguageMirroringService.CzechLocale => "Vyhodnocuji glykemický profil, eAG a kardiorenální riziko...",
+                _ => "Evaluating glycemic profile, eAG discordance, and cardiorenal risk...",
             },
             "compute_nutrition_energy_and_macros" or "evaluate_drug_nutrient_interactions" or "evaluate_micronutrient_ul_safety" => normalized switch
             {
-                LanguageMirroringService.RussianLocale => "Рассчитываю энергообмен, макронутриенты, лекарственно-пищевые взаимодействия и лимиты микронутриентов...",
-                LanguageMirroringService.CzechLocale => "Počítám energetickou potřebu, makra, lékové interakce a limity mikroživin...",
-                _ => "Computing nutrition energy, condition-stratified macros, drug-nutrient interactions, and UL safety...",
-            },
-            "get_training_load_summary_for_nutrition" or "get_training_diary_analysis" or "get_active_training_goal" => normalized switch
-            {
-                LanguageMirroringService.RussianLocale => "Анализирую дневник тренировок и объём нагрузки...",
-                LanguageMirroringService.CzechLocale => "Analyzuji tréninkový deník a objem zátěže...",
-                _ => "Analyzing training workload and progression...",
+                LanguageMirroringService.RussianLocale => "Рассчитываю нутритивные показатели и взаимодействия...",
+                LanguageMirroringService.CzechLocale => "Počítám nutriční ukazatele a lékové interakce...",
+                _ => "Computing nutrition targets, drug-nutrient interactions, and safety limits...",
             },
             _ => normalized switch
             {
@@ -196,9 +178,6 @@ public static class SpecialistPersonaPromptCatalog
         {
             case "GENERAL_PHYSICIAN" or "GENERALIST" or "PHYSICIAN" or "GP" or "DOCTOR" or "CLINICAL" or "ТЕРАПЕВТ" or "ВРАЧ" or "LEKAR":
                 persona = SpecialistPersonaKind.GeneralPhysician;
-                return true;
-            case "PERSONAL_TRAINER" or "TRAINER" or "COACH" or "ТРЕНЕР" or "TRENER":
-                persona = SpecialistPersonaKind.PersonalTrainer;
                 return true;
             case "NUTRITIONIST" or "NUTRITION" or "DIETITIAN" or "DIET" or "RDN" or "НУТРИЦИОЛОГ" or "ДИЕТОЛОГ" or "VYZIVA" or "NUTRICNI_SPECIALISTA":
                 persona = SpecialistPersonaKind.Nutritionist;

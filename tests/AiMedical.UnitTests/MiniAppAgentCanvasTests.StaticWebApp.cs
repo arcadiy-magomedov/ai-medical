@@ -11,9 +11,7 @@ using AiMedical.Domain.Jobs;
 using AiMedical.Domain.Ports;
 using AiMedical.Domain.Primitives;
 using AiMedical.Domain.Standardization;
-using AiMedical.Domain.Training;
 using AiMedical.Domain.Ui;
-using AiMedical.Harness.Training;
 using AiMedical.Storage.Ingestion;
 using AiMedical.Storage.Repositories;
 using AiMedical.Storage.Security;
@@ -28,7 +26,6 @@ namespace AiMedical.UnitTests;
 
 public sealed partial class MiniAppAgentCanvasTests
 {
-    private static readonly string[] _dizzinessWarnings = ["dizziness"];
     [Fact]
     [Trait("Tier", "Unit")]
     public void TelegramBotClientAdapter_MapUpdate_MapsWebAppDataAndButtonText_AndValidatesReplyKeyboardButton()
@@ -108,10 +105,10 @@ public sealed partial class MiniAppAgentCanvasTests
         string appJs = File.ReadAllText(Path.Combine(miniRoot, "assets", "app.js"));
         Assert.Contains("sendData(", appJs, StringComparison.Ordinal);
         Assert.Contains("DeviceStorage", appJs, StringComparison.Ordinal);
-        Assert.Contains("numericSeverity >= 4", appJs, StringComparison.Ordinal);
+        Assert.DoesNotContain("workout_session_tracker", appJs, StringComparison.Ordinal);
 
         string[] svgFiles = Directory.GetFiles(Path.Combine(miniRoot, "svg"), "*.svg", SearchOption.AllDirectories);
-        Assert.True(svgFiles.Length >= 8);
+        Assert.True(svgFiles.Length >= 2);
         foreach (string svgPath in svgFiles)
         {
             string svgText = File.ReadAllText(svgPath);
@@ -155,7 +152,6 @@ public sealed partial class MiniAppAgentCanvasTests
         string validJson = BuildWebAppDataJson(session.UiSessionId, session.SessionNonce, "form_submitted", validPayload);
 
         await DispatchWebAppDataAsync(graph, updateId: 101, threadId: 10, forgedJson, ct).ConfigureAwait(true);
-        await DispatchWebAppDataAsync(graph, updateId: 102, threadId: 20, validJson, ct).ConfigureAwait(true);
         await DispatchWebAppDataAsync(graph, updateId: 103, threadId: 30, validJson, ct).ConfigureAwait(true);
 
         UiSessionRecord? stillPending = await uiRepo.GetByIdAsync(userId, session.UiSessionId, ct).ConfigureAwait(true);
@@ -171,12 +167,12 @@ public sealed partial class MiniAppAgentCanvasTests
         Assert.Equal(sentAfterAccept, graph.Transport.SentTexts.Count);
 
         long rejectedAuditCount = await CountRejectedWebAppAuditEventsAsync(factory, ct).ConfigureAwait(true);
-        Assert.True(rejectedAuditCount >= 4);
+        Assert.True(rejectedAuditCount >= 3);
     }
 
     [Fact]
     [Trait("Tier", "Integration")]
-    public async Task PersonalTrainer_WorkoutBatchAndPainSafetyHold_AndHitlEditableTable_OperateEndToEnd_Async()
+    public async Task HitlEditableTable_OperatesEndToEnd_Async()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
         (Guid userId, ReadOnlyMemory<byte> salt, PatientProfile selfPatient, SqlCipherConnectionFactory factory, SqliteControlPlaneRepository controlRepo) =
@@ -189,34 +185,6 @@ public sealed partial class MiniAppAgentCanvasTests
         var miniOpts = new MiniAppOptions { PublicBaseUrl = "https://miniapp.example" };
         using DisposableHostGraph graph = new(_keyManager, factory, _workspace.Clock, miniAppOptions: miniOpts);
         SqliteUiSessionRepository uiRepo = new(factory, controlRepo, _workspace.Clock);
-
-        UiSurfaceSpecDto workoutSpec = BuildApprovedTrainerWorkoutSpec(now);
-        UiSessionRecord workoutSession = await CreateCustomUiSessionAsync(
-            uiRepo, userId, selfPatient.PatientId, TopicPurpose.PersonalTrainer, threadId: 20, workoutSpec, boundExtractionId: null, now, ct)
-            .ConfigureAwait(true);
-
-        string completeJson = BuildWebAppDataJson(
-            workoutSession.UiSessionId,
-            workoutSession.SessionNonce,
-            "workout_session_completed",
-            new { sets = new[] { new { exerciseCode = "goblet_squat", setOrder = 1, completed = true, actualReps = 10, actualLoadKgText = "16.5" } } });
-        await DispatchWebAppDataAsync(graph, updateId: 201, threadId: 20, completeJson, ct).ConfigureAwait(true);
-        Assert.Equal(UiSessionStatus.Completed, (await uiRepo.GetByIdAsync(userId, workoutSession.UiSessionId, ct).ConfigureAwait(true))?.Status);
-
-        UiSessionRecord painSession = await CreateCustomUiSessionAsync(
-            uiRepo, userId, selfPatient.PatientId, TopicPurpose.PersonalTrainer, threadId: 20, workoutSpec, boundExtractionId: null, now.AddSeconds(2), ct)
-            .ConfigureAwait(true);
-        string painJson = BuildWebAppDataJson(
-            painSession.UiSessionId,
-            painSession.SessionNonce,
-            "workout_pain_flagged",
-            new { exerciseCode = "goblet_squat", setOrder = 1, painSeverity0To10 = 6, warningSymptoms = _dizzinessWarnings });
-        await DispatchWebAppDataAsync(graph, updateId: 202, threadId: 20, painJson, ct).ConfigureAwait(true);
-        Assert.Equal(UiSessionStatus.SafetyHeld, (await uiRepo.GetByIdAsync(userId, painSession.UiSessionId, ct).ConfigureAwait(true))?.Status);
-
-        (long loggedSessionCount, long painSetCount) = await ReadWorkoutCountsAsync(factory, userId, salt, ct).ConfigureAwait(true);
-        Assert.Equal(2L, loggedSessionCount);
-        Assert.Equal(1L, painSetCount);
 
         await VerifyHitlEditableTableEndToEndAsync(graph, uiRepo, factory, userId, salt, selfPatient, now.AddSeconds(5), ct).ConfigureAwait(true);
     }
@@ -287,58 +255,6 @@ public sealed partial class MiniAppAgentCanvasTests
         Assert.Single(obs);
     }
 
-    private static UiSurfaceSpecDto BuildApprovedTrainerWorkoutSpec(DateTimeOffset now)
-    {
-        var proposal = new TrainingRoutineProposalDto(
-            RoutineId: UuidV7.NewUuidV7(now),
-            GoalId: UuidV7.NewUuidV7(now.AddMilliseconds(1)),
-            Title: "Lower Body Strength",
-            BasedOnDiaryThroughUtc: now,
-            AnalyzedSessionCount: 0,
-            ExertionalRedFlagStopTriggered: false,
-            ExertionalRedFlagEscalationMessage: null,
-            AppliedMedicalConstraintNotes: ["Neutral spine"],
-            WorkoutDays:
-            [
-                new PrescribedWorkoutDayDto(
-                    DayOrder: 1,
-                    DayTitleLocalized: "Day 1",
-                    Exercises:
-                    [
-                        new PrescribedExerciseDto(
-                            ExerciseCode: "goblet_squat",
-                            LocalizedDisplayName: "Goblet Squat",
-                            MovementPattern: "squat",
-                            Sets: 2,
-                            TargetRepsMin: 8,
-                            TargetRepsMax: 10,
-                            TargetLoadKg: 16m,
-                            TargetRpe: 7m,
-                            TargetRir: 3,
-                            RestSeconds: 90,
-                            CoachingAndSafetyCueLocalized: "Chest tall"),
-                    ]),
-            ],
-            CalculationProvenanceIds: [],
-            EvidenceCitations: [],
-            UserLanguageTag: "en");
-
-        var verdict = new TrainerSafetyVerdictDto(
-            Decision: VerdictDecision.Allow,
-            PrerequisiteToolsVerified: true,
-            DiaryMetricsConsistent: true,
-            OrthopedicSafetyVerified: true,
-            MedicationAndLabSafetyVerified: true,
-            PediatricYouthSafetyVerified: true,
-            ExertionalRedFlagHandlingVerified: true,
-            LocalePurityVerified: true,
-            Defects: [],
-            RevisionDirectives: []);
-        UiSurfaceSpecDto? spec = WorkoutUiSurfaceProjector.TryProjectApprovedProposal(proposal, verdict, isPediatric: false);
-        Assert.NotNull(spec);
-        return spec;
-    }
-
     private static Task<UiSessionRecord> CreateCustomUiSessionAsync(
         SqliteUiSessionRepository repo,
         Guid userId,
@@ -356,7 +272,6 @@ public sealed partial class MiniAppAgentCanvasTests
                 PatientId: patientId,
                 ParentJobId: null,
                 BoundExtractionId: boundExtractionId,
-                BoundRoutineId: null,
                 TelegramChatId: 777001L,
                 MessageThreadId: threadId,
                 TopicPurpose: purpose,
@@ -382,9 +297,6 @@ public sealed partial class MiniAppAgentCanvasTests
         _ = await controlRepo.UpsertTopicRouteAsync(
             new UpsertTopicRouteRequest(UuidV7.NewUuidV7(now.AddMilliseconds(10)), userId, 777001L, 10, selfPatientId, PatientRelationship.Self, TopicPurpose.Clinical, now), ct)
             .ConfigureAwait(false);
-        _ = await controlRepo.UpsertTopicRouteAsync(
-            new UpsertTopicRouteRequest(UuidV7.NewUuidV7(now.AddMilliseconds(11)), userId, 777001L, 20, selfPatientId, PatientRelationship.Self, TopicPurpose.PersonalTrainer, now), ct)
-            .ConfigureAwait(false);
         if (isSecondChild)
         {
             _ = await controlRepo.UpsertTopicRouteAsync(
@@ -403,26 +315,6 @@ public sealed partial class MiniAppAgentCanvasTests
             using SqliteCommand cmd = conn.CreateCommand();
             cmd.CommandText = "SELECT COUNT(*) FROM security_audit_events WHERE details_json LIKE '%mini_app_web_app_data%';";
             return (long)(await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false))!;
-        }
-    }
-
-    private static async Task<(long SessionCount, long PainSetCount)> ReadWorkoutCountsAsync(
-        SqlCipherConnectionFactory factory,
-        Guid userId,
-        ReadOnlyMemory<byte> salt,
-        CancellationToken ct)
-    {
-        SqliteConnection conn = await factory.OpenMedicalVaultConnectionAsync(userId, salt, ct).ConfigureAwait(false);
-        await using (conn.ConfigureAwait(false))
-        {
-            using SqliteCommand sCmd = conn.CreateCommand();
-            sCmd.CommandText = "SELECT COUNT(*) FROM workout_sessions;";
-            long sessions = (long)(await sCmd.ExecuteScalarAsync(ct).ConfigureAwait(false))!;
-
-            using SqliteCommand pCmd = conn.CreateCommand();
-            pCmd.CommandText = "SELECT COUNT(*) FROM workout_sets WHERE pain_flag = 1;";
-            long painSets = (long)(await pCmd.ExecuteScalarAsync(ct).ConfigureAwait(false))!;
-            return (sessions, painSets);
         }
     }
 

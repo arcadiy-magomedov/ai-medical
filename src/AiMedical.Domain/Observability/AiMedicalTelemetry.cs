@@ -66,12 +66,6 @@ public static class AiMedicalTelemetry
     /// <summary>Counter instrument name for <c>ClinicalEntailmentGate</c> defect codes.</summary>
     public const string ClinicalGateDefectsMetric = "aimed.quality.clinical_gate.defects";
 
-    /// <summary>Counter instrument name for <c>PersonalTrainerSafetyGate</c> verdicts.</summary>
-    public const string TrainerGateVerdictsMetric = "aimed.quality.trainer_gate.verdicts";
-
-    /// <summary>Counter instrument name for <c>PersonalTrainerSafetyGate</c> defect codes.</summary>
-    public const string TrainerGateDefectsMetric = "aimed.quality.trainer_gate.defects";
-
     /// <summary>Histogram instrument name for clinical claim grounding ratio (<c>0.0..1.0</c>).</summary>
     public const string ClaimGroundingRatioMetric = "aimed.quality.claim_grounding_ratio";
 
@@ -148,14 +142,6 @@ public static class AiMedicalTelemetry
     /// <summary>Gets the <c>ClinicalEntailmentGate</c> defect code counter.</summary>
     public static Counter<long> ClinicalGateDefects { get; } =
         Meter.CreateCounter<long>(ClinicalGateDefectsMetric, "{defect}", "Clinical entailment gate defect occurrences.");
-
-    /// <summary>Gets the <c>PersonalTrainerSafetyGate</c> verdict counter.</summary>
-    public static Counter<long> TrainerGateVerdicts { get; } =
-        Meter.CreateCounter<long>(TrainerGateVerdictsMetric, "{verdict}", "Personal trainer safety gate verdicts.");
-
-    /// <summary>Gets the <c>PersonalTrainerSafetyGate</c> defect code counter.</summary>
-    public static Counter<long> TrainerGateDefects { get; } =
-        Meter.CreateCounter<long>(TrainerGateDefectsMetric, "{defect}", "Personal trainer safety gate defect occurrences.");
 
     /// <summary>Gets the clinical claim grounding ratio histogram (<c>0.0..1.0</c>).</summary>
     public static Histogram<double> ClaimGroundingRatio { get; } =
@@ -360,44 +346,6 @@ public static class AiMedicalTelemetry
         TagList tags = new() { { "defect_code", defectCode } };
         ClinicalGateDefects.Add(1, tags);
         Enqueue(ClinicalGateDefectsMetric, QualityCategory, defectCode, durationMs: null, numericValue: 1.0, new Dictionary<string, string>(StringComparer.Ordinal)
-        {
-            ["defect_code"] = defectCode,
-        });
-    }
-
-    /// <summary>Records a <c>PersonalTrainerSafetyGate</c> verdict.</summary>
-    /// <param name="stage">Gate stage (<c>initial</c>, <c>revision</c>, <c>emergency</c>).</param>
-    /// <param name="decision">Gate decision (<c>allow</c> or <c>block</c>).</param>
-    /// <param name="finalOutcome">Final turn outcome (<c>approved_first_pass</c>, <c>approved_after_revision</c>, <c>deterministic_fallback</c>, <c>emergency_short_circuit</c>).</param>
-    public static void RecordTrainerGateVerdict(string stage, string decision, string finalOutcome)
-    {
-        TagList tags = new()
-        {
-            { "stage", stage },
-            { "decision", decision },
-            { "final_outcome", finalOutcome },
-        };
-        TrainerGateVerdicts.Add(1, tags);
-        Enqueue(TrainerGateVerdictsMetric, QualityCategory, finalOutcome, durationMs: null, numericValue: 1.0, new Dictionary<string, string>(StringComparer.Ordinal)
-        {
-            ["stage"] = stage,
-            ["decision"] = decision,
-            ["final_outcome"] = finalOutcome,
-        });
-    }
-
-    /// <summary>Records a <c>PersonalTrainerSafetyGate</c> defect code occurrence.</summary>
-    /// <param name="defectCode">Invariant defect code token.</param>
-    public static void RecordTrainerGateDefect(string defectCode)
-    {
-        if (string.IsNullOrWhiteSpace(defectCode))
-        {
-            return;
-        }
-
-        TagList tags = new() { { "defect_code", defectCode } };
-        TrainerGateDefects.Add(1, tags);
-        Enqueue(TrainerGateDefectsMetric, QualityCategory, defectCode, durationMs: null, numericValue: 1.0, new Dictionary<string, string>(StringComparer.Ordinal)
         {
             ["defect_code"] = defectCode,
         });
