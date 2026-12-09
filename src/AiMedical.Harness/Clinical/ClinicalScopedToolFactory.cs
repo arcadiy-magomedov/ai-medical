@@ -34,19 +34,37 @@ public static partial class ClinicalScopedToolFactory
 
         IReadOnlyList<AIFunction> rawTools = role switch
         {
-            AgentRoleKind.ClinicalTriageRouter => [.. CreateTriageVaultReadTools(context), .. CreateDataGatedFlatQueryTools(context), .. CreateTriageSpecialtyTools(context), CreateUpdatePatientDemographicsTool(context)],
+            AgentRoleKind.ClinicalTriageRouter => [.. CreateTriageVaultReadTools(context), .. CreateDataGatedFlatQueryTools(context), .. CreateTriageSpecialtyTools(context), CreateUpdatePatientDemographicsTool(context), CreatePresentIntakeFormTool(context)],
             AgentRoleKind.ClinicalLabAnalyst => [.. CreateVaultReadTools(context), .. CreateDataGatedFlatQueryTools(context), .. CreateCalculatorTools(context), .. CreateDomainSpecialtyCalculatorTools(context), CreateComputeSeriesComparisonTool(context), CreateCodeExecSandboxTool(context)],
             AgentRoleKind.SpecialistEndocrinology
                 or AgentRoleKind.SpecialistGastroenterology
                 or AgentRoleKind.SpecialistDermatology
                 or AgentRoleKind.SpecialistPediatrics =>
-                [.. CreateVaultReadTools(context), .. CreateDataGatedFlatQueryTools(context), .. CreateCalculatorTools(context), .. CreateDomainSpecialtyCalculatorTools(context), CreateComputeSeriesComparisonTool(context), CreateCodeExecSandboxTool(context), CreateBiomedicalSearchTool(context)],
+                [.. CreateVaultReadTools(context), .. CreateDataGatedFlatQueryTools(context), .. CreateCalculatorTools(context), .. CreateDomainSpecialtyCalculatorTools(context), CreateComputeSeriesComparisonTool(context), CreateCodeExecSandboxTool(context), CreateBiomedicalSearchTool(context), CreatePresentIntakeFormTool(context)],
             AgentRoleKind.ClinicalSynthesis => CreateSynthesisTools(context),
             _ => [],
         };
 
         return TelemetryDelegatingAIFunction.WrapAll(rawTools, context.TimeProvider);
     }
+
+    private static AIFunction CreatePresentIntakeFormTool(ClinicalScopedToolContext ctx) =>
+        PresentIntakeFormToolBuilder.Create(
+            async ct =>
+            {
+                PatientProfile profile = ctx.Ledger.LatestPatientProfile
+                    ?? await ctx.Scope.GetPatientProfileAsync(ct).ConfigureAwait(false);
+                ctx.Ledger.RecordPatientProfile(profile);
+                ExactClinicalAge age = profile.GetCurrentAge(ctx.TimeProvider);
+                DateOnly todayUtc = DateOnly.FromDateTime(ctx.TimeProvider.GetUtcNow().UtcDateTime);
+                string locale = string.IsNullOrWhiteSpace(ctx.TargetLocale)
+                    ? ctx.Scope.ExecutionScope.DetectedTurnLanguage
+                    : ctx.TargetLocale;
+                return (locale, age.IsPediatric, todayUtc);
+            },
+            ctx.IntakeBudget,
+            ctx.MiniAppIntakeBridge,
+            sub => ctx.Ledger.RecordIntakeSubmission(sub, ctx.PiiScrubber, ctx.KnownPatientNames));
 
     private static List<AIFunction> CreateSynthesisTools(ClinicalScopedToolContext ctx)
     {

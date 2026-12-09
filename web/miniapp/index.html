@@ -1,0 +1,36 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="referrer" content="no-referrer">
+  <title>AiMedical Companion</title>
+  <link rel="stylesheet" href="/assets/styles.css">
+  <script src="/assets/boot.js"></script>
+  <script src="/assets/telegram-web-app.js"></script>
+  <script type="module" src="/assets/app.js"></script>
+</head>
+<body>
+  <header id="patient-header" class="patient-banner" hidden>
+    <div class="banner-row">
+      <span id="persona-title" class="persona-badge"></span>
+      <span id="clinical-mode-pill" class="mode-pill"></span>
+    </div>
+    <div id="patient-identity" class="patient-identity"></div>
+  </header>
+
+  <main id="app-root" class="canvas-root" aria-live="polite">
+    <section id="status-card" class="status-card">
+      <p id="status-text" class="status-text">Loading companion canvas...</p>
+    </section>
+  </main>
+
+  <div id="safety-hold-modal" class="modal-backdrop" role="alertdialog" aria-modal="true" hidden>
+    <div class="modal-card safety-hold-card">
+      <h2 id="safety-hold-title" class="modal-title"></h2>
+      <p id="safety-hold-body" class="modal-body"></p>
+      <button id="safety-hold-ack-btn" type="button" class="btn btn-danger"></button>
+    </div>
+  </div>
+</body>
+</html>

@@ -371,6 +371,14 @@ internal sealed partial class BotUpdateDispatcher
         }
 
         SpecialistPersonaDescriptor descriptor = SpecialistPersonaRegistry.GetByPersona(dedicatedPersona);
+        if (update.WebAppDataJson is not null)
+        {
+            await HandleInboundWebAppDataAsync(
+                update, senderUserId, account, selfProfile, descriptor.Purpose, detectedLocale, nowUtc, ct)
+                .ConfigureAwait(false);
+            return;
+        }
+
         if (IsCommandMatch(trimmedText, "/whoami") || IsCommandMatch(trimmedText, "/start"))
         {
             await SendWhoAmICardAsync(update.ChatId, update.MessageThreadId, account, selfProfile, descriptor.Purpose, detectedLocale, ct)

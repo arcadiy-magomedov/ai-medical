@@ -5,6 +5,7 @@ using System.Globalization;
 using System.IO.Compression;
 using System.Net;
 using System.Text;
+using AiMedical.Bot.Host.Configuration;
 using AiMedical.Bot.Host.Observability;
 using AiMedical.Bot.Host.Routing;
 using AiMedical.Bot.Host.Transport;
@@ -26,6 +27,7 @@ using Azure.Identity;
 using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
 using Microsoft.Extensions.Time.Testing;
 using Xunit;
 
@@ -53,7 +55,8 @@ internal static class TestDoubles
             ScriptedCopilotAgentTransport? agentTransport = null,
             BotSecretRedactor? secretRedactor = null,
             ILogger<BotUpdateDispatcher>? logger = null,
-            ILoggerFactory? loggerFactory = null)
+            ILoggerFactory? loggerFactory = null,
+            MiniAppOptions? miniAppOptions = null)
         {
             Transport = transport ?? new FakeTelegramBotTransport();
             ControlRepo = new SqliteControlPlaneRepository(connectionFactory);
@@ -90,7 +93,8 @@ internal static class TestDoubles
                 trainerOrchestrator,
                 timeProvider,
                 secretRedactor: secretRedactor,
-                logger: logger ?? loggerFactory?.CreateLogger<BotUpdateDispatcher>());
+                logger: logger ?? loggerFactory?.CreateLogger<BotUpdateDispatcher>(),
+                miniAppOptions: miniAppOptions is not null ? Options.Create(miniAppOptions) : null);
         }
 
         public FakeTelegramBotTransport Transport { get; }
@@ -338,7 +342,9 @@ internal static class TestDoubles
         int MessageThreadId,
         string Text,
         IReadOnlyList<IReadOnlyList<BotInlineButton>>? InlineKeyboard,
-        bool ProtectContent);
+        bool ProtectContent,
+        BotWebAppKeyboardButton? WebAppReplyButton = null,
+        bool RemovedReplyKeyboard = false);
 
     internal sealed record SentBotPhotoRecord(
         int MessageId,
@@ -480,6 +486,31 @@ internal static class TestDoubles
             return Task.FromResult(msgId);
         }
 
+        public Task<int> SendTextMessageAsync(
+            long chatId,
+            int messageThreadId,
+            string text,
+            BotWebAppKeyboardButton? webAppReplyButton,
+            bool removeReplyKeyboard = false,
+            bool protectContent = true,
+            CancellationToken ct = default)
+        {
+            ct.ThrowIfCancellationRequested();
+            int msgId = Interlocked.Increment(ref _nextMessageId);
+            var record = new SentBotTextRecord(
+                msgId,
+                chatId,
+                messageThreadId,
+                text,
+                InlineKeyboard: null,
+                protectContent,
+                webAppReplyButton,
+                removeReplyKeyboard);
+            _sentTexts.Enqueue(record);
+            OnTextSent?.Invoke(record);
+            return Task.FromResult(msgId);
+        }
+
         public Task EditMessageTextAsync(
             long chatId,
             int messageId,
@@ -526,6 +557,32 @@ internal static class TestDoubles
             ct.ThrowIfCancellationRequested();
             int msgId = Interlocked.Increment(ref _nextMessageId);
             var record = new SentBotTextRecord(msgId, chatId, messageThreadId, richMarkdown, inlineKeyboard, protectContent);
+            _sentRichMessages.Enqueue(record);
+            _sentTexts.Enqueue(record);
+            OnTextSent?.Invoke(record);
+            return Task.FromResult(msgId);
+        }
+
+        public Task<int> SendRichMessageAsync(
+            long chatId,
+            int messageThreadId,
+            string richMarkdown,
+            BotWebAppKeyboardButton? webAppReplyButton,
+            bool removeReplyKeyboard = false,
+            bool protectContent = true,
+            CancellationToken ct = default)
+        {
+            ct.ThrowIfCancellationRequested();
+            int msgId = Interlocked.Increment(ref _nextMessageId);
+            var record = new SentBotTextRecord(
+                msgId,
+                chatId,
+                messageThreadId,
+                richMarkdown,
+                InlineKeyboard: null,
+                protectContent,
+                webAppReplyButton,
+                removeReplyKeyboard);
             _sentRichMessages.Enqueue(record);
             _sentTexts.Enqueue(record);
             OnTextSent?.Invoke(record);

@@ -87,6 +87,7 @@ internal sealed partial class BotSecretRedactor
         scrubbed = BearerHeaderRegex().Replace(scrubbed, "Bearer [REDACTED]");
         scrubbed = NonBearerAuthorizationHeaderRegex().Replace(scrubbed, "${key}=[REDACTED]");
         scrubbed = ApiKeyHeaderQueryRegex().Replace(scrubbed, "${key}=[REDACTED]");
+        scrubbed = MiniAppFragmentPayloadRegex().Replace(scrubbed, "${prefix}[REDACTED]");
         scrubbed = GitHubPatRegex().Replace(scrubbed, "[REDACTED]");
         scrubbed = StartCommandInviteRegex().Replace(scrubbed, "/start [REDACTED_INVITE]");
 
@@ -189,6 +190,9 @@ internal sealed partial class BotSecretRedactor
 
     [GeneratedRegex(@"\b(?<key>ocp-apim-subscription-key|x-api-key|api[_-]?key)\b[""']?\s*[:=]\s*[""']?(?!\[REDACTED\])[^\s,&;""'\r\n]+[""']?", RegexOptions.CultureInvariant | RegexOptions.IgnoreCase | RegexOptions.ExplicitCapture, matchTimeoutMilliseconds: 1000)]
     private static partial Regex ApiKeyHeaderQueryRegex();
+
+    [GeneratedRegex(@"(?<prefix>[#&]p=)(?!\[REDACTED\])[A-Za-z0-9_-]{8,}", RegexOptions.CultureInvariant | RegexOptions.ExplicitCapture, matchTimeoutMilliseconds: 1000)]
+    private static partial Regex MiniAppFragmentPayloadRegex();
 
     [GeneratedRegex(@"/start(?:@[A-Za-z0-9_]+)?\s+\S+", RegexOptions.CultureInvariant | RegexOptions.IgnoreCase, matchTimeoutMilliseconds: 1000)]
     private static partial Regex StartCommandInviteRegex();

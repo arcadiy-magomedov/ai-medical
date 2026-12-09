@@ -1,4 +1,5 @@
 using AiMedical.Domain.Training;
+using AiMedical.Domain.Ui;
 
 namespace AiMedical.Harness.Training;
 
@@ -15,6 +16,7 @@ namespace AiMedical.Harness.Training;
 /// <param name="DisclaimerText">Localized non-rehabilitative Personal Trainer safety disclaimer.</param>
 /// <param name="UsedDeterministicSafeFallback">True when bounded revision failed verification and unsafe routine prescription was suppressed.</param>
 /// <param name="VerifierRevisionAttempts">Number of bounded revision passes executed (<c>0</c> or <c>1</c>).</param>
+/// <param name="PendingIntakeForm">Optional catalog-backed <see cref="IntakeFormRequestDto"/> when the turn parked for Mini App intake.</param>
 public sealed record PersonalTrainerTurnResultDto(
     string DetectedLocale,
     string CoachingMessageLocalized,
@@ -25,4 +27,5 @@ public sealed record PersonalTrainerTurnResultDto(
     ExertionalRedFlagDetectionResult ExertionalRedFlags,
     string DisclaimerText,
     bool UsedDeterministicSafeFallback,
-    int VerifierRevisionAttempts);
+    int VerifierRevisionAttempts,
+    IntakeFormRequestDto? PendingIntakeForm = null);

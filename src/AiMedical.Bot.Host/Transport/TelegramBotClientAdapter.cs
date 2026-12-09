@@ -109,10 +109,41 @@ internal sealed class TelegramBotClientAdapter : ITelegramBotTransport
         IReadOnlyList<IReadOnlyList<BotInlineButton>>? inlineKeyboard = null,
         bool forceReply = false,
         bool protectContent = true,
-        CancellationToken ct = default)
+        CancellationToken ct = default) =>
+        SendTextWithMarkupCoreAsync(
+            chatId,
+            messageThreadId,
+            text,
+            BuildReplyMarkup(inlineKeyboard, forceReply, webAppReplyButton: null, removeReplyKeyboard: false),
+            protectContent,
+            ct);
+
+    /// <inheritdoc />
+    public Task<int> SendTextMessageAsync(
+        long chatId,
+        int messageThreadId,
+        string text,
+        BotWebAppKeyboardButton? webAppReplyButton,
+        bool removeReplyKeyboard = false,
+        bool protectContent = true,
+        CancellationToken ct = default) =>
+        SendTextWithMarkupCoreAsync(
+            chatId,
+            messageThreadId,
+            text,
+            BuildReplyMarkup(inlineKeyboard: null, forceReply: false, webAppReplyButton, removeReplyKeyboard),
+            protectContent,
+            ct);
+
+    private Task<int> SendTextWithMarkupCoreAsync(
+        long chatId,
+        int messageThreadId,
+        string text,
+        ReplyMarkup? markup,
+        bool protectContent,
+        CancellationToken ct)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(text);
-        ReplyMarkup? markup = BuildReplyMarkup(inlineKeyboard, forceReply);
         int? threadArg = NormalizeThreadArgument(messageThreadId);
 
         return ExecuteRedactedAsync(
@@ -208,16 +239,49 @@ internal sealed class TelegramBotClientAdapter : ITelegramBotTransport
 
     /// <inheritdoc />
     [SuppressMessage("Design", "CA1031:Do not catch general exception types", Justification = "Falls back cleanly to standard SendMessage if rich formatting is rejected by a client or API constraint.")]
-    public async Task<int> SendRichMessageAsync(
+    public Task<int> SendRichMessageAsync(
         long chatId,
         int messageThreadId,
         string richMarkdown,
         IReadOnlyList<IReadOnlyList<BotInlineButton>>? inlineKeyboard = null,
         bool protectContent = true,
-        CancellationToken ct = default)
+        CancellationToken ct = default) =>
+        SendRichWithMarkupCoreAsync(
+            chatId,
+            messageThreadId,
+            richMarkdown,
+            BuildInlineKeyboard(inlineKeyboard),
+            protectContent,
+            ct);
+
+    /// <inheritdoc />
+    [SuppressMessage("Design", "CA1031:Do not catch general exception types", Justification = "Falls back cleanly to standard SendMessage if rich formatting is rejected by a client or API constraint.")]
+    public Task<int> SendRichMessageAsync(
+        long chatId,
+        int messageThreadId,
+        string richMarkdown,
+        BotWebAppKeyboardButton? webAppReplyButton,
+        bool removeReplyKeyboard = false,
+        bool protectContent = true,
+        CancellationToken ct = default) =>
+        SendRichWithMarkupCoreAsync(
+            chatId,
+            messageThreadId,
+            richMarkdown,
+            BuildReplyMarkup(inlineKeyboard: null, forceReply: false, webAppReplyButton, removeReplyKeyboard),
+            protectContent,
+            ct);
+
+    [SuppressMessage("Design", "CA1031:Do not catch general exception types", Justification = "Falls back cleanly to standard SendMessage if rich formatting is rejected by a client or API constraint.")]
+    private async Task<int> SendRichWithMarkupCoreAsync(
+        long chatId,
+        int messageThreadId,
+        string richMarkdown,
+        ReplyMarkup? markup,
+        bool protectContent,
+        CancellationToken ct)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(richMarkdown);
-        ReplyMarkup? markup = BuildInlineKeyboard(inlineKeyboard);
         int? threadArg = NormalizeThreadArgument(messageThreadId);
 
         try
@@ -242,12 +306,11 @@ internal sealed class TelegramBotClientAdapter : ITelegramBotTransport
         }
         catch
         {
-            return await SendTextMessageAsync(
+            return await SendTextWithMarkupCoreAsync(
                 chatId,
                 messageThreadId,
                 richMarkdown,
-                inlineKeyboard,
-                forceReply: false,
+                markup,
                 protectContent,
                 ct).ConfigureAwait(false);
         }
@@ -659,7 +722,9 @@ internal sealed class TelegramBotClientAdapter : ITelegramBotTransport
             MessageId: message.MessageId,
             SenderLanguageCode: message.From?.LanguageCode,
             IsSenderBot: message.From?.IsBot ?? false,
-            HasSenderChat: message.SenderChat is not null);
+            HasSenderChat: message.SenderChat is not null,
+            WebAppDataJson: message.WebAppData?.Data,
+            WebAppButtonText: message.WebAppData?.ButtonText);
     }
 
     private static BotInboundUpdate? MapCallbackUpdate(int updateId, CallbackQuery callback)
@@ -727,12 +792,31 @@ internal sealed class TelegramBotClientAdapter : ITelegramBotTransport
 
     private static ReplyMarkup? BuildReplyMarkup(
         IReadOnlyList<IReadOnlyList<BotInlineButton>>? inlineKeyboard,
-        bool forceReply)
+        bool forceReply,
+        BotWebAppKeyboardButton? webAppReplyButton,
+        bool removeReplyKeyboard)
     {
         InlineKeyboardMarkup? inline = BuildInlineKeyboard(inlineKeyboard);
         if (inline is not null)
         {
             return inline;
+        }
+
+        if (webAppReplyButton is not null)
+        {
+            KeyboardButton button = KeyboardButton.WithWebApp(
+                webAppReplyButton.Text,
+                new WebAppInfo { Url = webAppReplyButton.WebAppUrl });
+            return new ReplyKeyboardMarkup(button)
+            {
+                ResizeKeyboard = true,
+                OneTimeKeyboard = true,
+            };
+        }
+
+        if (removeReplyKeyboard)
+        {
+            return new ReplyKeyboardRemove();
         }
 
         return forceReply ? new ForceReplyMarkup { Selective = true } : null;

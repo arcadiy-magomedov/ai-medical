@@ -403,6 +403,54 @@ public sealed class SqliteBackgroundJobRepository : IBackgroundJobRepository
     }
 
     /// <inheritdoc />
+    public async Task<bool> TryParkAwaitingUserInputAsync(
+        Guid userId,
+        Guid jobId,
+        long expectedLeaseGeneration,
+        string nextStage,
+        string checkpointJson,
+        string pendingElicitationJson,
+        DateTimeOffset elicitationExpiresAtUtc,
+        DateTimeOffset updatedAtUtc,
+        CancellationToken ct)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(nextStage);
+        SqliteValueCodec.EnsureJsonObject(checkpointJson, nameof(checkpointJson));
+        SqliteValueCodec.EnsureJsonObject(pendingElicitationJson, nameof(pendingElicitationJson));
+
+        string canonicalJobId = VaultKeyManager.ValidateAndFormatUuidV7(jobId, nameof(jobId));
+        string nowIso = SqliteValueCodec.FormatUtc(updatedAtUtc);
+        string expiresIso = SqliteValueCodec.FormatUtc(elicitationExpiresAtUtc);
+
+        SqliteConnection connection = await OpenMigratedVaultAsync(userId, ct).ConfigureAwait(false);
+        await using (connection.ConfigureAwait(false))
+        {
+            using SqliteCommand cmd = connection.CreateCommand();
+            cmd.CommandText = """
+                UPDATE background_jobs
+                SET job_status = 'awaiting_user_input',
+                    current_stage = $stage,
+                    checkpoint_json = $checkpoint,
+                    pending_elicitation_json = $pending,
+                    elicitation_expires_at_utc = $expires,
+                    lease_expires_at_utc = NULL,
+                    updated_at_utc = $now
+                WHERE job_id = $job_id
+                  AND lease_generation = $gen
+                  AND job_status = 'running';
+                """;
+            cmd.Parameters.AddWithValue("$stage", nextStage);
+            cmd.Parameters.AddWithValue("$checkpoint", checkpointJson);
+            cmd.Parameters.AddWithValue("$pending", pendingElicitationJson);
+            cmd.Parameters.AddWithValue("$expires", expiresIso);
+            cmd.Parameters.AddWithValue("$now", nowIso);
+            cmd.Parameters.AddWithValue("$job_id", canonicalJobId);
+            cmd.Parameters.AddWithValue("$gen", expectedLeaseGeneration);
+            return await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false) == 1;
+        }
+    }
+
+    /// <inheritdoc />
     public async Task MarkTerminatedAsync(
         Guid userId,
         Guid jobId,

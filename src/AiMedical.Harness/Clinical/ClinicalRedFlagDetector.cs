@@ -1,7 +1,9 @@
+using System.Globalization;
 using System.Text.RegularExpressions;
 using AiMedical.ClinicalEngine.ReferenceRanges;
 using AiMedical.Domain.Clinical;
 using AiMedical.Domain.Primitives;
+using AiMedical.Domain.Ui;
 
 namespace AiMedical.Harness.Clinical;
 
@@ -24,6 +26,24 @@ public static partial class ClinicalRedFlagDetector
         string? userMessage,
         ExactClinicalAge currentAge,
         IReadOnlyList<LabObservationRecord>? observations = null,
+        DateOnly? patientBirthDate = null) =>
+        Detect(userMessage, intakePayload: null, currentAge, observations, patientBirthDate);
+
+    /// <summary>
+    /// Evaluates the user's message, optional structured patient intake answers (<c>SPEC-13</c> <c>F12</c>),
+    /// exact chronological age, and laboratory observations for acute emergency red flags.
+    /// </summary>
+    /// <param name="userMessage">Raw or scrubbed user message text.</param>
+    /// <param name="intakePayload">Optional validated <c>collect</c> intake answers.</param>
+    /// <param name="currentAge">Patient's exact chronological age at the current turn.</param>
+    /// <param name="observations">Patient's laboratory observations in scope.</param>
+    /// <param name="patientBirthDate">Optional birth date to compute exact specimen-collection age for panic lab checks.</param>
+    /// <returns>A deterministic <see cref="ClinicalRedFlagDetectionResult"/>.</returns>
+    public static ClinicalRedFlagDetectionResult Detect(
+        string? userMessage,
+        ValidatedIntakePayloadDto? intakePayload,
+        ExactClinicalAge currentAge,
+        IReadOnlyList<LabObservationRecord>? observations = null,
         DateOnly? patientBirthDate = null)
     {
         ArgumentNullException.ThrowIfNull(currentAge);
@@ -33,6 +53,11 @@ public static partial class ClinicalRedFlagDetector
         var provenanceIds = new List<string>();
 
         EvaluateSymptomRedFlags(userMessage, currentAge, codes);
+        if (intakePayload is not null)
+        {
+            EvaluateStructuredIntakeRedFlags(intakePayload, currentAge, codes);
+        }
+
         bool hasAcuteSymptomRedFlag = codes.Count > 0;
 
         if (observations is { Count: > 0 })
@@ -48,6 +73,51 @@ public static partial class ClinicalRedFlagDetector
             TriggerCodes: codes,
             TriggeringObservationIds: panicObsIds,
             TriggeringProvenanceIds: provenanceIds);
+    }
+
+    private static void EvaluateStructuredIntakeRedFlags(
+        ValidatedIntakePayloadDto intake,
+        ExactClinicalAge currentAge,
+        List<string> codes)
+    {
+        foreach (ValidatedIntakeAnswerItemDto item in intake.Answers)
+        {
+            if (string.Equals(item.FieldId, "shortness_of_breath", StringComparison.Ordinal)
+                && item.TriStateValue == TriStateAnswer.Yes)
+            {
+                AddUnique(codes, "RED_FLAG_SEVERE_DYSPNEA_OR_HYPOXIA");
+            }
+
+            if (string.Equals(item.FieldId, "lip_tongue_swelling", StringComparison.Ordinal)
+                && item.TriStateValue == TriStateAnswer.Yes)
+            {
+                AddUnique(codes, "RED_FLAG_ACUTE_ANGIOEDEMA_AIRWAY");
+            }
+
+            if (currentAge.TotalDays < 90 && IsInfantFeverIntakeTrigger(item))
+            {
+                AddUnique(codes, "RED_FLAG_FEBRILE_INFANT_UNDER_90_DAYS");
+            }
+
+            if (!string.IsNullOrWhiteSpace(item.TextValue))
+            {
+                EvaluateSymptomRedFlags(item.TextValue, currentAge, codes);
+            }
+        }
+    }
+
+    private static bool IsInfantFeverIntakeTrigger(ValidatedIntakeAnswerItemDto item)
+    {
+        if (string.Equals(item.FieldId, "fever_present", StringComparison.Ordinal)
+            && item.TriStateValue == TriStateAnswer.Yes)
+        {
+            return true;
+        }
+
+        return string.Equals(item.FieldId, "body_temp_cel", StringComparison.Ordinal)
+            && string.Equals(item.CanonicalUcumUnit, "Cel", StringComparison.Ordinal)
+            && decimal.TryParse(item.DecimalValueText, NumberStyles.Number, CultureInfo.InvariantCulture, out decimal cel)
+            && cel >= 38.0m;
     }
 
     private static void EvaluateSymptomRedFlags(string? text, ExactClinicalAge currentAge, List<string> codes)

@@ -11,7 +11,8 @@ namespace AiMedical.Bot.Host.Configuration;
 internal sealed partial class BotHostOptionsValidator :
     IValidateOptions<TelegramOptions>,
     IValidateOptions<AiMedHostOptions>,
-    IValidateOptions<LlmInferenceOptions>
+    IValidateOptions<LlmInferenceOptions>,
+    IValidateOptions<MiniAppOptions>
 {
     /// <inheritdoc />
     public ValidateOptionsResult Validate(string? name, TelegramOptions options)
@@ -86,6 +87,27 @@ internal sealed partial class BotHostOptionsValidator :
             : ["LlmInferenceOptions failed ADR-008/ADR-010 validation."];
         return ValidateOptionsResult.Fail(failures);
     }
+
+    /// <inheritdoc />
+    public ValidateOptionsResult Validate(string? name, MiniAppOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        if (!options.IsConfigured)
+        {
+            return ValidateOptionsResult.Success;
+        }
+
+        return IsValidHttpsUri(options.PublicBaseUrl)
+            ? ValidateOptionsResult.Success
+            : ValidateOptionsResult.Fail("AIMED__MINIAPP__PUBLICBASEURL must be a valid absolute https:// URI.");
+    }
+
+    private static bool IsValidHttpsUri(string? raw) =>
+        !string.IsNullOrWhiteSpace(raw)
+        && Uri.TryCreate(raw.Trim(), UriKind.Absolute, out Uri? uri)
+        && string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase)
+        && string.IsNullOrEmpty(uri.UserInfo)
+        && string.IsNullOrEmpty(uri.Fragment);
 
     [GeneratedRegex(@"^\d{6,12}:[A-Za-z0-9_-]{30,64}$", RegexOptions.CultureInvariant, matchTimeoutMilliseconds: 1000)]
     private static partial Regex BotTokenRegex();

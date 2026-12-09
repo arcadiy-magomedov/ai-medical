@@ -39,6 +39,7 @@ public static class TrainerScopedToolFactory
             CreateGetDiaryAnalysisTool(context),
             CreateGetMedicalProfileTool(context),
             CreateSearchSportsEvidenceTool(context),
+            CreatePresentIntakeFormTool(context),
         ];
 
         if (context.ConsultationBroker is { } broker && broker.CurrentDepth < broker.MaxDepth)
@@ -48,6 +49,18 @@ public static class TrainerScopedToolFactory
 
         return TelemetryDelegatingAIFunction.WrapAll(tools, context.TimeProvider);
     }
+
+    private static AIFunction CreatePresentIntakeFormTool(TrainerScopedToolContext ctx) =>
+        PresentIntakeFormToolBuilder.Create(
+            _ =>
+            {
+                DateTimeOffset nowUtc = ctx.TimeProvider.GetUtcNow();
+                ExactClinicalAge age = ExactClinicalAge.FromBirthDate(ctx.Scope.ExecutionScope.DateOfBirth, nowUtc);
+                DateOnly todayUtc = DateOnly.FromDateTime(nowUtc.UtcDateTime);
+                return Task.FromResult((ctx.TargetLocale, age.IsPediatric, todayUtc));
+            },
+            ctx.IntakeBudget,
+            ctx.MiniAppIntakeBridge);
 
     private static AIFunction CreateConsultSpecialistPersonaTool(
         TrainerScopedToolContext ctx,
