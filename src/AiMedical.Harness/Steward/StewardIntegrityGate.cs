@@ -157,7 +157,7 @@ public static partial class StewardIntegrityGate
             return false;
         }
 
-        DateOnly expectedDate = string.Equals(med.LifecycleStatus, "stopped", StringComparison.Ordinal) && med.EndedDate is DateOnly ed
+        DateOnly expectedDate = med.LifecycleStatus is "stopped" or "washout" && med.EndedDate is DateOnly ed
             ? ed
             : med.StartedDate;
         if (tuple.EventDateLocal != expectedDate && tuple.EventDateLocal != med.StartedDate)

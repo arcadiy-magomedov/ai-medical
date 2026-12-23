@@ -163,7 +163,14 @@ internal sealed partial class BotUpdateDispatcher : IBotUpdateDispatcher, IDispo
                     return;
                 }
 
-                await ExecuteQueuedTurnWithTelemetryAsync(update.UpdateId, queuedTurn.Value, ct).ConfigureAwait(false);
+                if (queuedTurn.Value.PdfWork is { } pdf)
+                {
+                    await ExecutePdfTurnAsync(update, queuedTurn.Value, pdf, ct).ConfigureAwait(false);
+                }
+                else
+                {
+                    await ExecuteQueuedTurnWithTelemetryAsync(update.UpdateId, queuedTurn.Value, ct).ConfigureAwait(false);
+                }
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
@@ -341,11 +348,13 @@ internal sealed partial class BotUpdateDispatcher : IBotUpdateDispatcher, IDispo
         DateTimeOffset nowUtc,
         CancellationToken ct)
     {
+        PdfTurn? pdfWork = TrackPdfTurn(update, account);
         Task<IAsyncDisposable> leaseTask = _chatTurnGate.AcquireAsync(update.ChatId, ct).AsTask();
         return new QueuedChatTurn(
             updateKind,
             leaseTask,
-            token => ExecuteAuthorizedTurnWithErrorBoundaryAsync(update, senderUserId, account, nowUtc, token));
+            token => ExecuteAuthorizedTurnWithErrorBoundaryAsync(update, senderUserId, account, nowUtc, token),
+            pdfWork);
     }
 
     private async Task<QueuedChatTurn?> TryEnqueueUnboundInviteTurnAsync(
@@ -371,7 +380,8 @@ internal sealed partial class BotUpdateDispatcher : IBotUpdateDispatcher, IDispo
     private readonly record struct QueuedChatTurn(
         string TurnKind,
         Task<IAsyncDisposable> TurnLeaseTask,
-        Func<CancellationToken, Task> TurnAction);
+        Func<CancellationToken, Task> TurnAction,
+        PdfTurn? PdfWork = null);
 
     private async Task HandleNonPrivateUpdateSilentlyAsync(
         BotInboundUpdate update,
@@ -739,15 +749,6 @@ internal sealed partial class BotUpdateDispatcher : IBotUpdateDispatcher, IDispo
         _ = await _transport.SendTextMessageAsync(update.ChatId, update.MessageThreadId, message, ct: ct).ConfigureAwait(false);
     }
 
-    private async Task<TypingIndicatorLease> StartTypingPulseAsync(
-        long chatId,
-        int messageThreadId,
-        CancellationToken ct)
-    {
-        await _transport.SendChatActionAsync(chatId, messageThreadId, ct).ConfigureAwait(false);
-        return new TypingIndicatorLease(_transport, _timeProvider, chatId, messageThreadId, ct);
-    }
-
     private sealed class TypingIndicatorLease : IAsyncDisposable
     {
         private static readonly TimeSpan _pulseInterval = TimeSpan.FromSeconds(4);
@@ -790,8 +791,8 @@ internal sealed partial class BotUpdateDispatcher : IBotUpdateDispatcher, IDispo
             {
                 while (!pulseToken.IsCancellationRequested)
                 {
-                    await Task.Delay(_pulseInterval, timeProvider, pulseToken).ConfigureAwait(false);
                     await transport.SendChatActionAsync(chatId, messageThreadId, pulseToken).ConfigureAwait(false);
+                    await Task.Delay(_pulseInterval, timeProvider, pulseToken).ConfigureAwait(false);
                 }
             }
             catch (OperationCanceledException)

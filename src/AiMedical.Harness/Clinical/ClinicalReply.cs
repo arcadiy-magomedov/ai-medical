@@ -37,9 +37,12 @@ public sealed record ClinicalReply(
         }
 
         paragraphs.AddRange(result.VisibleQuestions());
-        string? banner = advice.EmergencyEscalationTriggered
-            ? advice.EmergencyEscalationBanner ?? SafetyDisclaimers.GetEmergencyClinicalBanner(advice.DetectedLocale, result.RedFlags.TriggerCodes)
-            : null;
+        string? banner = advice.EmergencyEscalationTriggered ? advice.EmergencyEscalationBanner : null;
+        if (advice.EmergencyEscalationTriggered && (banner is null ||
+            string.Equals(banner, SafetyDisclaimers.GetEmergencyClinicalBanner(advice.DetectedLocale, result.RedFlags.TriggerCodes), StringComparison.Ordinal)))
+        {
+            banner = result.RedFlags.RequiredBanner(advice.DetectedLocale);
+        }
         List<ClinicalSource> sources = [];
         foreach (EvidenceChunk source in result.ResearchSources)
         {

@@ -55,24 +55,17 @@ public sealed record MedicationRegimenRecord(
     DateTimeOffset CreatedAtUtc,
     DateTimeOffset UpdatedAtUtc)
 {
+    /// <summary>Classifies a regimen at the requested instant, separating discontinued medications from ongoing therapy.</summary>
+    /// <param name="asOfUtc">Time being evaluated.</param>
+    /// <returns>Scheduled, active, washout or stopped.</returns>
+    public string StatusAt(DateTimeOffset asOfUtc) =>
+        new MedicationPeriod(ActiveFromUtc, ActiveUntilUtc, WashoutUntilUtc).At(asOfUtc).Status;
+
     /// <summary>
     /// Determines whether the regimen was active or within its post-discontinuation washout window at <paramref name="specimenTimestampUtc"/>.
     /// </summary>
     /// <param name="specimenTimestampUtc">The specimen collection or evaluation UTC timestamp.</param>
     /// <returns><see langword="true"/> if active or still within washout at <paramref name="specimenTimestampUtc"/>; otherwise, <see langword="false"/>.</returns>
-    public bool IsActiveOrInWashoutAt(DateTimeOffset specimenTimestampUtc)
-    {
-        if (specimenTimestampUtc < ActiveFromUtc)
-        {
-            return false;
-        }
-
-        if (ActiveUntilUtc is null)
-        {
-            return true;
-        }
-
-        DateTimeOffset effectiveEndUtc = WashoutUntilUtc ?? ActiveUntilUtc.Value;
-        return specimenTimestampUtc <= effectiveEndUtc;
-    }
+    public bool IsActiveOrInWashoutAt(DateTimeOffset specimenTimestampUtc) =>
+        StatusAt(specimenTimestampUtc) is "active" or "washout";
 }

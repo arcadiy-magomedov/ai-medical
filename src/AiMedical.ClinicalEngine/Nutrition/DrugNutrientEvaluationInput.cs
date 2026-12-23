@@ -11,9 +11,11 @@ namespace AiMedical.ClinicalEngine.Nutrition;
 /// <param name="AdditionalMedicationNames">Optional explicit medication names provided during the current turn.</param>
 /// <param name="LatestSerumPotassiumMmolL">Optional latest serum potassium (<c>mmol/L</c>) cross-checked against RAAS/MRA salt-substitute risk.</param>
 /// <param name="LatestEgfrMlMinPer173M2">Optional latest eGFR (<c>mL/min/1.73m^2</c>) cross-checked against RAAS/MRA hyperkalemia risk.</param>
+/// <param name="AsOfUtc">Evaluation instant for courses with known start and stop times.</param>
 public sealed record DrugNutrientEvaluationInput(
     IReadOnlyList<MedicationRegimenRecord>? ActiveRegimens = null,
     IReadOnlyList<MedicationPlanRecord>? ActiveMedicationPlans = null,
     IReadOnlyList<string>? AdditionalMedicationNames = null,
     decimal? LatestSerumPotassiumMmolL = null,
-    decimal? LatestEgfrMlMinPer173M2 = null);
+    decimal? LatestEgfrMlMinPer173M2 = null,
+    DateTimeOffset? AsOfUtc = null);

@@ -215,7 +215,8 @@ internal static class LabInterferenceEvaluatorCore
         out decimal? elapsedHours)
     {
         DateTimeOffset? anchor = regimen.LastDoseAtUtc ?? regimen.ActiveUntilUtc;
-        if (anchor.HasValue)
+        // A later dose or stop cannot rule out exposure at the time of an earlier draw.
+        if (anchor.HasValue && anchor <= specimenCollectedAtUtc)
         {
             TimeSpan delta = specimenCollectedAtUtc - anchor.Value;
             decimal hours = (decimal)delta.Ticks / TimeSpan.TicksPerHour;

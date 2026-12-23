@@ -13,4 +13,8 @@ public sealed record ClinicalManagementPlan(
     long SourceRevision,
     DateTimeOffset ValidUntilUtc,
     IReadOnlyList<ClinicalClaimDto> Items,
-    IReadOnlyList<string> OpenQuestions);
+    IReadOnlyList<string> OpenQuestions)
+{
+    /// <summary>Only a conversation still discussing this issue may use the plan.</summary>
+    public Guid ConcernId { get; init; }
+}

@@ -472,6 +472,7 @@ public sealed class SqliteUiSessionRepository
         cmd.Parameters.AddWithValue("$json", answersJson);
         cmd.Parameters.AddWithValue("$now", nowIso);
         _ = await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        await SqliteMedicalVaultRepository.AdvancePatientRevisionAsync(conn, null, patId, ct).ConfigureAwait(false);
 
         return new PatientIntakeSubmissionRecord(
             submissionId,

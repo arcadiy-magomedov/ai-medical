@@ -1,5 +1,6 @@
 using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
+using System.Threading.Channels;
 using AiMedical.Bot.Host.Transport;
 using AiMedical.Harness.Abstractions;
 
@@ -22,6 +23,13 @@ internal sealed class DraftStreamSession : ITurnProgressSink, IAsyncDisposable
     private readonly CancellationTokenSource _linkedCts;
     private readonly CancellationTokenSource _pulseCts;
     private readonly Task _pulseLoopTask;
+    private readonly Channel<string> _stages = Channel.CreateBounded<string>(new BoundedChannelOptions(1)
+    {
+        FullMode = BoundedChannelFullMode.DropOldest,
+        SingleReader = true,
+        AllowSynchronousContinuations = true,
+    });
+    private Task _progressTask = Task.CompletedTask;
     private readonly TimeProvider _timeProvider;
     private readonly Action _onDispose;
     private readonly SemaphoreSlim _sendLock = new(1, 1);
@@ -29,7 +37,6 @@ internal sealed class DraftStreamSession : ITurnProgressSink, IAsyncDisposable
     private DateTimeOffset _activeStageStartedAtUtc = DateTimeOffset.MinValue;
     private string? _activeStageText;
     private string? _lastSentStageText;
-    private int _finalPreviewSent;
     private int _stoppedByUser;
     private int _disposed;
 
@@ -77,18 +84,40 @@ internal sealed class DraftStreamSession : ITurnProgressSink, IAsyncDisposable
     /// <summary>
     /// Emits the initial empty draft so Telegram displays its native "Thinking..." animated placeholder with a Stop button.
     /// </summary>
-    public async Task StartThinkingPlaceholderAsync(CancellationToken ct)
+    public void StartProgress() => _progressTask = RunProgressAsync(_pulseCts.Token);
+
+    public void EndProgress()
+    {
+        _ = _stages.Writer.TryComplete();
+        _pulseCts.Cancel();
+    }
+
+    private async Task RunProgressAsync(CancellationToken ct)
     {
         await _transport
             .SendMessageDraftAsync(_chatId, _draftId, _messageThreadId, string.Empty, canStop: true, keepOnStop: false, ct)
             .ConfigureAwait(false);
+        await foreach (string stage in _stages.Reader.ReadAllAsync(ct).ConfigureAwait(false))
+        {
+            await SendStageAsync(stage, ct).ConfigureAwait(false);
+        }
     }
 
     /// <inheritdoc />
-    [SuppressMessage("Design", "CA1031:Do not catch general exception types", Justification = "Ephemeral streaming draft progress must never abort turn execution.")]
-    public async ValueTask ReportStageAsync(string stageText, CancellationToken ct = default)
+    public ValueTask ReportStageAsync(string stageText, CancellationToken ct = default)
     {
-        if (string.IsNullOrWhiteSpace(stageText) || WasStoppedByUser || Volatile.Read(ref _disposed) != 0 || Volatile.Read(ref _finalPreviewSent) != 0)
+        if (!ct.IsCancellationRequested)
+        {
+            _ = _stages.Writer.TryWrite(stageText);
+        }
+
+        return ValueTask.CompletedTask;
+    }
+
+    [SuppressMessage("Design", "CA1031:Do not catch general exception types", Justification = "Ephemeral streaming draft progress must never abort turn execution.")]
+    private async ValueTask SendStageAsync(string stageText, CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(stageText) || ct.IsCancellationRequested)
         {
             return;
         }
@@ -97,7 +126,7 @@ internal sealed class DraftStreamSession : ITurnProgressSink, IAsyncDisposable
         await _sendLock.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            if (WasStoppedByUser || Volatile.Read(ref _disposed) != 0 || Volatile.Read(ref _finalPreviewSent) != 0)
+            if (ct.IsCancellationRequested)
             {
                 return;
             }
@@ -135,40 +164,6 @@ internal sealed class DraftStreamSession : ITurnProgressSink, IAsyncDisposable
         }
     }
 
-    /// <summary>
-    /// Streams a smooth animated final draft preview of the verified response just before persisting it with <c>sendRichMessage</c>.
-    /// </summary>
-    [SuppressMessage("Design", "CA1031:Do not catch general exception types", Justification = "Final draft animation is strictly best-effort before persisting the verified message.")]
-    public async Task StreamVerifiedPreviewAsync(string verifiedMarkdown, CancellationToken ct)
-    {
-        Interlocked.Exchange(ref _finalPreviewSent, 1);
-        if (string.IsNullOrWhiteSpace(verifiedMarkdown) || WasStoppedByUser || Volatile.Read(ref _disposed) != 0)
-        {
-            return;
-        }
-
-        await _sendLock.WaitAsync(ct).ConfigureAwait(false);
-        try
-        {
-            string preview = verifiedMarkdown.Length > 3800 ? verifiedMarkdown[..3800] : verifiedMarkdown;
-            await _transport
-                .SendRichMessageDraftAsync(_chatId, _draftId, _messageThreadId, preview, canStop: false, keepOnStop: false, ct)
-                .ConfigureAwait(false);
-        }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
-        {
-            throw;
-        }
-        catch
-        {
-            // Persisted SendRichMessage still delivers the complete verified response.
-        }
-        finally
-        {
-            _sendLock.Release();
-        }
-    }
-
     /// <inheritdoc />
     [SuppressMessage("Usage", "VSTHRD003:Avoid awaiting foreign Tasks", Justification = "Awaits owned background draft refresh pulse task after signalling cancellation.")]
     public async ValueTask DisposeAsync()
@@ -182,7 +177,7 @@ internal sealed class DraftStreamSession : ITurnProgressSink, IAsyncDisposable
         await _pulseCts.CancelAsync().ConfigureAwait(false);
         try
         {
-            await _pulseLoopTask.ConfigureAwait(false);
+            await Task.WhenAll(_pulseLoopTask, _progressTask).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {
@@ -215,7 +210,7 @@ internal sealed class DraftStreamSession : ITurnProgressSink, IAsyncDisposable
     [SuppressMessage("Design", "CA1031:Do not catch general exception types", Justification = "Periodic draft keep-alive pulses are strictly best-effort.")]
     private async Task TrySendElapsedPulseAsync(CancellationToken pulseToken)
     {
-        if (WasStoppedByUser || Volatile.Read(ref _disposed) != 0 || Volatile.Read(ref _finalPreviewSent) != 0)
+        if (pulseToken.IsCancellationRequested)
         {
             return;
         }
@@ -223,10 +218,7 @@ internal sealed class DraftStreamSession : ITurnProgressSink, IAsyncDisposable
         await _sendLock.WaitAsync(pulseToken).ConfigureAwait(false);
         try
         {
-            if (WasStoppedByUser
-                || Volatile.Read(ref _disposed) != 0
-                || Volatile.Read(ref _finalPreviewSent) != 0
-                || string.IsNullOrWhiteSpace(_activeStageText))
+            if (pulseToken.IsCancellationRequested || string.IsNullOrWhiteSpace(_activeStageText))
             {
                 return;
             }

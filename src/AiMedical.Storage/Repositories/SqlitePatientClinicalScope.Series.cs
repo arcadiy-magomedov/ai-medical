@@ -28,10 +28,6 @@ public sealed partial class SqlitePatientClinicalScope
             int requestedResults = maxResults <= 0 ? 100 : maxResults;
             clamped = Math.Clamp(requestedResults, 1, 2000);
         }
-        HashSet<string>? filterSet = seriesFilter is { Count: > 0 }
-            ? new HashSet<string>(seriesFilter, StringComparer.OrdinalIgnoreCase)
-            : null;
-
         SqliteConnection connection = await _connectionFactory.OpenMedicalVaultConnectionAsync(ExecutionScope.UserId, ct).ConfigureAwait(false);
         await using (connection.ConfigureAwait(false))
         {
@@ -50,11 +46,21 @@ public sealed partial class SqlitePatientClinicalScope
                 WHERE patient_id = $patient_id
                   AND ($start_date IS NULL OR local_date >= $start_date)
                   AND ($end_date IS NULL OR local_date <= $end_date)
-                ORDER BY local_date ASC, observed_at_utc ASC, observation_id ASC;
+                  AND ($series IS NULL
+                       OR series_id COLLATE NOCASE IN (SELECT value FROM json_each($series))
+                       OR code_value COLLATE NOCASE IN (SELECT value FROM json_each($series))
+                       OR series_id IN (
+                           SELECT c.series_id FROM observation_codings c
+                           JOIN json_each($series) f ON c.observation_id = lower(substr(f.value, 5))
+                           WHERE c.patient_id = $patient_id AND substr(f.value, 1, 4) = 'obs:'))
+                ORDER BY local_date DESC, observed_at_utc DESC, observation_id DESC
+                LIMIT $limit;
                 """;
             cmd.Parameters.AddWithValue("$patient_id", _canonicalPatientId);
             cmd.Parameters.AddWithValue("$start_date", SqliteValueCodec.FormatNullableDateOnly(startDate));
             cmd.Parameters.AddWithValue("$end_date", SqliteValueCodec.FormatNullableDateOnly(endDate));
+            cmd.Parameters.AddWithValue("$series", seriesFilter is { Count: > 0 } ? JsonSerializer.Serialize(seriesFilter) : DBNull.Value);
+            cmd.Parameters.AddWithValue("$limit", clamped);
 
             List<ActiveSeriesObservationRecord> results = [];
             SqliteDataReader reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
@@ -62,15 +68,12 @@ public sealed partial class SqlitePatientClinicalScope
             {
                 while (await reader.ReadAsync(ct).ConfigureAwait(false))
                 {
-                    ActiveSeriesObservationRecord row = MapActiveObservation(reader);
-                    if (filterSet is null || filterSet.Contains(row.SeriesId) || filterSet.Contains(row.CodeValue))
-                    {
-                        results.Add(row);
-                    }
+                    results.Add(MapActiveObservation(reader));
                 }
             }
 
-            return results.Count > clamped ? results.Skip(results.Count - clamped).ToList() : results;
+            results.Reverse();
+            return results;
         }
     }
 
@@ -118,23 +121,26 @@ public sealed partial class SqlitePatientClinicalScope
         {
             using SqliteCommand cmd = connection.CreateCommand();
             cmd.CommandText = """
-                SELECT plan_id, patient_id, concept_key, display_name, canonical_generic_en,
-                       dose_amount_text, dose_unit_ucum, schedule_grammar_json, lifecycle_status,
-                       started_date, ended_date, stop_reason, washout_window_hours,
-                       lab_interference_tags, source_document_id
-                FROM medication_plans
-                WHERE patient_id = $patient_id
-                ORDER BY started_date DESC, plan_id ASC;
+                SELECT p.plan_id, p.patient_id, p.concept_key, p.display_name, p.canonical_generic_en,
+                       p.dose_amount_text, p.dose_unit_ucum, p.schedule_grammar_json, p.lifecycle_status,
+                       p.started_date, p.ended_date, p.stop_reason, p.washout_window_hours,
+                       p.lab_interference_tags, p.source_document_id,
+                       m.active_from_utc, m.active_until_utc, m.washout_until_utc
+                FROM medication_plans p
+                LEFT JOIN medications_and_supplements m ON m.patient_id = p.patient_id AND m.regimen_id = p.plan_id
+                WHERE p.patient_id = $patient_id
+                ORDER BY p.started_date DESC, p.plan_id ASC;
                 """;
             cmd.Parameters.AddWithValue("$patient_id", _canonicalPatientId);
 
             List<MedicationPlanRecord> plans = [];
+            DateTimeOffset nowUtc = _timeProvider.GetUtcNow();
             SqliteDataReader reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
             await using (reader.ConfigureAwait(false))
             {
                 while (await reader.ReadAsync(ct).ConfigureAwait(false))
                 {
-                    MedicationPlanRecord plan = MapMedicationPlan(reader);
+                    MedicationPlanRecord plan = MapMedicationPlan(reader, nowUtc);
                     if (MatchesMedicationWindow(plan, startDate, endDate, activeInWindowOnly))
                     {
                         plans.Add(plan);
@@ -388,12 +394,17 @@ public sealed partial class SqlitePatientClinicalScope
                 NULL, $now, $now
             )
             ON CONFLICT(plan_id) DO UPDATE SET
+                concept_key = excluded.concept_key,
+                display_name = excluded.display_name,
+                canonical_generic_en = excluded.canonical_generic_en,
                 dose_amount_text = excluded.dose_amount_text,
                 dose_unit_ucum = excluded.dose_unit_ucum,
                 schedule_grammar_json = excluded.schedule_grammar_json,
                 lifecycle_status = excluded.lifecycle_status,
+                started_date = excluded.started_date,
                 ended_date = excluded.ended_date,
                 washout_window_hours = excluded.washout_window_hours,
+                lab_interference_tags = excluded.lab_interference_tags,
                 updated_at_utc = excluded.updated_at_utc;
             """;
         cmd.Parameters.AddWithValue("$plan_id", canonicalRegimenId);
@@ -710,14 +721,8 @@ public sealed partial class SqlitePatientClinicalScope
         _ = await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
     }
 
-    private async Task IncrementVaultMutationSeqAsync(SqliteConnection connection, SqliteTransaction tx, CancellationToken ct)
-    {
-        using SqliteCommand cmd = connection.CreateCommand();
-        cmd.Transaction = tx;
-        cmd.CommandText = "UPDATE patients SET vault_mutation_seq = vault_mutation_seq + 1 WHERE patient_id = $patient_id;";
-        cmd.Parameters.AddWithValue("$patient_id", _canonicalPatientId);
-        _ = await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
-    }
+    private Task IncrementVaultMutationSeqAsync(SqliteConnection connection, SqliteTransaction tx, CancellationToken ct) =>
+        SqliteMedicalVaultRepository.AdvancePatientRevisionAsync(connection, tx, _canonicalPatientId, ct);
 
     private async Task<long> ReadCurrentMutationSeqAsync(SqliteConnection connection, SqliteTransaction? tx, CancellationToken ct)
     {
@@ -854,8 +859,12 @@ public sealed partial class SqlitePatientClinicalScope
             MethodEquivalenceKey: r.GetString(33),
             BundleVersion: r.GetString(34));
 
-    private static MedicationPlanRecord MapMedicationPlan(SqliteDataReader r) =>
-        new(
+    private static MedicationPlanRecord MapMedicationPlan(SqliteDataReader r, DateTimeOffset nowUtc)
+    {
+        MedicationPeriod? period = SqliteValueCodec.ReadNullableUtc(r, 15) is { } from
+            ? new MedicationPeriod(from, SqliteValueCodec.ReadNullableUtc(r, 16), SqliteValueCodec.ReadNullableUtc(r, 17))
+            : null;
+        return new MedicationPlanRecord(
             PlanId: Guid.ParseExact(r.GetString(0), "D"),
             PatientId: Guid.ParseExact(r.GetString(1), "D"),
             ConceptKey: r.GetString(2),
@@ -864,13 +873,15 @@ public sealed partial class SqlitePatientClinicalScope
             DoseAmountText: SqliteValueCodec.ReadNullableString(r, 5),
             DoseUnitUcum: SqliteValueCodec.ReadNullableString(r, 6),
             ScheduleGrammarJson: r.GetString(7),
-            LifecycleStatus: r.GetString(8),
+            LifecycleStatus: period?.At(nowUtc).Status ?? r.GetString(8),
             StartedDate: SqliteValueCodec.ParseDateOnly(r.GetString(9)),
             EndedDate: SqliteValueCodec.ReadNullableDateOnly(r, 10),
             StopReason: SqliteValueCodec.ReadNullableString(r, 11),
             WashoutWindowHours: SqliteValueCodec.ReadDecimalFromReal(r, 12),
             LabInterferenceTags: SqliteValueCodec.DeserializeStringList(r.GetString(13)),
-            SourceDocumentId: SqliteValueCodec.ReadNullableGuid(r, 14));
+            SourceDocumentId: SqliteValueCodec.ReadNullableGuid(r, 14))
+        { Period = period };
+    }
 
     private static TimelineEventRecord MapTimelineEvent(SqliteDataReader r) =>
         new(

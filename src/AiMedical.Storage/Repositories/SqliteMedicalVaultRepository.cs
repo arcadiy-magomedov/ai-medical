@@ -104,6 +104,7 @@ public sealed class SqliteMedicalVaultRepository
                     chronic_conditions_json = excluded.chronic_conditions_json,
                     is_archived = excluded.is_archived,
                     updated_at_utc = excluded.updated_at_utc,
+                    vault_mutation_seq = patients.vault_mutation_seq + 1,
                     demographics_confirmed = excluded.demographics_confirmed;
                 """;
             BindPatientProfileParameters(cmd, canonicalPatientId, displayName, legalName, profile);
@@ -611,7 +612,7 @@ public sealed class SqliteMedicalVaultRepository
         await AdvancePatientRevisionAsync(connection, transaction, canonicalPatientId, ct).ConfigureAwait(false);
     }
 
-    private static async Task AdvancePatientRevisionAsync(
+    internal static async Task AdvancePatientRevisionAsync(
         SqliteConnection connection,
         SqliteTransaction? transaction,
         string canonicalPatientId,

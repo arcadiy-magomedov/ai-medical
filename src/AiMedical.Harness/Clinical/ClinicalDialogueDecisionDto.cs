@@ -5,4 +5,6 @@ namespace AiMedical.Harness.Clinical;
 /// <param name="Reply">A short record-based answer or one clarifying question. Never used on escalation.</param>
 /// <param name="SourceIds">Identifiers from the patient context or scoped tools supporting the reply.</param>
 /// <param name="PrepareReview">Prepare a private assessment while awaiting a non-urgent clarification.</param>
-public sealed record ClinicalDialogueDecisionDto(bool NeedsConsultation, string? Reply, IReadOnlyList<string>? SourceIds, bool PrepareReview = false);
+/// <param name="NewConcern">The patient switched to a different issue rather than continuing the previous history.</param>
+public sealed record ClinicalDialogueDecisionDto(
+    bool NeedsConsultation, string? Reply, IReadOnlyList<string>? SourceIds, bool PrepareReview = false, bool NewConcern = false);

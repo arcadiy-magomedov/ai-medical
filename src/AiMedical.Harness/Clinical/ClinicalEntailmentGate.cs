@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using AiMedical.ClinicalEngine.Units;
 using AiMedical.Domain.Clinical;
 using AiMedical.Domain.Primitives;
 using AiMedical.Domain.Standardization;
@@ -171,20 +172,35 @@ public sealed partial class ClinicalEntailmentGate
             return;
         }
 
-        if (ledger.Dialogue?.RequestsResearch == true && !candidate.EmergencyEscalationTriggered)
+        ClinicalClaimDto answer = candidate.Claims.FirstOrDefault(static c => c.Section == ClinicalAdviceSection.Summary) ?? candidate.Claims[0];
+        if (ledger.Dialogue?.RequestsResearch == true && !candidate.EmergencyEscalationTriggered && answer.EvidenceChunkIds.Count == 0)
         {
-            ClinicalClaimDto answer = candidate.Claims.FirstOrDefault(static c => c.Section == ClinicalAdviceSection.Summary) ?? candidate.Claims[0];
-            if (answer.EvidenceChunkIds.Count == 0)
-            {
-                directives.Add(new RevisionDirectiveDto("MISSING_RESEARCH_SOURCE", "Claims",
-                    "Use search_biomedical_evidence and cite retrieved PubMed evidence directly on the answer. Do not substitute the patient record."));
-            }
+            directives.Add(new RevisionDirectiveDto("MISSING_RESEARCH_SOURCE", "Claims",
+                "Use search_biomedical_evidence and cite retrieved PubMed evidence directly on the answer. Do not substitute the patient record."));
+        }
+
+        if (ledger.FocusDocumentIds.Count > 0 && !candidate.EmergencyEscalationTriggered && !CitesRequestedDocument(answer, ledger))
+        {
+            directives.Add(new RevisionDirectiveDto("MISSING_UPLOAD_SOURCE", "Claims",
+                "Answer from the requested uploads. Cite a supplied document ID or an observation from it on the summary, including when explaining a gap."));
         }
 
         foreach (ClinicalClaimDto claim in candidate.Claims)
         {
             VerifySingleClaimGrounding(claim, ledger, claimVerdicts, directives);
         }
+    }
+
+    private static bool CitesRequestedDocument(ClinicalClaimDto claim, ClinicalTurnLedger ledger)
+    {
+        bool FromUpload(Guid id) =>
+            (ledger.ObservationsById.TryGetValue(id, out var lab) && lab.DocumentId is Guid source && ledger.FocusDocumentIds.Contains(source))
+            || (ledger.ActiveSeriesObservationsById.TryGetValue(id, out var row) && row.SourceDocumentId is Guid doc && ledger.FocusDocumentIds.Contains(doc));
+
+        return claim.LabObservationIds.Any(FromUpload) || claim.CalculationProvenanceIds.Any(id =>
+            !string.IsNullOrWhiteSpace(id) && ((TryParsePrefixedGuid(id.Trim(), "doc", out Guid doc) && ledger.FocusDocumentIds.Contains(doc))
+                || (TryParsePrefixedGuid(id.Trim(), "obs", out Guid obs) && FromUpload(obs))
+                || (Guid.TryParse(id, out Guid bare) && (ledger.FocusDocumentIds.Contains(bare) || FromUpload(bare)))));
     }
 
     private static void VerifySpecialistReferrals(
@@ -629,6 +645,71 @@ public sealed partial class ClinicalEntailmentGate
     }
 
     private static bool IsReportId(string id) => id.Trim().StartsWith("report:", StringComparison.Ordinal);
+
+    internal static bool SupportsDialogueMeasurements(string reply, IReadOnlyList<string> sources, ClinicalTurnLedger ledger)
+    {
+        var measurements = new List<(decimal? Value, string? Unit, string Comparator, DateOnly Date)>();
+        foreach (string source in sources)
+        {
+            string id = source.Trim();
+            if (!TryParsePrefixedGuid(id, "obs", out Guid key) && !Guid.TryParse(id, out key))
+            {
+                continue;
+            }
+
+            if (ledger.ActiveSeriesObservationsById.TryGetValue(key, out var active))
+            {
+                measurements.Add((active.NumericValue, active.UnitText, active.Comparator, active.LocalDate));
+                measurements.Add((active.CanonicalValue, active.CanonicalUnitUcum, active.Comparator, active.LocalDate));
+            }
+            else if (ledger.ObservationsById.TryGetValue(key, out var lab))
+            {
+                DateOnly date = DateOnly.FromDateTime(lab.SpecimenCollectedAtUtc.UtcDateTime);
+                measurements.Add((lab.NumericValueRaw, lab.RawUnit, lab.ValueComparator, date));
+                measurements.Add((lab.NumericValueCanonical, lab.CanonicalUcumUnit?.Value, lab.ValueComparator, date));
+            }
+            else if (ledger.StewardPassport?.VerifiedFacts.FirstOrDefault(f =>
+                string.Equals(f.SourceRid, ClinicalTurnLedger.FormatObservationRid(key), StringComparison.OrdinalIgnoreCase)) is { } fact
+                && decimal.TryParse(fact.AssertedValueText, NumberStyles.Float, CultureInfo.InvariantCulture, out decimal asserted))
+            {
+                measurements.Add((asserted, fact.AssertedUnitUcum, fact.Comparator, fact.EventDateLocal));
+            }
+        }
+
+        if (measurements.Count == 0)
+        {
+            return true;
+        }
+
+        foreach (Match token in DialogueMeasurementRegex().Matches(reply))
+        {
+            if (token.Groups["date"].Success)
+            {
+                if (!DateOnly.TryParseExact(token.Value, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out DateOnly date)
+                    || !measurements.Exists(m => m.Date == date))
+                {
+                    return false;
+                }
+
+                continue;
+            }
+
+            string comparator = token.Groups["op"].Value switch { "=" => "", "≤" => "<=", "≥" => ">=", var op => op };
+            string unit = token.Groups["unit"].Value;
+            if (unit.Length == 0 || !decimal.TryParse(token.Groups["value"].Value.Replace(',', '.'), NumberStyles.Float, CultureInfo.InvariantCulture, out decimal value)
+                || !measurements.Exists(m => m.Value == value && string.Equals(m.Comparator is "=" ? "" : m.Comparator, comparator, StringComparison.Ordinal)
+                    && !string.IsNullOrWhiteSpace(m.Unit) && string.Equals(UcumUnitConverter.NormalizeUnitToken(m.Unit), UcumUnitConverter.NormalizeUnitToken(unit), StringComparison.Ordinal)))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    [GeneratedRegex(@"(?<![\p{L}\d])(?:(?<date>\d{4}-\d{2}-\d{2})|(?:(?<op>[<>]=?|[≤≥=])\s*)?(?<value>[+-]?\d+(?:[.,]\d+)?)\s*(?<unit>[\p{L}\d%\[\]/^*]+)?)",
+        RegexOptions.CultureInvariant | RegexOptions.ExplicitCapture, matchTimeoutMilliseconds: 300)]
+    private static partial Regex DialogueMeasurementRegex();
 
     private static bool IsValidCalculationOrDocumentProvenance(string? id, ClinicalTurnLedger ledger)
     {

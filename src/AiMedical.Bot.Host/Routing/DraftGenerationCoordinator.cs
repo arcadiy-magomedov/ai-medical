@@ -18,7 +18,7 @@ internal sealed class DraftGenerationCoordinator : IDisposable
         _timeProvider = timeProvider ?? TimeProvider.System;
     }
 
-    public async Task<DraftStreamSession> StartDraftSessionAsync(
+    public DraftStreamSession StartDraftSession(
         ITelegramBotTransport transport,
         long chatId,
         int messageThreadId,
@@ -38,7 +38,7 @@ internal sealed class DraftGenerationCoordinator : IDisposable
             parentToken: parentToken);
 
         _activeDrafts[key] = session;
-        await session.StartThinkingPlaceholderAsync(session.TurnToken).ConfigureAwait(false);
+        session.StartProgress();
         return session;
     }
 

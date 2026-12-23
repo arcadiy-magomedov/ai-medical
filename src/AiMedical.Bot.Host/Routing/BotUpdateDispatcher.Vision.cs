@@ -177,9 +177,7 @@ internal sealed partial class BotUpdateDispatcher
         CancellationToken ct)
     {
         IReadOnlySet<string> knownNames = await ResolveKnownPatientNamesAsync(userId, activePatient, ct).ConfigureAwait(false);
-        DraftStreamSession draft = await _draftCoordinator
-            .StartDraftSessionAsync(ActiveTransport, chatId, threadId, ct)
-            .ConfigureAwait(false);
+        DraftStreamSession draft = _draftCoordinator.StartDraftSession(ActiveTransport, chatId, threadId, ct);
         await using (draft.ConfigureAwait(false))
         {
             return await _clinicalOrchestrator
@@ -285,6 +283,7 @@ internal sealed partial class BotUpdateDispatcher
             AiMedicalTelemetry.RecordIdentityGuardBranch(branchTag);
             if (!idCheck.CanCommitDirectlyToActivePatient)
             {
+                RecordPdfOutcome(activePatient.PatientId, null, needsConfirmation: true);
                 RecordUploadCompletion("quarantined", mimeType, branchTag, 0, ingestStartTs);
                 await QuarantineUploadAndPromptResolutionAsync(
                     update, senderUserId, account, activePatient, household, savedBlob, mimeType, safeFilename, syntheticExtracted, idCheck, detectedLocale, nowUtc, ct)
@@ -301,6 +300,7 @@ internal sealed partial class BotUpdateDispatcher
             documentId, activePatient.PatientId, savedBlob, mimeType, safeFilename, syntheticExtracted, totalExtracted, DocumentIdentityMatchMode.ExactMatch, nowUtc);
 
         await _medicalVault.CommitVerifiedDocumentWithObservationsAsync(account.UserId, docRecord, [], ct).ConfigureAwait(false);
+        RecordPdfOutcome(activePatient.PatientId, documentId, needsConfirmation: readings.Count > 0 || facts.Count > 0);
         await OnDocumentVerifiedAsync(account.UserId, update.ChatId, update.MessageThreadId, activePatient.PatientId, DocumentIdentityMatchMode.ExactMatch, nowUtc, ct)
             .ConfigureAwait(false);
         RecordUploadCompletion(ingestionRoute, mimeType, "verified_match", totalExtracted, ingestStartTs);
@@ -309,7 +309,8 @@ internal sealed partial class BotUpdateDispatcher
             .ConfigureAwait(false);
 
         string? captionQuestion = update.Text?.Trim();
-        if (!string.IsNullOrWhiteSpace(captionQuestion) && !captionQuestion.StartsWith('/') && senderUserId > 0)
+        if (!string.IsNullOrWhiteSpace(captionQuestion) && !captionQuestion.StartsWith('/') && senderUserId > 0
+            && !await IsPdfAnswerBlockedAsync(update, activePatient, detectedLocale, ct).ConfigureAwait(false))
         {
             (SpecialistPersonaKind persona, Guid? routeId) = await ResolveActiveThreadPersonaAndRouteAsync(update, account.UserId, ct).ConfigureAwait(false);
             await RunSpecialtyClinicalTurnAsync(

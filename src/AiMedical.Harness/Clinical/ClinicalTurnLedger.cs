@@ -45,6 +45,8 @@ public sealed class ClinicalTurnLedger
 
     internal ClinicalDialogueContext? Dialogue { get; set; }
 
+    internal IReadOnlyList<Guid> FocusDocumentIds { get; init; } = [];
+
     /// <summary>
     /// Gets the active purpose-isolated <c>CopilotSessionId</c> bound for this turn, if recorded (<c>SPEC-14</c>).
     /// </summary>

@@ -42,6 +42,9 @@ public static class AiMedicalTelemetry
     /// <summary>Histogram instrument name for end-to-end Telegram turn duration in milliseconds.</summary>
     public const string TelegramTurnDurationMsMetric = "aimed.telegram.turn.duration_ms";
 
+    /// <summary>Ingress to the first delivered answer, excluding typing indicators and drafts.</summary>
+    public const string TelegramFirstReplyMsMetric = "aimed.telegram.first_reply_ms";
+
     /// <summary>Counter instrument name for ingested clinical documents and images.</summary>
     public const string IngestionDocumentsMetric = "aimed.ingestion.documents";
 
@@ -110,6 +113,10 @@ public static class AiMedicalTelemetry
     /// <summary>Gets the end-to-end Telegram turn duration histogram in milliseconds.</summary>
     public static Histogram<double> TelegramTurnDurationMs { get; } =
         Meter.CreateHistogram<double>(TelegramTurnDurationMsMetric, "ms", "End-to-end Telegram turn duration in milliseconds.");
+
+    /// <summary>Gets the time to the first delivered answer per response route.</summary>
+    public static Histogram<double> TelegramFirstReplyMs { get; } =
+        Meter.CreateHistogram<double>(TelegramFirstReplyMsMetric, "ms", "Time from ingress to the first delivered answer.");
 
     /// <summary>Gets the clinical document/image ingestion counter.</summary>
     public static Counter<long> IngestionDocuments { get; } =
@@ -227,6 +234,19 @@ public static class AiMedicalTelemetry
             ["turn_kind"] = turnKind,
             ["outcome"] = outcome,
         });
+    }
+
+    /// <summary>Records a successful answer delivery, not a transient progress update.</summary>
+    /// <param name="route">Final response path after safety checks.</param>
+    /// <param name="elapsed">Elapsed time from ingress through transport acknowledgment.</param>
+    public static void RecordFirstReply(ClinicalReplyRoute route, TimeSpan elapsed)
+    {
+        string label = ToSnakeCase(route.ToString());
+        double durationMs = Math.Max(0, elapsed.TotalMilliseconds);
+        TagList tags = new() { { "route", label } };
+        TelegramFirstReplyMs.Record(durationMs, tags);
+        Enqueue(TelegramFirstReplyMsMetric, OperationalCategory, "delivered", durationMs, numericValue: null,
+            new Dictionary<string, string>(StringComparer.Ordinal) { ["route"] = label });
     }
 
     /// <summary>Records a clinical document or image ingestion event and latency.</summary>

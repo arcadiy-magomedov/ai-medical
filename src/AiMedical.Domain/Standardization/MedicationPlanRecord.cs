@@ -1,3 +1,5 @@
+using AiMedical.Domain.Clinical;
+
 namespace AiMedical.Domain.Standardization;
 
 /// <summary>
@@ -11,7 +13,7 @@ namespace AiMedical.Domain.Standardization;
 /// <param name="DoseAmountText">Optional exact decimal dose amount string.</param>
 /// <param name="DoseUnitUcum">Optional UCUM dose unit or countable annotation.</param>
 /// <param name="ScheduleGrammarJson">Structured schedule JSON.</param>
-/// <param name="LifecycleStatus">Course status (<c>active</c>, <c>paused</c>, <c>stopped</c>, <c>completed</c>).</param>
+/// <param name="LifecycleStatus">Course status, including scheduled and washout phases for timestamped regimens.</param>
 /// <param name="StartedDate">Course start local date.</param>
 /// <param name="EndedDate">Optional course end local date.</param>
 /// <param name="StopReason">Optional discontinuation reason.</param>
@@ -33,4 +35,8 @@ public sealed record MedicationPlanRecord(
     string? StopReason,
     decimal WashoutWindowHours,
     IReadOnlyList<string> LabInterferenceTags,
-    Guid? SourceDocumentId);
+    Guid? SourceDocumentId)
+{
+    /// <summary>Exact boundaries for mirrored regimens. Native date-only plans have no timestamped period.</summary>
+    public MedicationPeriod? Period { get; init; }
+}

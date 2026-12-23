@@ -255,6 +255,8 @@ internal static partial class CliConfigurationResolver
             AllowLoopbackHttp = allowLoopbackHttp,
             Model = rawModel is null ? defaultPrimaryModel : rawModel,
             DialogueModel = NullIfBlank(GetEnvironmentValue(environment, "AIMED__INFERENCE__DIALOGUEMODEL")),
+            DialogueReasoningEffort = ParseOptionalEnum(environment, "AIMED__INFERENCE__DIALOGUEREASONINGEFFORT", InferenceReasoningEffort.Low, errors),
+            ClinicalReasoningEffort = ParseOptionalEnum(environment, "AIMED__INFERENCE__CLINICALREASONINGEFFORT", InferenceReasoningEffort.Medium, errors),
             ExtractionVisionModel = NullIfBlank(GetEnvironmentValue(environment, "AIMED__INFERENCE__EXTRACTIONVISIONMODEL")),
             VerifierBaseUrl = verifierBaseUrl,
             VerifierModel = rawVerifierModel is null ? defaultVerifierModel : rawVerifierModel,

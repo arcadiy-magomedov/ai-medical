@@ -1,6 +1,7 @@
 using System.Buffers.Binary;
 using System.Text;
 using System.Text.Json;
+using AiMedical.ClinicalEngine.Nutrition;
 using AiMedical.ClinicalEngine.Standardization;
 using AiMedical.ClinicalEngine.Terminology;
 using AiMedical.Domain.Clinical;
@@ -30,6 +31,36 @@ namespace AiMedical.UnitTests;
 
 public sealed partial class SotaV2EndToEndAndCalibrationTests
 {
+    [Fact]
+    public async Task MedicationHistory_ChangesAtExactBoundaries_OnlyActiveTreatmentFeedsInteractions_Async()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        (Guid userId, _, PatientProfile patient, SqlCipherConnectionFactory factory, _) = await ProvisionSinglePatientVaultAsync(ct).ConfigureAwait(true);
+        var scope = new SqlitePatientClinicalScope(new PatientExecutionScope(userId, patient.PatientId, PatientRelationship.Self,
+            patient.DateOfBirth, patient.SexAtBirth, "en", true), factory, _workspace.Clock);
+        DateTimeOffset now = _workspace.Clock.GetUtcNow();
+        MedicationRegimenRecord course = await scope.UpsertMedicationRegimenAsync(new UpsertMedicationRegimenRequestDto(
+            null, MedicationItemCategory.PrescriptionMedication, null, null, "Warfarin", "Warfarin", null, null,
+            null, AdministrationRoute.Oral, "QD", 1m, null, now.AddHours(1), now.AddHours(2), null, null, 1m, [], now), ct).ConfigureAwait(true);
+
+        foreach (string status in new[] { "scheduled", "active", "washout", "stopped" })
+        {
+            DateTimeOffset at = _workspace.Clock.GetUtcNow();
+            var current = await scope.GetMedicationsAsync(true, at, ct).ConfigureAwait(true);
+            var plans = await scope.QueryMedicationPlansAsync(null, null, true, ct).ConfigureAwait(true);
+            var history = await scope.QueryMedicationPlansAsync(null, null, false, ct).ConfigureAwait(true);
+            Assert.Equal(status, Assert.Single(history).LifecycleStatus);
+            Assert.Equal(status is "active" or "washout", current.Count > 0);
+            Assert.Equal(status is "active", plans.Count > 0);
+            var interactions = NutritionCalculators.EvaluateDrugNutrientInteractions(new DrugNutrientEvaluationInput([course], plans, AsOfUtc: at));
+            Assert.Equal(status is "active", interactions.Value!.Interactions.Count > 0);
+            var passport = await StewardPassportCompiler.GetOrCompileCurrentPassportAsync(scope, patient, new LlmPromptPiiScrubber(), at, ct).ConfigureAwait(true);
+            Assert.Equal(status, Assert.Single(passport.VerifiedFacts).LifecycleStatus);
+            Assert.Equal(at.AddHours(status is "stopped" ? 24 : 1), passport.ValidUntilUtc);
+            _workspace.Clock.Advance(TimeSpan.FromHours(1));
+        }
+    }
+
     [Fact]
     [Trait("Tier", "Unit")]
     public void PageScanClassifier_ClassifiesBornDigitalPdfOnLinuxPdfPig()

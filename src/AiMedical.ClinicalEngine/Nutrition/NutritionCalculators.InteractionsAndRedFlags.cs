@@ -119,8 +119,13 @@ public static partial class NutritionCalculators
         var list = new List<string>();
         if (input.ActiveRegimens is not null)
         {
-            foreach (MedicationRegimenRecord reg in input.ActiveRegimens.Where(static r => r.ActiveUntilUtc is null))
+            foreach (MedicationRegimenRecord reg in input.ActiveRegimens)
             {
+                if (input.AsOfUtc is { } now ? reg.StatusAt(now) is not "active" : reg.ActiveUntilUtc.HasValue)
+                {
+                    continue;
+                }
+
                 AddDistinctMedName(list, reg.CanonicalNameEn);
                 AddDistinctMedName(list, reg.RawDisplayName);
             }

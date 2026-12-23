@@ -11,6 +11,35 @@ namespace AiMedical.Bot.Host.Routing;
 /// </summary>
 internal static class BotLocalizedTextCatalog
 {
+    public static string PdfQuestionReceived(string locale) =>
+        LanguageMirroringService.NormalizeLocale(locale) switch
+        {
+            LanguageMirroringService.RussianLocale => "Вижу ваш вопрос. Сначала прочитаю загруженные PDF, чтобы ответить с учётом результатов.",
+            LanguageMirroringService.CzechLocale => "Mám váš dotaz. Nejdřív projdu nahrané PDF, abych mohl odpovědět podle výsledků.",
+            LanguageMirroringService.UkrainianLocale => "Бачу ваше запитання. Спершу перегляну завантажені PDF, щоб врахувати результати.",
+            LanguageMirroringService.GermanLocale => "Ich habe Ihre Frage erhalten. Ich lese zuerst die PDFs, um die Ergebnisse einzubeziehen.",
+            LanguageMirroringService.SpanishLocale => "Recibí tu pregunta. Primero revisaré los PDF para tener en cuenta tus resultados.",
+            LanguageMirroringService.FrenchLocale => "J’ai bien reçu votre question. Je lis les PDF pour tenir compte de vos résultats.",
+            LanguageMirroringService.PolishLocale => "Mam Twoje pytanie. Najpierw przejrzę pliki PDF, żeby uwzględnić wyniki.",
+            LanguageMirroringService.ItalianLocale => "Ho ricevuto la domanda. Prima leggo i PDF per tenere conto dei risultati.",
+            LanguageMirroringService.PortugueseLocale => "Recebi sua pergunta. Vou ler os PDFs primeiro para levar os resultados em conta.",
+            _ => "I've got your question. I'll read the PDFs first so I can take your results into account.",
+        };
+
+    public static string PdfQuestionIncomplete(string locale, bool needsConfirmation) =>
+        LanguageMirroringService.NormalizeLocale(locale) switch
+        {
+            LanguageMirroringService.RussianLocale => needsConfirmation
+                ? "Прежде чем я отвечу, подтвердите данные в отмеченных PDF и повторите вопрос."
+                : "Не все PDF удалось прочитать для этого профиля. Проверьте профиль и отправьте недостающие файлы ещё раз вместе с вопросом.",
+            LanguageMirroringService.CzechLocale => needsConfirmation
+                ? "Nejdřív prosím potvrďte údaje v označených PDF a pak zopakujte dotaz."
+                : "Nepodařilo se načíst všechny PDF pro tento profil. Zkontrolujte profil a pošlete chybějící soubory znovu s dotazem.",
+            _ => needsConfirmation
+                ? "I need your confirmation before I can use all the PDFs. Please check the marked uploads, then ask again."
+                : "I couldn't read all the PDFs for this profile. Please check the profile and resend the missing files with your question.",
+        };
+
     public static string CancelButton(string locale) =>
         LanguageMirroringService.NormalizeLocale(locale) switch
         {

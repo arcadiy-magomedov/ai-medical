@@ -35,4 +35,8 @@ internal sealed record DurableTurnEnvelope(
     DateTimeOffset ReceivedAtUtc,
     Guid? AttachedBlobId = null,
     string? AttachedBlobSha256Hex = null,
-    string? AttachedBlobMimeType = null);
+    string? AttachedBlobMimeType = null)
+{
+    /// <summary>Verified uploads the question was waiting for, including when replayed after a restart.</summary>
+    public IReadOnlyList<Guid> FocusDocumentIds { get; init; } = [];
+}

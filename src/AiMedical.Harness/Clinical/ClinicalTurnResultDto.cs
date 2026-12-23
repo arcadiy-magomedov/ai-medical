@@ -1,4 +1,5 @@
 using AiMedical.Domain.Clinical;
+using AiMedical.Domain.Observability;
 using AiMedical.Domain.Ui;
 
 namespace AiMedical.Harness.Clinical;
@@ -24,6 +25,9 @@ public sealed record ClinicalTurnResultDto(
     IntakeFormRequestDto? PendingIntakeForm = null,
     ClinicalTriagePlanDto? CheckpointedTriagePlan = null)
 {
+    /// <summary>Response path used for client performance reporting.</summary>
+    public ClinicalReplyRoute Route { get; init; } = ClinicalReplyRoute.ClinicalReview;
+
     /// <summary>Private working memory to commit with the verified reply, never sent to the client.</summary>
     public ClinicalConversationState? Conversation { get; init; }
 

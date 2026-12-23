@@ -192,20 +192,23 @@ public sealed partial class ClinicalHarnessOrchestrator : IClinicalHarnessOrches
             ExactClinicalAge currentAge = profile.GetCurrentAge(_timeProvider);
             string detectedLocale = _languageMirroring.DetectUserTurnLocale(request.Message, scope.ExecutionScope.DetectedTurnLanguage);
 
-            var ledger = new ClinicalTurnLedger();
+            var ledger = new ClinicalTurnLedger { FocusDocumentIds = request.FocusDocumentIds };
             ledger.RecordPatientProfile(profile);
             RecordAgeBaseline(profile, currentAge, ledger);
-            IReadOnlyList<LabObservationRecord> labs = await scope.GetLabObservationsAsync(null, null, null, 100, ct).ConfigureAwait(false);
+            IReadOnlyList<LabObservationRecord> labs = await scope.GetLabObservationsAsync(null, null, nowUtc, 100, ct).ConfigureAwait(false);
             ledger.RecordObservations(labs);
             ClinicalRedFlagDetectionResult redFlags = ClinicalRedFlagDetector.Detect(
-                request.Message, request.Intake?.Payload, currentAge, labs, profile.DateOfBirth);
+                request.Message, request.Intake?.Payload, currentAge, labs, profile.DateOfBirth)
+                .WithHistory(previousConversation?.Mode == currentAge.Mode ? previousConversation : null);
+            redFlags = await ClinicalRedFlagDetector.RecheckOpenResultsAsync(redFlags, scope, ledger, profile, nowUtc, ct).ConfigureAwait(false);
             RegisterRedFlagProvenance(redFlags, ledger);
 
             if (redFlags.HasAcuteSymptomRedFlag)
             {
                 return RecordAndBuildEmergencyResult(redFlags, ledger, currentAge, detectedLocale) with
                 {
-                    Conversation = previousConversation?.Mode == currentAge.Mode ? previousConversation with { Plan = null } : null,
+                    Conversation = previousConversation?.Mode == currentAge.Mode
+                        ? previousConversation with { Plan = null, OpenCriticalLabIds = redFlags.TriggeringObservationIds } : null,
                 };
             }
 
@@ -246,7 +249,7 @@ public sealed partial class ClinicalHarnessOrchestrator : IClinicalHarnessOrches
     }
 
     private static bool RequiresClinicalReview(ClinicalConversationRequest request, string locale, string message) =>
-        request.Images is { Count: > 0 } || request.Intake is not null || request.Triage is not null
+        request.Images is { Count: > 0 } || request.FocusDocumentIds.Count > 0 || request.Intake is not null || request.Triage is not null
         || request.PreferredPersona != SpecialistPersonaKind.GeneralPhysician || !SafetyDisclaimers.HasLocalizedCatalog(locale)
         || ClinicalDialoguePolicy.RequiresManagement(message);
 
@@ -286,7 +289,7 @@ public sealed partial class ClinicalHarnessOrchestrator : IClinicalHarnessOrches
         ExactClinicalAge currentAge = profile.GetCurrentAge(_timeProvider);
         if (!needsReview)
         {
-            ClinicalTurnResultDto? quick = await TryRunDialogueAsync(ctx, profile, currentAge, scrubbedMessage, redFlags, ct).ConfigureAwait(false);
+            (ClinicalTurnResultDto? quick, redFlags) = await TryQuickTurnAsync(ctx, profile, currentAge, scrubbedMessage, redFlags, ct).ConfigureAwait(false);
             DateOnly initialDob = profile.DateOfBirth;
             profile = ctx.Ledger.LatestPatientProfile ?? profile;
             currentAge = profile.GetCurrentAge(_timeProvider);
@@ -514,11 +517,12 @@ public sealed partial class ClinicalHarnessOrchestrator : IClinicalHarnessOrches
             scrubbedMessage, currentAge, ledger, ctx.ImageAttachments is { Count: > 0 }, ctx.TargetLocale, ctx.ActivePersona);
         await ReportClinicalStageAsync(ctx.ProgressSink, ctx.TargetLocale, route.DisplayTitleLocalized, "consultation", ct).ConfigureAwait(false);
 
-        Task<IReadOnlyList<ClinicalDocumentRecord>> docsTask = scope.GetClinicalDocumentsAsync(100, ct);
+        bool requestedDetails = ClinicalDialoguePolicy.RequestsDetails(scrubbedMessage);
+        Task<IReadOnlyList<ClinicalDocumentRecord>> docsTask = LoadReviewDocumentsAsync(scope, ledger.FocusDocumentIds, requestedDetails, ct);
         Task<IReadOnlyList<MedicationRegimenRecord>> medsTask = scope.GetMedicationsAsync(false, nowUtc, ct);
         Task<IReadOnlyList<AnthropometricEntry>> anthroTask = scope.GetAnthropometricsAsync(null, null, 20, ct);
         Task<IReadOnlyList<SymptomEpisodeRecord>> symptomsTask = scope.GetSymptomEpisodesAsync(true, 20, ct);
-        Task<IReadOnlyList<ActiveSeriesObservationRecord>> v3SeriesTask = scope.QueryActiveSeriesObservationsAsync(null, null, null, int.MaxValue, ct);
+        Task<IReadOnlyList<ActiveSeriesObservationRecord>> v3SeriesTask = scope.QueryActiveSeriesObservationsAsync(null, null, null, requestedDetails ? 100 : 20, ct);
         Task<IReadOnlyList<TimelineEventRecord>> v3EventsTask = scope.QueryTimelineEventsAsync(null, null, null, 5, ct);
         await Task.WhenAll(docsTask, medsTask, anthroTask, symptomsTask, v3SeriesTask, v3EventsTask).ConfigureAwait(false);
 
@@ -538,8 +542,9 @@ public sealed partial class ClinicalHarnessOrchestrator : IClinicalHarnessOrches
 
         PrecomputeBaselineCalculations(profile, currentAge, labs, meds, anthro, ledger, _piiScrubber, knownNames);
 
+        MedicationRegimenRecord[] activeMeds = [.. meds.Where(m => m.StatusAt(nowUtc) is "active")];
         string specialtyDossier = await SpecialtyClinicalDossierBuilder
-            .HydrateAndBuildAsync(scope, route.ToPersonaKind(), profile, currentAge, labs, meds, anthro, nowUtc, scrubbedMessage, ledger, _piiScrubber, knownNames, ct)
+            .HydrateAndBuildAsync(scope, route.ToPersonaKind(), profile, currentAge, labs, activeMeds, anthro, nowUtc, scrubbedMessage, ledger, _piiScrubber, knownNames, ct)
             .ConfigureAwait(false);
         ledger.RecordSpecialtyDossier(specialtyDossier);
 
@@ -562,6 +567,24 @@ public sealed partial class ClinicalHarnessOrchestrator : IClinicalHarnessOrches
         return await RunSingleCallConsultationPipelineAsync(
             management, route, profile, currentAge, ctx.TargetLocale, scrubbedMessage, redFlags, elicitationBridge, resolvedIntakeSubmission, ct)
             .ConfigureAwait(false);
+    }
+
+    private static async Task<IReadOnlyList<ClinicalDocumentRecord>> LoadReviewDocumentsAsync(
+        IPatientClinicalScope scope, IReadOnlyList<Guid> focus, bool detailed, CancellationToken ct)
+    {
+        if (focus.Count == 0)
+        {
+            return await scope.GetClinicalDocumentsAsync(detailed ? 100 : 5, ct).ConfigureAwait(false);
+        }
+
+        var documents = await scope.GetClinicalDocumentsByIdAsync(focus, ct).ConfigureAwait(false);
+        if (documents.Any(d => d.PatientId != scope.ExecutionScope.PatientId || d.VerificationState != DocumentVerificationState.Verified)
+            || !focus.ToHashSet().SetEquals(documents.Select(static d => d.DocumentId)))
+        {
+            throw new InvalidOperationException("One or more requested documents are not verified for the active patient.");
+        }
+
+        return documents;
     }
 
     private static void RecordAgeBaseline(PatientProfile profile, ExactClinicalAge currentAge, ClinicalTurnLedger ledger)
@@ -754,6 +777,11 @@ public sealed partial class ClinicalHarnessOrchestrator : IClinicalHarnessOrches
         CancellationToken ct)
     {
         var sb = new StringBuilder(2048);
+        if (ctx.Ledger.FocusDocumentIds.Count > 0)
+        {
+            sb.AppendLine("The patient just uploaded these verified reports. Read them together before answering. Cite the relevant document or its observations. If the reports don't answer the question, say what is missing.");
+        }
+
         sb.AppendLine(BuildLedgerContextPrompt(enrichedPrompt, ctx.Ledger, currentAge, locale, _piiScrubber, ctx.KnownPatientNames));
         sb.AppendLine("EmergencyRedFlags: " + JsonSerializer.Serialize(redFlags));
         AppendSynthesisSafetyTemplateInstructions(sb, locale, currentAge.IsPediatric, redFlags);
@@ -801,7 +829,7 @@ public sealed partial class ClinicalHarnessOrchestrator : IClinicalHarnessOrches
             sb.AppendLine(CultureInfo.InvariantCulture, $"RequiredDisclaimer: {SafetyDisclaimers.GetClinicalDisclaimer(locale, isPediatric)}");
             if (redFlags.IsEmergencyTriggered)
             {
-                sb.AppendLine(CultureInfo.InvariantCulture, $"RequiredEmergencyBanner: {SafetyDisclaimers.GetEmergencyClinicalBanner(locale, redFlags.TriggerCodes)}");
+                sb.AppendLine(CultureInfo.InvariantCulture, $"RequiredEmergencyBanner: {redFlags.RequiredBanner(locale)}");
             }
 
             return;
@@ -819,7 +847,7 @@ public sealed partial class ClinicalHarnessOrchestrator : IClinicalHarnessOrches
         }
     }
 
-    private static string BuildLedgerContextPrompt(
+    private string BuildLedgerContextPrompt(
         string scrubbedMessage,
         ClinicalTurnLedger ledger,
         ExactClinicalAge currentAge,
@@ -863,8 +891,9 @@ public sealed partial class ClinicalHarnessOrchestrator : IClinicalHarnessOrches
 
         if (ledger.MedicationsById.Count > 0)
         {
-            sb.AppendLine("ActiveMedications: " + string.Join(", ", ledger.MedicationsById.Values.Select(m =>
-                FormatMedicationLedgerSummary(m, piiScrubber, knownPatientNames))));
+            DateTimeOffset nowUtc = _timeProvider.GetUtcNow();
+            sb.AppendLine("MedicationHistory (only active means currently taken): " + string.Join(", ", ledger.MedicationsById.Values.Select(m =>
+                FormatMedicationLedgerSummary(m, nowUtc, piiScrubber, knownPatientNames))));
         }
 
         if (ledger.SymptomsById.Count > 0)
@@ -1063,11 +1092,12 @@ public sealed partial class ClinicalHarnessOrchestrator : IClinicalHarnessOrches
 
         return string.Create(
             CultureInfo.InvariantCulture,
-            $"{UuidV7.FormatCanonical(observation.ObservationId)}[{analyte}={valueText} {unit} ({observation.EvaluatedAbnormalFlag})]");
+            $"{UuidV7.FormatCanonical(observation.ObservationId)}[{analyte}{observation.ValueComparator}{valueText} {unit} ({observation.EvaluatedAbnormalFlag}, {observation.SpecimenCollectedAtUtc:yyyy-MM-dd})]");
     }
 
     private static string FormatMedicationLedgerSummary(
         MedicationRegimenRecord regimen,
+        DateTimeOffset asOfUtc,
         LlmPromptPiiScrubber piiScrubber,
         IReadOnlySet<string> knownPatientNames)
     {
@@ -1078,7 +1108,7 @@ public sealed partial class ClinicalHarnessOrchestrator : IClinicalHarnessOrches
         string schedule = piiScrubber.Scrub(regimen.ScheduleCode ?? regimen.ScheduleNotesRaw, knownPatientNames);
         return string.Create(
             CultureInfo.InvariantCulture,
-            $"{UuidV7.FormatCanonical(regimen.RegimenId)}[{displayName}{(dose.Length > 0 ? " " + dose : string.Empty)}{(schedule.Length > 0 ? " (" + schedule + ")" : string.Empty)}]");
+            $"{UuidV7.FormatCanonical(regimen.RegimenId)}[{regimen.StatusAt(asOfUtc)}: {displayName}{(dose.Length > 0 ? " " + dose : string.Empty)}{(schedule.Length > 0 ? " (" + schedule + ")" : string.Empty)}; start={regimen.ActiveFromUtc:yyyy-MM-dd}, stop={regimen.ActiveUntilUtc:yyyy-MM-dd}, washoutUntil={regimen.WashoutUntilUtc:yyyy-MM-dd}]");
     }
 
     private static string FormatSymptomLedgerSummary(
@@ -1189,9 +1219,7 @@ public sealed partial class ClinicalHarnessOrchestrator : IClinicalHarnessOrches
         return new GroundedClinicalAdviceDto(
             DetectedLocale: locale,
             EmergencyEscalationTriggered: redFlags.IsEmergencyTriggered,
-            EmergencyEscalationBanner: redFlags.IsEmergencyTriggered
-                ? SafetyDisclaimers.GetEmergencyClinicalBanner(locale, redFlags.TriggerCodes)
-                : null,
+            EmergencyEscalationBanner: redFlags.IsEmergencyTriggered ? redFlags.RequiredBanner(locale) : null,
             Claims: [fallbackClaim],
             ClarifyingQuestions: [],
             DisclaimerText: SafetyDisclaimers.GetClinicalDisclaimer(locale, currentAge.IsPediatric));

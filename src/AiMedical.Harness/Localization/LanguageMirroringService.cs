@@ -199,6 +199,7 @@ public sealed partial class LanguageMirroringService
     private static readonly FrozenSet<string> _czechLexicon = new[]
     {
         "PROČ", "PROC", "MÁM", "MAM", "JSEM", "PROSÍM", "PROSIM", "VÝSLEDKY", "VYSLEDKY",
+        "JAKÉ", "JAKÁ", "JAKÝ", "BYLO", "BYLA", "BYL", "POSLEDNÍ", "NEJNOVĚJŠÍ", "UKAŽ", "MŮJ", "VÝSLEDEK",
         "KREV", "KRVE", "KREVNÍ", "KREVNI", "BOLEST", "BOLÍ", "BOLI", "TRÉNINK", "TRENINK",
         "KOLIK", "DÍTĚ", "DITE", "LÉKAŘ", "LEKAR", "LÉKAŘE", "LEKARE", "HODNOTA", "HODNOTY",
         "ZVÝŠENÝ", "ZVYSENY", "ZVÝŠENÁ", "SNÍŽENÝ", "SÉRIE", "SERIE", "OPAKOVÁNÍ", "OPAKOVANI",
