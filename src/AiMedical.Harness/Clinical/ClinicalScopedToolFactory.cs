@@ -3,6 +3,7 @@ using AiMedical.ClinicalEngine.Calculators;
 using AiMedical.ClinicalEngine.ReferenceRanges;
 using AiMedical.ClinicalEngine.Units;
 using AiMedical.Domain.Clinical;
+using AiMedical.Domain.Ingestion;
 using AiMedical.Domain.Ports;
 using AiMedical.Domain.Primitives;
 using AiMedical.Harness.Abstractions;
@@ -34,6 +35,16 @@ public static partial class ClinicalScopedToolFactory
 
         IReadOnlyList<AIFunction> rawTools = role switch
         {
+            AgentRoleKind.ClinicalDialogue =>
+            [
+                .. CreateTriageVaultReadTools(context),
+                .. CreateDataGatedFlatQueryTools(context),
+                CreateComputeSeriesComparisonTool(context),
+                CreateConvertLabUnitTool(context),
+                CreateUpdatePatientDemographicsTool(context),
+                CreateRememberPatientReportTool(context),
+            ],
+            AgentRoleKind.ClinicalConsultation when context.IsBackgroundReview => CreateReadOnlyReviewTools(context),
             AgentRoleKind.ClinicalConsultation => CreateConsultationTools(context),
             AgentRoleKind.ClinicalTriageRouter => [.. CreateTriageVaultReadTools(context), .. CreateDataGatedFlatQueryTools(context), .. CreateTriageSpecialtyTools(context), CreateUpdatePatientDemographicsTool(context), CreatePresentIntakeFormTool(context)],
             AgentRoleKind.ClinicalLabAnalyst => [.. CreateVaultReadTools(context), .. CreateDataGatedFlatQueryTools(context), .. CreateCalculatorTools(context), .. CreateDomainSpecialtyCalculatorTools(context), CreateComputeSeriesComparisonTool(context), CreateCodeExecSandboxTool(context)],
@@ -49,7 +60,7 @@ public static partial class ClinicalScopedToolFactory
         return TelemetryDelegatingAIFunction.WrapAll(rawTools, context.TimeProvider);
     }
 
-    private static List<AIFunction> CreateConsultationTools(ClinicalScopedToolContext ctx) =>
+    private static List<AIFunction> CreateReadOnlyReviewTools(ClinicalScopedToolContext ctx) =>
     [
         .. CreateVaultReadTools(ctx),
         .. CreateDataGatedFlatQueryTools(ctx),
@@ -58,9 +69,25 @@ public static partial class ClinicalScopedToolFactory
         CreateComputeSeriesComparisonTool(ctx),
         CreateCodeExecSandboxTool(ctx),
         CreateBiomedicalSearchTool(ctx),
-        CreateUpdatePatientDemographicsTool(ctx),
-        CreatePresentIntakeFormTool(ctx),
     ];
+
+    private static List<AIFunction> CreateConsultationTools(ClinicalScopedToolContext ctx) =>
+    [
+        .. CreateReadOnlyReviewTools(ctx),
+        CreateUpdatePatientDemographicsTool(ctx),
+        CreateRememberPatientReportTool(ctx),
+        .. ctx.SupportsForms ? [CreatePresentIntakeFormTool(ctx)] : Array.Empty<AIFunction>(),
+    ];
+
+    private static AIFunction CreateRememberPatientReportTool(ClinicalScopedToolContext ctx) =>
+        AIFunctionFactory.Create(
+            (JournalRawEntryCandidate entry) =>
+            {
+                string? reason = ctx.Ledger.Dialogue is { } dialogue ? dialogue.Remember(entry) : "no_active_dialogue";
+                return new { Accepted = reason is null, Reason = reason };
+            },
+            name: "remember_patient_report",
+            description: "Retain a short first-person health update as unverified history. Quote the entire current UserMessage verbatim, including negations. Use kind symptom, condition, medication or measurement; name must occur in the quote, subject self, assertion present/negated/stopped. Never record hypotheses or other people's data.");
 
     private static AIFunction CreatePresentIntakeFormTool(ClinicalScopedToolContext ctx) =>
         PresentIntakeFormToolBuilder.Create(
@@ -187,8 +214,8 @@ public static partial class ClinicalScopedToolFactory
                     ? (null, false)
                     : ResolveDemographicBirthDate(dateOfBirthIso, approximateAgeYears, todayUtc);
                 SexAtBirth? resolvedSex = TryParseSexAtBirth(sexAtBirth);
-                IReadOnlyList<string>? scrubbedAllergies = ScrubOptionalList(knownAllergies, ctx);
-                IReadOnlyList<string>? scrubbedConditions = ScrubOptionalList(chronicConditions, ctx);
+                IReadOnlyList<string>? scrubbedAllergies = MergeHistory(existingProfile.KnownAllergies, knownAllergies, ctx);
+                IReadOnlyList<string>? scrubbedConditions = MergeHistory(existingProfile.ChronicConditions, chronicConditions, ctx);
 
                 PatientProfile updated = await ctx.Scope
                     .UpdatePatientDemographicsAsync(
@@ -223,7 +250,7 @@ public static partial class ClinicalScopedToolFactory
                 };
             },
             name: "update_patient_demographics",
-            description: "Updates the bound patient's date of birth (ISO YYYY-MM-DD or approximateAgeYears), biological sex at birth (male/female/intersex), allergies, or chronic conditions when shared naturally in conversation.");
+            description: "Update explicitly shared date of birth (ISO YYYY-MM-DD or approximateAgeYears) or sex at birth (male/female/intersex). Add explicitly reported allergies and chronic conditions without erasing prior entries. Pass null for unchanged fields. Do not infer from questions, historical chat or relatives.");
 
     private static AIFunction CreateLabObservationsTool(ClinicalScopedToolContext ctx) =>
         AIFunctionFactory.Create(
@@ -541,7 +568,10 @@ public static partial class ClinicalScopedToolFactory
                     LoincCodes: loincs,
                     RxCuis: rxList,
                     IsPediatricContext: age.IsPediatric,
-                    MaxChunks: Math.Clamp(maxChunks <= 0 ? 6 : maxChunks, 1, 12));
+                    MaxChunks: Math.Clamp(maxChunks <= 0 ? 6 : maxChunks, 1, 12))
+                {
+                    RecentPubMedOnly = ctx.Ledger.Dialogue?.RequestsResearch == true,
+                };
 
                 BiomedicalEvidenceQuery safeQuery = ctx.PhiFirewall.EnforceAndNormalize(rawQuery, ctx.KnownPatientNames);
                 IReadOnlyList<EvidenceChunk> chunks = await ctx.EvidenceProvider.SearchAsync(safeQuery, ct).ConfigureAwait(false);
@@ -555,6 +585,8 @@ public static partial class ClinicalScopedToolFactory
                     c.Provider,
                     c.CanonicalExternalId,
                     c.Title,
+                    c.PublicationYear,
+                    c.FetchedAtUtc,
                     c.SectionHeading,
                     c.VerbatimExcerpt,
                     c.SpontaneousReportingSignalOnly,
@@ -645,16 +677,16 @@ public static partial class ClinicalScopedToolFactory
         };
     }
 
-    private static List<string>? ScrubOptionalList(string[]? rawItems, ClinicalScopedToolContext ctx)
+    private static List<string>? MergeHistory(IReadOnlyList<string> existing, string[]? rawItems, ClinicalScopedToolContext ctx)
     {
-        if (rawItems is null)
+        if (rawItems is not { Length: > 0 })
         {
             return null;
         }
 
-        return rawItems
+        return existing.Concat(rawItems
             .Where(static item => !string.IsNullOrWhiteSpace(item))
-            .Select(item => ctx.PiiScrubber.Scrub(item.Trim(), ctx.KnownPatientNames))
+            .Select(item => ctx.PiiScrubber.Scrub(item.Trim(), ctx.KnownPatientNames)))
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToList();
     }

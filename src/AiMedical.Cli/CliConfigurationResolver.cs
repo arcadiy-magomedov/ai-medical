@@ -254,6 +254,7 @@ internal static partial class CliConfigurationResolver
             BaseUrl = NullIfBlank(GetEnvironmentValue(environment, "AIMED__INFERENCE__BASEURL")),
             AllowLoopbackHttp = allowLoopbackHttp,
             Model = rawModel is null ? defaultPrimaryModel : rawModel,
+            DialogueModel = NullIfBlank(GetEnvironmentValue(environment, "AIMED__INFERENCE__DIALOGUEMODEL")),
             ExtractionVisionModel = NullIfBlank(GetEnvironmentValue(environment, "AIMED__INFERENCE__EXTRACTIONVISIONMODEL")),
             VerifierBaseUrl = verifierBaseUrl,
             VerifierModel = rawVerifierModel is null ? defaultVerifierModel : rawVerifierModel,

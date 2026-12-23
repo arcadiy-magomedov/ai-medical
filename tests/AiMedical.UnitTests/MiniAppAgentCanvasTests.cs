@@ -98,7 +98,7 @@ public sealed partial class MiniAppAgentCanvasTests : IDisposable
         (Guid userId, _, PatientProfile patient, SqlCipherConnectionFactory factory, _) =
             await ProvisionMiniAppTestVaultAsync(ct).ConfigureAwait(true);
 
-        var exec = new PatientExecutionScope(userId, patient.PatientId, PatientRelationship.Self, 500L, 11, patient.DateOfBirth, patient.SexAtBirth, "ru", true);
+        var exec = new PatientExecutionScope(userId, patient.PatientId, PatientRelationship.Self, patient.DateOfBirth, patient.SexAtBirth, "ru", true);
         SqlitePatientClinicalScope scope = new(exec, factory, _workspace.Clock);
         var ctx = new ClinicalScopedToolContext(
             scope,
@@ -402,7 +402,7 @@ public sealed partial class MiniAppAgentCanvasTests : IDisposable
 
         await InsertHardDobQuarantineRowAsync(factory, userId, salt, patient.PatientId, now, ct).ConfigureAwait(false);
 
-        var exec = new PatientExecutionScope(userId, patient.PatientId, PatientRelationship.Self, 500L, 0, patient.DateOfBirth, patient.SexAtBirth, "en", true);
+        var exec = new PatientExecutionScope(userId, patient.PatientId, PatientRelationship.Self, patient.DateOfBirth, patient.SexAtBirth, "en", true);
         SqlitePatientClinicalScope clinicalScope = new(exec, factory);
         StandardizationEngine engine = new(TerminologyBundle.Default);
         EditableTableRowDto[] edited = [new EditableTableRowDto(0, true, "Glucose", "5.3", "mmol/L", "3.9-5.6", "", "2026-12-01")];

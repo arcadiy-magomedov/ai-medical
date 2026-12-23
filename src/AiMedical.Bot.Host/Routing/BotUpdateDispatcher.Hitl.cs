@@ -117,6 +117,7 @@ internal sealed partial class BotUpdateDispatcher
             DateOnly.FromDateTime(nowUtc.UtcDateTime),
             ct).ConfigureAwait(false);
         AiMedicalTelemetry.RecordHitlExtraction("confirmed");
+        await QueuePatientSummaryAsync(account.UserId, patient.PatientId, update.ChatId, ct).ConfigureAwait(false);
         _ = await _transport.SendTextMessageAsync(
             update.ChatId,
             update.MessageThreadId,

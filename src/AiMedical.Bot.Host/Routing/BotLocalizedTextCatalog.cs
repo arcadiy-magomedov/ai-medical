@@ -64,16 +64,13 @@ internal static class BotLocalizedTextCatalog
         return normalized switch
         {
             LanguageMirroringService.RussianLocale =>
-                $"Добро пожаловать, {selfProfile.DisplayName}. Ваш личный медицинский консультант готов к работе.\n\n" +
-                "Отправьте PDF или фото анализов, выписки или симптомов, либо просто задайте вопрос в чате — нужная клиническая специализация (терапия, диабетология, нутрициология, дерматология, гастроэнтерология, педиатрия) подключается автоматически.\n\n" +
+                $"Здравствуйте, {selfProfile.DisplayName}! Чем могу помочь? Задайте вопрос или пришлите фото или PDF. Я учту вашу медицинскую историю.\n\n" +
                 $"Рекомендация по приватности: включите автоудаление сообщений (24 ч - 7 дней) и отключите предпросмотр на экране блокировки.\n\n{disclaimer}",
             LanguageMirroringService.CzechLocale =>
-                $"Vítejte, {selfProfile.DisplayName}. Váš osobní lékařský konzultant je připraven.\n\n" +
-                "Nahrajte PDF nebo fotografii laboratorních výsledků, lékařské zprávy či příznaků, nebo rovnou napište svůj dotaz — potřebná specializace (praktický lékař, diabetologie, výživa, dermatologie, gastroenterologie, pediatrie) se zvolí automaticky.\n\n" +
+                $"Vítejte, {selfProfile.DisplayName}! S čím vám můžu pomoct? Napište dotaz nebo pošlete fotku či PDF. Vezmu v úvahu i vaši zdravotní historii.\n\n" +
                 $"Doporučení pro soukromí: zapněte automatické mazání zpráv (24 h - 7 dní) a vypněte náhledy na zamčené obrazovce.\n\n{disclaimer}",
             _ =>
-                $"Welcome, {selfProfile.DisplayName}. Your private medical consultant is ready.\n\n" +
-                "Upload a lab PDF, specialist report, or clinical photo, or ask any health question directly — the appropriate specialty focus (general medicine, diabetology, clinical nutrition, dermatology, gastroenterology, pediatrics) is selected automatically.\n\n" +
+                $"Hi, {selfProfile.DisplayName}! What's on your mind? You can ask a question or send a photo or PDF. I'll use your health history when it helps.\n\n" +
                 $"Privacy tip: consider enabling a 24h-7d auto-delete timer and hiding lock-screen message previews.\n\n{disclaimer}",
         };
     }

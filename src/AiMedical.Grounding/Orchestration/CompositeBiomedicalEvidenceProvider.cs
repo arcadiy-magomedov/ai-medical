@@ -114,6 +114,13 @@ public sealed partial class CompositeBiomedicalEvidenceProvider : IBiomedicalEvi
     {
         // 1. Mandatory pre-egress PHI firewall check prior to cache lookup or socket egress.
         BiomedicalEvidenceQuery safeQuery = _firewall.EnforceAndNormalize(query);
+        if (safeQuery.RecentPubMedOnly)
+        {
+            var (recent, _, _) = await QueryConnectorsAsync(
+                [.. _connectors.OfType<NcbiPubMedGuidelinesClient>()], safeQuery, ct).ConfigureAwait(false);
+            return EvidenceHierarchyRanker.RankAndDeduplicate(recent, safeQuery.IsPediatricContext, safeQuery.MaxChunks);
+        }
+
         DateTimeOffset nowUtc = _timeProvider.GetUtcNow();
         string cacheKeySha256Hex = EvidenceProvenanceHasher.ComputeCacheKeySha256Hex(CompositeProviderId, safeQuery);
 

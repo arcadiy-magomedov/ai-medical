@@ -124,7 +124,8 @@ public sealed partial class NcbiPubMedGuidelinesClient : IBiomedicalEvidenceProv
         string entrezTerm = BuildPubMedConsensusTerm(safeQuery);
         int candidateLimit = Math.Clamp(safeQuery.MaxChunks, 1, 10);
 
-        IReadOnlyList<string> pmids = await ExecuteESearchAsync("pubmed", entrezTerm, candidateLimit, ct)
+        string sort = safeQuery.RecentPubMedOnly ? "pub_date" : "relevance";
+        IReadOnlyList<string> pmids = await ExecuteESearchAsync("pubmed", entrezTerm, candidateLimit, sort, ct)
             .ConfigureAwait(false);
         if (pmids.Count == 0)
         {
@@ -160,7 +161,7 @@ public sealed partial class NcbiPubMedGuidelinesClient : IBiomedicalEvidenceProv
         string booksTerm = $"{coreTerm} AND \"statpearls\"[book]";
         int bookLimit = Math.Clamp(Math.Min(3, safeQuery.MaxChunks), 1, 5);
 
-        IReadOnlyList<string> bookUids = await ExecuteESearchAsync("books", booksTerm, bookLimit, ct)
+        IReadOnlyList<string> bookUids = await ExecuteESearchAsync("books", booksTerm, bookLimit, "relevance", ct)
             .ConfigureAwait(false);
         if (bookUids.Count == 0)
         {
@@ -185,6 +186,11 @@ public sealed partial class NcbiPubMedGuidelinesClient : IBiomedicalEvidenceProv
         CancellationToken ct)
     {
         BiomedicalEvidenceQuery safeQuery = _firewall.EnforceAndNormalize(query);
+        if (safeQuery.RecentPubMedOnly)
+        {
+            return await SearchPubMedGuidelinesAsync(safeQuery, ct).ConfigureAwait(false);
+        }
+
         var combined = new List<EvidenceChunk>();
         Exception? firstFailure = null;
 
@@ -234,11 +240,12 @@ public sealed partial class NcbiPubMedGuidelinesClient : IBiomedicalEvidenceProv
         string database,
         string term,
         int retMax,
+        string sort,
         CancellationToken ct)
     {
         Uri requestUri = BuildEutilsUri(
             "esearch.fcgi",
-            $"db={Uri.EscapeDataString(database)}&retmode=json&sort=relevance&retmax={retMax.ToString(CultureInfo.InvariantCulture)}&term={Uri.EscapeDataString(term)}");
+            $"db={Uri.EscapeDataString(database)}&retmode=json&sort={sort}&retmax={retMax.ToString(CultureInfo.InvariantCulture)}&term={Uri.EscapeDataString(term)}");
 
         byte[] payload = await _httpExecutor
             .GetBytesWithRetryAsync(requestUri, "application/json", ct)

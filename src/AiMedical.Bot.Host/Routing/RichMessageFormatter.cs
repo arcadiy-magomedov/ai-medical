@@ -16,45 +16,32 @@ internal static class RichMessageFormatter
     public static string FormatClinicalTurnMarkdown(
         PatientProfile patient,
         ExactClinicalAge age,
-        ClinicalTurnResultDto result,
-        string locale)
+        ClinicalReply reply)
     {
-        string normalized = LanguageMirroringService.NormalizeLocale(locale);
+        string normalized = LanguageMirroringService.NormalizeLocale(reply.Locale);
         bool confirmedPediatric = patient.IsDemographicsConfirmed && age.IsPediatric;
         StringBuilder sb = new();
 
         AppendCompactContextBadge(sb, patient, age, confirmedPediatric, normalized);
 
-        if (result.Advice.EmergencyEscalationTriggered)
+        if (reply.EmergencyBanner is { } banner)
         {
-            string banner = result.Advice.EmergencyEscalationBanner
-                ?? SafetyDisclaimers.GetEmergencyClinicalBanner(normalized, result.RedFlags.TriggerCodes);
             AppendBlankLineIfNotEmpty(sb);
             sb.AppendLine(CultureInfo.InvariantCulture, $"> **{banner}**");
         }
 
-        if (result.Advice.PremiseEvaluation is { } premise && !string.IsNullOrWhiteSpace(premise.ExplanationLocalized))
+        AppendBlankLineIfNotEmpty(sb);
+        sb.AppendLine(reply.Body);
+        foreach (ClinicalSource source in reply.Sources)
         {
-            AppendBlankLineIfNotEmpty(sb);
-            sb.AppendLine(CultureInfo.InvariantCulture, $"> {premise.ExplanationLocalized}");
+            sb.AppendLine(CultureInfo.InvariantCulture, $"[{source.Label}]({source.Link})");
         }
 
-        AppendScannableClaims(sb, result.Advice.Claims);
-
-        if (result.Advice.ClarifyingQuestions.Count > 0)
+        if (reply.Disclaimer is { } disclaimer)
         {
-            AppendBlankLineIfNotEmpty(sb);
-            sb.AppendLine(FormatFollowUpQuestionsHeading(normalized));
-            foreach (string question in result.Advice.ClarifyingQuestions)
-            {
-                sb.AppendLine(CultureInfo.InvariantCulture, $"- {question}");
-            }
+            AppendCollapsibleNotice(sb, normalized, disclaimer);
         }
 
-        string disclaimer = string.IsNullOrWhiteSpace(result.Advice.DisclaimerText)
-            ? SafetyDisclaimers.GetClinicalDisclaimer(normalized, confirmedPediatric)
-            : result.Advice.DisclaimerText;
-        AppendCollapsibleNotice(sb, normalized, disclaimer);
         return sb.ToString().TrimEnd();
     }
 
@@ -86,7 +73,19 @@ internal static class RichMessageFormatter
 
         if (observations.Count > 0)
         {
-            AppendBiomarkerMarkdownTable(sb, observations, normalized);
+            sb.AppendLine(FormatLabAcknowledgement(observations.Count, normalized));
+            ClinicalRedFlagDetectionResult flags = ClinicalRedFlagDetector.Detect(
+                null, age, observations, patient.DateOfBirth);
+            if (flags.HasPanicLabThreshold)
+            {
+                sb.AppendLine(SafetyDisclaimers.GetEmergencyClinicalBanner(normalized, flags.TriggerCodes));
+                foreach (LabObservationRecord lab in observations.Where(o => flags.TriggeringObservationIds.Contains(o.ObservationId)))
+                {
+                    string label = lab.CanonicalAnalyteNameEn ?? lab.RawAnalyteName;
+                    string? unit = lab.CanonicalUcumUnit?.Value ?? lab.RawUnit;
+                    sb.AppendLine(CultureInfo.InvariantCulture, $"{label}: {lab.NumericValueCanonical ?? lab.NumericValueRaw} {unit}");
+                }
+            }
         }
         else
         {
@@ -118,31 +117,6 @@ internal static class RichMessageFormatter
         }
     }
 
-    private static void AppendScannableClaims(StringBuilder sb, IReadOnlyList<ClinicalClaimDto> claims)
-    {
-        if (claims.Count == 0)
-        {
-            return;
-        }
-
-        int startIndex = 0;
-        if (claims[0].Section == ClinicalAdviceSection.Summary)
-        {
-            AppendBlankLineIfNotEmpty(sb);
-            sb.AppendLine(claims[0].Statement);
-            startIndex = 1;
-        }
-
-        if (startIndex < claims.Count)
-        {
-            AppendBlankLineIfNotEmpty(sb);
-            for (int i = startIndex; i < claims.Count; i++)
-            {
-                sb.AppendLine(CultureInfo.InvariantCulture, $"- {claims[i].Statement}");
-            }
-        }
-    }
-
     private static void AppendBlankLineIfNotEmpty(StringBuilder sb)
     {
         if (sb.Length > 0)
@@ -151,34 +125,22 @@ internal static class RichMessageFormatter
         }
     }
 
-    private static void AppendBiomarkerMarkdownTable(
-        StringBuilder sb,
-        IReadOnlyList<LabObservationRecord> observations,
-        string normalizedLocale)
+    private static string FormatLabAcknowledgement(int count, string normalizedLocale)
     {
-        string countText = observations.Count.ToString(CultureInfo.InvariantCulture);
-        sb.AppendLine();
-        sb.AppendLine(normalizedLocale switch
+        string countText = count.ToString(CultureInfo.InvariantCulture);
+        return normalizedLocale switch
         {
-            LanguageMirroringService.RussianLocale => $"Извлечено лабораторных показателей: {countText}.",
-            LanguageMirroringService.CzechLocale => $"Extrahováno laboratorních položek: {countText}.",
-            _ => $"Normalized laboratory observations: {countText}.",
-        });
-        sb.AppendLine();
-        sb.AppendLine("| Analyte | Value | Flag |");
-        sb.AppendLine("| --- | --- | --- |");
-
-        foreach (LabObservationRecord obs in observations.Take(12))
-        {
-            string label = EscapeMarkdownCell(obs.CanonicalAnalyteNameEn ?? obs.RawAnalyteName);
-            string val = obs.NumericValueCanonical?.ToString("0.###", CultureInfo.InvariantCulture) ?? obs.QualitativeValue ?? "-";
-            string unit = obs.CanonicalUcumUnit?.Value ?? obs.RawUnit ?? string.Empty;
-            string valueText = string.IsNullOrWhiteSpace(unit) ? val : $"{val} {unit}";
-            string flag = obs.EvaluatedAbnormalFlag == LabAbnormalityClassification.Normal
-                ? "Normal"
-                : obs.EvaluatedAbnormalFlag.ToString();
-            sb.AppendLine(CultureInfo.InvariantCulture, $"| {label} | {EscapeMarkdownCell(valueText)} | {flag} |");
-        }
+            LanguageMirroringService.RussianLocale => $"Сохранено показателей: {countText}. Могу сравнить их с прошлыми анализами.",
+            LanguageMirroringService.CzechLocale => $"Počet uložených výsledků: {countText}. Můžu je porovnat s předchozími.",
+            LanguageMirroringService.UkrainianLocale => $"Збережено показників: {countText}. Можу порівняти їх з попередніми.",
+            LanguageMirroringService.GermanLocale => $"Gespeicherte Laborwerte: {countText}. Ich kann sie mit früheren Werten vergleichen.",
+            LanguageMirroringService.SpanishLocale => $"Resultados guardados: {countText}. Puedo compararlos con los anteriores.",
+            LanguageMirroringService.FrenchLocale => $"Résultats enregistrés : {countText}. Je peux les comparer aux précédents.",
+            LanguageMirroringService.PolishLocale => $"Zapisane wyniki: {countText}. Mogę je porównać z poprzednimi.",
+            LanguageMirroringService.ItalianLocale => $"Risultati salvati: {countText}. Posso confrontarli con i precedenti.",
+            LanguageMirroringService.PortugueseLocale => $"Resultados guardados: {countText}. Posso compará-los com os anteriores.",
+            _ => $"Lab results saved: {countText}. I can compare them with your earlier results.",
+        };
     }
 
     private static string FormatNonLabSummaryLine(int redactedLineCount, string normalizedLocale)
@@ -201,21 +163,6 @@ internal static class RichMessageFormatter
             _ => "Clinical file stored in your encrypted medical record (no structured laboratory rows or text layer detected).",
         };
     }
-
-    private static string FormatFollowUpQuestionsHeading(string normalizedLocale) =>
-        normalizedLocale switch
-        {
-            LanguageMirroringService.RussianLocale => "**Уточняющие вопросы**",
-            LanguageMirroringService.CzechLocale => "**Doplňující otázky**",
-            LanguageMirroringService.UkrainianLocale => "**Уточнювальні запитання**",
-            LanguageMirroringService.GermanLocale => "**Rückfragen**",
-            LanguageMirroringService.SpanishLocale => "**Preguntas de seguimiento**",
-            LanguageMirroringService.FrenchLocale => "**Questions complémentaires**",
-            LanguageMirroringService.PolishLocale => "**Pytania uzupełniające**",
-            LanguageMirroringService.ItalianLocale => "**Domande di approfondimento**",
-            LanguageMirroringService.PortugueseLocale => "**Perguntas de acompanhamento**",
-            _ => "**Follow-up Questions**",
-        };
 
     private static void AppendCollapsibleNotice(
         StringBuilder sb,
@@ -243,9 +190,4 @@ internal static class RichMessageFormatter
         sb.AppendLine("</details>");
     }
 
-    private static string EscapeMarkdownCell(string text) =>
-        text.Replace("|", "\\|", StringComparison.Ordinal)
-            .Replace("\r", " ", StringComparison.Ordinal)
-            .Replace("\n", " ", StringComparison.Ordinal)
-            .Trim();
 }

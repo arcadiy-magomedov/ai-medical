@@ -98,6 +98,9 @@ public sealed class InternalSpecialistRouterTests
             hasImageAttachments: false);
         Assert.Contains("MANDATORY PEDIATRICS (<18y) OVERLAY", prompt, StringComparison.Ordinal);
         Assert.Contains("RESPONSE STYLE CONTRACT", prompt, StringComparison.Ordinal);
-        Assert.Contains("150-350 words", prompt, StringComparison.Ordinal);
+        Assert.Contains("1-3 short sentences", prompt, StringComparison.Ordinal);
+        Assert.Contains("at most one", prompt, StringComparison.Ordinal);
+        Assert.Contains("search_biomedical_evidence", prompt, StringComparison.Ordinal);
+        Assert.DoesNotContain("150-350 words", prompt, StringComparison.Ordinal);
     }
 }

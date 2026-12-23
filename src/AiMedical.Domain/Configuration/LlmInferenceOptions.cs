@@ -26,6 +26,9 @@ public sealed record LlmInferenceOptions
     /// </summary>
     public string Model { get; init; } = "gpt-5.3-codex";
 
+    /// <summary>Optional low-latency model or deployment for dialogue. Defaults to <see cref="Model"/>.</summary>
+    public string? DialogueModel { get; init; }
+
     /// <summary>
     /// Gets the optional vision/multimodal extraction model override; defaults to <see cref="Model"/> when <see langword="null"/>.
     /// </summary>

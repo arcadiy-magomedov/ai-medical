@@ -38,7 +38,7 @@ public sealed partial class ClinicalHarnessOrchestrator
         }
 
         PatientProfile profile = await scope.GetPatientProfileAsync(ct).ConfigureAwait(false);
-        IReadOnlyList<ClinicalDocumentRecord> docs = await scope.GetClinicalDocumentsAsync(25, ct).ConfigureAwait(false);
+        IReadOnlyList<string> documentNames = await scope.GetVerifiedDocumentNamesAsync(ct).ConfigureAwait(false);
         ExactClinicalAge currentAge = profile.GetCurrentAge(_timeProvider);
         string detectedLocale = _languageMirroring.DetectUserTurnLocale(
             userCaption ?? string.Empty,
@@ -46,7 +46,7 @@ public sealed partial class ClinicalHarnessOrchestrator
 
         await ReportVisionStageAsync(progressSink, detectedLocale, ct).ConfigureAwait(false);
 
-        IReadOnlySet<string> knownNames = ResolveTurnKnownPatientNames(profile, docs, knownPatientNames);
+        IReadOnlySet<string> knownNames = ResolveTurnKnownPatientNames(profile, documentNames, knownPatientNames);
         string scrubbedCaption = string.IsNullOrWhiteSpace(userCaption)
             ? "(no user caption provided)"
             : _piiScrubber.Scrub(userCaption, knownNames);

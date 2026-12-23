@@ -31,7 +31,7 @@ namespace AiMedical.UnitTests;
 
 [Collection("NonParallelPollingTiming")]
 [Trait("Tier", "ClinicalEval")]
-public sealed class TelegramBotEndToEndEvaluationTests : IDisposable
+public sealed partial class TelegramBotEndToEndEvaluationTests : IDisposable
 {
     private readonly TempVaultWorkspace _workspace = new();
 
@@ -262,7 +262,7 @@ public sealed class TelegramBotEndToEndEvaluationTests : IDisposable
         BotInlineButton[] buttons)
     {
         var janClinicalScope = new SqlitePatientClinicalScope(
-            new PatientExecutionScope(userId, selfPatientId, PatientRelationship.Self, 7001L, 0, new DateOnly(1984, 5, 12), SexAtBirth.Male, "en"), factory);
+            new PatientExecutionScope(userId, selfPatientId, PatientRelationship.Self, new DateOnly(1984, 5, 12), SexAtBirth.Male, "en"), factory);
         Assert.Empty(await janClinicalScope.GetLabObservationsAsync(null, null, null, 20, CancellationToken.None).ConfigureAwait(false));
 
         string routeCallback = buttons.Single(b => b.CallbackData.EndsWith(":route", StringComparison.Ordinal)).CallbackData;
@@ -275,7 +275,7 @@ public sealed class TelegramBotEndToEndEvaluationTests : IDisposable
         PatientProfile evaProfile = (await graph.VaultRepo.ListHouseholdPatientsAsync(userId, includeArchived: false, CancellationToken.None).ConfigureAwait(false))
             .Single(p => p.Relationship == PatientRelationship.Child);
         var evaClinicalScope = new SqlitePatientClinicalScope(
-            new PatientExecutionScope(userId, evaProfile.PatientId, PatientRelationship.Child, 7001L, 0, evaProfile.DateOfBirth, evaProfile.SexAtBirth, "en"), factory);
+            new PatientExecutionScope(userId, evaProfile.PatientId, PatientRelationship.Child, evaProfile.DateOfBirth, evaProfile.SexAtBirth, "en"), factory);
 
         Assert.Empty(await janClinicalScope.GetLabObservationsAsync(null, null, null, 20, CancellationToken.None).ConfigureAwait(false));
         Assert.Equal("6768-6", Assert.Single(await evaClinicalScope.GetLabObservationsAsync(null, null, null, 20, CancellationToken.None).ConfigureAwait(false)).LoincCode?.Value);
@@ -409,8 +409,8 @@ public sealed class TelegramBotEndToEndEvaluationTests : IDisposable
         using var graph = new DisposableHostGraph(keyManager, factory, _workspace.Clock);
         (Guid userId, Guid selfPatientId, _) = await ProvisionSingleChatHouseholdAsync(graph).ConfigureAwait(true);
 
-        await VerifyCraftedRouteOnUnknownDobMismatchRejectedAsync(graph, factory, userId, selfPatientId, 0, 0).ConfigureAwait(true);
-        await VerifyRouteRejectedAfterDependantDobDivergesAsync(graph, factory, userId, selfPatientId, 0, 0).ConfigureAwait(true);
+        await VerifyCraftedRouteOnUnknownDobMismatchRejectedAsync(graph, factory, userId, selfPatientId, 0).ConfigureAwait(true);
+        await VerifyRouteRejectedAfterDependantDobDivergesAsync(graph, factory, userId, selfPatientId, 0).ConfigureAwait(true);
     }
 
     private static ScriptedCopilotAgentTransport CreateClarificationRequestingAgentTransport(
@@ -551,8 +551,7 @@ public sealed class TelegramBotEndToEndEvaluationTests : IDisposable
         SqlCipherConnectionFactory factory,
         Guid userId,
         Guid selfPatientId,
-        int selfClinicalThreadId,
-        int evaClinicalThreadId)
+        int selfClinicalThreadId)
     {
         ReadOnlyMemory<byte> unmatchedDobPdf = SyntheticClinicalPdfGenerator.GeneratePdfBytes(new SyntheticClinicalPdfSpec(
             "cs-CZ", "Eva Nováková", new DateOnly(2015, 3, 10), "155310/0000", "Syntetická Laboratoř Brno",
@@ -576,7 +575,7 @@ public sealed class TelegramBotEndToEndEvaluationTests : IDisposable
             CallbackQueryId: "cb-crafted-route-1",
             CallbackData: $"qdoc:{token8}:route")).ConfigureAwait(false);
 
-        await AssertZeroPromotedObservationsAcrossHouseholdAsync(graph, factory, userId, selfPatientId, selfClinicalThreadId, evaClinicalThreadId).ConfigureAwait(false);
+        await AssertZeroPromotedObservationsAcrossHouseholdAsync(graph, factory, userId, selfPatientId).ConfigureAwait(false);
     }
 
     private async Task VerifyRouteRejectedAfterDependantDobDivergesAsync(
@@ -584,8 +583,7 @@ public sealed class TelegramBotEndToEndEvaluationTests : IDisposable
         SqlCipherConnectionFactory factory,
         Guid userId,
         Guid selfPatientId,
-        int selfClinicalThreadId,
-        int evaClinicalThreadId)
+        int selfClinicalThreadId)
     {
         ReadOnlyMemory<byte> evaDobPdf = SyntheticClinicalPdfGenerator.GeneratePdfBytes(new SyntheticClinicalPdfSpec(
             "cs-CZ", "Eva Nováková", new DateOnly(2019, 8, 20), "195820/0000", "Syntetická Dětská Laboratoř",
@@ -615,25 +613,23 @@ public sealed class TelegramBotEndToEndEvaluationTests : IDisposable
             CallbackQueryId: "cb-crafted-route-2",
             CallbackData: routeCallback)).ConfigureAwait(false);
 
-        await AssertZeroPromotedObservationsAcrossHouseholdAsync(graph, factory, userId, selfPatientId, selfClinicalThreadId, evaClinicalThreadId).ConfigureAwait(false);
+        await AssertZeroPromotedObservationsAcrossHouseholdAsync(graph, factory, userId, selfPatientId).ConfigureAwait(false);
     }
 
     private static async Task AssertZeroPromotedObservationsAcrossHouseholdAsync(
         DisposableHostGraph graph,
         SqlCipherConnectionFactory factory,
         Guid userId,
-        Guid selfPatientId,
-        int selfClinicalThreadId,
-        int evaClinicalThreadId)
+        Guid selfPatientId)
     {
         PatientProfile eva = (await graph.VaultRepo.ListHouseholdPatientsAsync(userId, includeArchived: false, CancellationToken.None).ConfigureAwait(false))
             .Single(static p => p.Relationship == PatientRelationship.Child);
 
         var janScope = new SqlitePatientClinicalScope(
-            new PatientExecutionScope(userId, selfPatientId, PatientRelationship.Self, 7001L, selfClinicalThreadId, new DateOnly(1984, 5, 12), SexAtBirth.Male, "en"),
+            new PatientExecutionScope(userId, selfPatientId, PatientRelationship.Self, new DateOnly(1984, 5, 12), SexAtBirth.Male, "en"),
             factory);
         var evaScope = new SqlitePatientClinicalScope(
-            new PatientExecutionScope(userId, eva.PatientId, PatientRelationship.Child, 7001L, evaClinicalThreadId, eva.DateOfBirth, eva.SexAtBirth, "en"),
+            new PatientExecutionScope(userId, eva.PatientId, PatientRelationship.Child, eva.DateOfBirth, eva.SexAtBirth, "en"),
             factory);
 
         Assert.Empty(await janScope.GetLabObservationsAsync(null, null, null, 20, CancellationToken.None).ConfigureAwait(false));
@@ -740,7 +736,7 @@ public sealed class TelegramBotEndToEndEvaluationTests : IDisposable
         TimeProvider timeProvider) =>
         new(async (req, ct) =>
         {
-            if (req.Role == AgentRoleKind.ClinicalConsultation
+            if (req.Role == AgentRoleKind.ClinicalDialogue
                 && req.ScrubbedUserPrompt.Contains("1985-04-12", StringComparison.Ordinal))
             {
                 _ = await ScriptedCopilotAgentTransport.InvokeAllowedToolAsync<object>(
@@ -755,6 +751,7 @@ public sealed class TelegramBotEndToEndEvaluationTests : IDisposable
                         ["chronicConditions"] = Array.Empty<string>(),
                     },
                     ct).ConfigureAwait(false);
+                return new ClinicalDialogueDecisionDto(false, "I've noted your penicillin allergy.", ["report:current"]);
             }
 
             return await ScriptedCopilotAgentTransport.DispatchDefaultRoleAsync(req, evidenceProvider, timeProvider, ct).ConfigureAwait(false);
@@ -898,7 +895,7 @@ public sealed class TelegramBotEndToEndEvaluationTests : IDisposable
 
         PatientProfile self = Assert.Single(await graph.VaultRepo.ListHouseholdPatientsAsync(userId, false, ct).ConfigureAwait(false));
         var scope = new SqlitePatientClinicalScope(
-            new PatientExecutionScope(userId, self.PatientId, PatientRelationship.Self, 7901L, clinicalThreadId, self.DateOfBirth, self.SexAtBirth, "uk", self.IsDemographicsConfirmed),
+            new PatientExecutionScope(userId, self.PatientId, PatientRelationship.Self, self.DateOfBirth, self.SexAtBirth, "uk", self.IsDemographicsConfirmed),
             factory);
         IReadOnlyList<ClinicalDocumentRecord> docs = await scope.GetClinicalDocumentsAsync(10, ct).ConfigureAwait(false);
         Assert.Contains(docs, static d => string.Equals(d.MimeType, "image/png", StringComparison.Ordinal) && string.Equals(d.LanguageTag, "uk-UA", StringComparison.Ordinal));
@@ -936,7 +933,7 @@ public sealed class TelegramBotEndToEndEvaluationTests : IDisposable
             graph, chatId, uploadInRootZero, decodeParmsBeforeFilter, uploadMessageId, narrativeConclusion).ConfigureAwait(false);
 
         await AssertPersistedHospitalPdfObservationsAndRedactedTextAsync(
-            graph, factory, userId, chatId, targetThreadId, runtimeBirthNumber, narrativeConclusion).ConfigureAwait(false);
+            graph, factory, userId, runtimeBirthNumber, narrativeConclusion).ConfigureAwait(false);
 
         await VerifyBloodResultsConsultationHydratesLabsAndNarrativeAsync(
             graph, chatId, targetThreadId, runtimeBirthNumber, narrativeConclusion).ConfigureAwait(false);
@@ -988,7 +985,8 @@ public sealed class TelegramBotEndToEndEvaluationTests : IDisposable
 
         SentBotTextRecord ingestionSummary = graph.Transport.SentTexts[^1];
         Assert.DoesNotContain("qdoc:", string.Join(",", ingestionSummary.InlineKeyboard?.SelectMany(static r => r).Select(static b => b.CallbackData) ?? []), StringComparison.Ordinal);
-        Assert.Contains("Normalized laboratory observations: 5", ingestionSummary.Text, StringComparison.Ordinal);
+        Assert.Contains("Lab results saved: 5", ingestionSummary.Text, StringComparison.Ordinal);
+        Assert.DoesNotContain("| Analyte |", ingestionSummary.Text, StringComparison.Ordinal);
         return (userId, targetThreadId, runtimeBirthNumber);
     }
 
@@ -1029,8 +1027,6 @@ public sealed class TelegramBotEndToEndEvaluationTests : IDisposable
         DisposableHostGraph graph,
         SqlCipherConnectionFactory factory,
         Guid userId,
-        long chatId,
-        int threadId,
         string runtimeBirthNumber,
         string expectedNarrative)
     {
@@ -1039,7 +1035,7 @@ public sealed class TelegramBotEndToEndEvaluationTests : IDisposable
         Assert.Equal(new DateOnly(1985, 4, 12), self.DateOfBirth);
 
         var scope = new SqlitePatientClinicalScope(
-            new PatientExecutionScope(userId, self.PatientId, PatientRelationship.Self, chatId, threadId, self.DateOfBirth, self.SexAtBirth, "en", isDemographicsConfirmed: true),
+            new PatientExecutionScope(userId, self.PatientId, PatientRelationship.Self, self.DateOfBirth, self.SexAtBirth, "en", isDemographicsConfirmed: true),
             factory);
 
         IReadOnlyList<LabObservationRecord> labs = await scope.GetLabObservationsAsync(null, null, null, 20, CancellationToken.None).ConfigureAwait(false);

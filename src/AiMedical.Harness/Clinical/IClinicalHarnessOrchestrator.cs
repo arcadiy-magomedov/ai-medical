@@ -10,7 +10,7 @@ namespace AiMedical.Harness.Clinical;
 /// selective Domain Specialists with automatic Pediatrics under age 18, Citation-Bound Synthesis, and Cross-Model <c>OnAgentStop</c>
 /// <see cref="ClinicalEntailmentGate"/>) strictly over a closure-pinned <see cref="IPatientClinicalScope"/>.
 /// </summary>
-public interface IClinicalHarnessOrchestrator
+public interface IClinicalHarnessOrchestrator : IClinicalConversationEngine
 {
     /// <summary>
     /// Executes a complete, PII-scrubbed, citation-verified clinical turn for the patient pinned in <paramref name="scope"/>.
@@ -145,24 +145,5 @@ public interface IClinicalHarnessOrchestrator
         IMiniAppIntakeBridge? miniAppIntakeBridge,
         PatientIntakeSubmissionRecord? resolvedIntakeSubmission = null,
         ClinicalTriagePlanDto? checkpointedTriagePlan = null,
-        CancellationToken ct = default);
-
-    /// <summary>
-    /// Inspects one or more metadata-stripped clinical photos or scanned document pages via <see cref="AgentModelSlot.PrimaryVision"/>,
-    /// classifying physical/dermatologic findings vs photographed lab/clinical documents and scrubbing civil PII.
-    /// </summary>
-    /// <param name="scope">Server-verified patient clinical scope.</param>
-    /// <param name="imageAttachments">Sanitized in-memory image buffers.</param>
-    /// <param name="userCaption">Optional user message/caption accompanying the upload.</param>
-    /// <param name="knownPatientNames">Optional household patient names for PII scrubbing.</param>
-    /// <param name="progressSink">Optional streaming progress sink.</param>
-    /// <param name="ct">Cancellation token.</param>
-    /// <returns>Sanitized <see cref="ClinicalVisionIntakeResultDto"/>.</returns>
-    Task<ClinicalVisionIntakeResultDto> AnalyzeUploadedImagesAsync(
-        IPatientClinicalScope scope,
-        IReadOnlyList<AgentImageAttachment> imageAttachments,
-        string? userCaption = null,
-        IReadOnlyCollection<string>? knownPatientNames = null,
-        ITurnProgressSink? progressSink = null,
         CancellationToken ct = default);
 }

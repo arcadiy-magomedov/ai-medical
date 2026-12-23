@@ -76,7 +76,7 @@ public interface IPatientClinicalScope
     /// <param name="toUtc">Optional inclusive upper specimen timestamp bound.</param>
     /// <param name="maxResults">Maximum observations to return (<c>&gt; 0</c>).</param>
     /// <param name="ct">Cancellation token.</param>
-    /// <returns>Chronologically ordered laboratory observations for the bound patient.</returns>
+    /// <returns>The most recent matching observations for the bound patient, in chronological order.</returns>
     Task<IReadOnlyList<LabObservationRecord>> GetLabObservationsAsync(
         LoincCode? loincFilter,
         DateTimeOffset? fromUtc,
@@ -161,6 +161,11 @@ public interface IPatientClinicalScope
     Task<IReadOnlyList<ClinicalDocumentRecord>> GetClinicalDocumentsAsync(
         int maxResults,
         CancellationToken ct);
+
+    /// <summary>Reads only verified document header names for the local pre-inference scrubber.</summary>
+    /// <param name="ct">Cancellation token.</param>
+    /// <returns>Distinct names for this patient, without loading document text.</returns>
+    Task<IReadOnlyList<string>> GetVerifiedDocumentNamesAsync(CancellationToken ct);
 
     /// <summary>
     /// Retrieves the active clinical <see cref="CopilotSessionBinding"/> for the bound patient, if one exists.

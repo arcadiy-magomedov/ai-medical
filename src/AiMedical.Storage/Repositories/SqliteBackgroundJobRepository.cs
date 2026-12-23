@@ -121,6 +121,37 @@ public sealed class SqliteBackgroundJobRepository : IBackgroundJobRepository
     }
 
     /// <inheritdoc />
+    public async Task<string?> GetPrecedingClinicalOutboxAsync(Guid userId, Guid jobId, CancellationToken ct)
+    {
+        string canonicalJobId = VaultKeyManager.ValidateAndFormatUuidV7(jobId, nameof(jobId));
+        SqliteConnection connection = await OpenMigratedVaultAsync(userId, ct).ConfigureAwait(false);
+        await using (connection.ConfigureAwait(false))
+        {
+            using SqliteCommand cmd = connection.CreateCommand();
+            // Insertion order disambiguates turns accepted in the same clock tick and excludes future turns on replay.
+            cmd.CommandText = """
+                SELECT previous.verified_response_outbox_json
+                FROM background_jobs AS active
+                JOIN background_jobs AS previous
+                  ON previous.rowid < active.rowid
+                 AND previous.patient_id = active.patient_id
+                 AND previous.telegram_chat_id = active.telegram_chat_id
+                 AND previous.message_thread_id = active.message_thread_id
+                 AND previous.initiating_telegram_user_id = active.initiating_telegram_user_id
+                 AND previous.topic_purpose = active.topic_purpose
+                 AND previous.job_kind = active.job_kind
+                WHERE active.job_id = $job AND active.job_kind = 'clinical_consultation'
+                  AND previous.job_status = 'completed' AND previous.delivered_message_id IS NOT NULL
+                  AND previous.verified_response_outbox_json IS NOT NULL
+                  AND previous.completed_at_utc <= active.created_at_utc
+                ORDER BY previous.rowid DESC LIMIT 1;
+                """;
+            cmd.Parameters.AddWithValue("$job", canonicalJobId);
+            return await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false) as string;
+        }
+    }
+
+    /// <inheritdoc />
     public async Task<BackgroundJobRecord?> TryClaimJobAsync(
         Guid userId,
         Guid jobId,
@@ -336,12 +367,31 @@ public sealed class SqliteBackgroundJobRepository : IBackgroundJobRepository
     }
 
     /// <inheritdoc />
+    public Task<bool> TryMarkCompletedAsync(
+        Guid userId,
+        Guid jobId,
+        long expectedLeaseGeneration,
+        int? deliveredMessageId,
+        DateTimeOffset completedAtUtc,
+        CancellationToken ct) =>
+        TryMarkCompletedAsync(userId, jobId, expectedLeaseGeneration, deliveredMessageId, completedAtUtc, reviewJobId: null, ct);
+
+    /// <summary>Atomically completes a delivery and optionally requests a private, read-only follow-up review.</summary>
+    /// <param name="userId">Owning vault.</param>
+    /// <param name="jobId">Source job.</param>
+    /// <param name="expectedLeaseGeneration">Active fencing token.</param>
+    /// <param name="deliveredMessageId">Delivered Telegram message.</param>
+    /// <param name="completedAtUtc">Delivery timestamp.</param>
+    /// <param name="reviewJobId">Optional private review referenced by the verified outbox.</param>
+    /// <param name="ct">Cancellation token.</param>
+    /// <returns>False if the lease is no longer current.</returns>
     public async Task<bool> TryMarkCompletedAsync(
         Guid userId,
         Guid jobId,
         long expectedLeaseGeneration,
         int? deliveredMessageId,
         DateTimeOffset completedAtUtc,
+        Guid? reviewJobId,
         CancellationToken ct)
     {
         string canonicalJobId = VaultKeyManager.ValidateAndFormatUuidV7(jobId, nameof(jobId));
@@ -350,8 +400,12 @@ public sealed class SqliteBackgroundJobRepository : IBackgroundJobRepository
         SqliteConnection connection = await OpenMigratedVaultAsync(userId, ct).ConfigureAwait(false);
         await using (connection.ConfigureAwait(false))
         {
-            using SqliteCommand cmd = connection.CreateCommand();
-            cmd.CommandText = """
+            var tx = (SqliteTransaction)await connection.BeginTransactionAsync(ct).ConfigureAwait(false);
+            await using (tx.ConfigureAwait(false))
+            {
+                using SqliteCommand cmd = connection.CreateCommand();
+                cmd.Transaction = tx;
+                cmd.CommandText = """
                 UPDATE background_jobs
                 SET job_status = 'completed',
                     current_stage = 'completed',
@@ -363,11 +417,52 @@ public sealed class SqliteBackgroundJobRepository : IBackgroundJobRepository
                   AND lease_generation = $gen
                   AND job_status IN ('ready_to_deliver', 'running');
                 """;
-            cmd.Parameters.AddWithValue("$msg_id", SqliteValueCodec.FormatNullableObject(deliveredMessageId));
-            cmd.Parameters.AddWithValue("$now", nowIso);
-            cmd.Parameters.AddWithValue("$job_id", canonicalJobId);
-            cmd.Parameters.AddWithValue("$gen", expectedLeaseGeneration);
-            return await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false) == 1;
+                cmd.Parameters.AddWithValue("$msg_id", SqliteValueCodec.FormatNullableObject(deliveredMessageId));
+                cmd.Parameters.AddWithValue("$now", nowIso);
+                cmd.Parameters.AddWithValue("$job_id", canonicalJobId);
+                cmd.Parameters.AddWithValue("$gen", expectedLeaseGeneration);
+                if (await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false) != 1)
+                {
+                    return false;
+                }
+
+                if (reviewJobId is Guid reviewId)
+                {
+                    await InsertReviewJobAsync(connection, tx, canonicalJobId, reviewId, nowIso, ct).ConfigureAwait(false);
+                }
+
+                await tx.CommitAsync(ct).ConfigureAwait(false);
+                return true;
+            }
+        }
+    }
+
+    private static async Task InsertReviewJobAsync(
+        SqliteConnection connection, SqliteTransaction tx, string sourceJobId, Guid reviewId, string nowIso, CancellationToken ct)
+    {
+        using SqliteCommand cmd = connection.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = """
+            INSERT INTO background_jobs (
+                job_id, patient_id, source_update_id, initiating_telegram_user_id,
+                telegram_chat_id, message_thread_id, route_id, topic_purpose, dedicated_bot_user_id,
+                auth_allowlist_revision, vault_mutation_seq_at_start, job_kind, job_status,
+                current_stage, input_envelope_json, created_at_utc, updated_at_utc)
+            SELECT $review, j.patient_id, $synthetic, j.initiating_telegram_user_id,
+                   j.telegram_chat_id, j.message_thread_id, j.route_id, j.topic_purpose, j.dedicated_bot_user_id,
+                   j.auth_allowlist_revision, p.vault_mutation_seq, 'steward_rebuild', 'queued',
+                   'prepare_plan', json_object('SourceJobId', j.job_id), $now, $now
+            FROM background_jobs j JOIN patients p ON p.patient_id = j.patient_id
+            WHERE j.job_id = $source AND j.job_kind = 'clinical_consultation'
+              AND j.delivered_message_id IS NOT NULL AND j.verified_response_outbox_json IS NOT NULL;
+            """;
+        cmd.Parameters.AddWithValue("$review", VaultKeyManager.ValidateAndFormatUuidV7(reviewId, nameof(reviewId)));
+        cmd.Parameters.AddWithValue("$synthetic", BitConverter.ToInt64(reviewId.ToByteArray(), 8) | long.MinValue);
+        cmd.Parameters.AddWithValue("$source", sourceJobId);
+        cmd.Parameters.AddWithValue("$now", nowIso);
+        if (await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false) != 1)
+        {
+            throw new InvalidOperationException("Cannot schedule a private review without a delivered clinical reply.");
         }
     }
 
@@ -585,6 +680,7 @@ public sealed class SqliteBackgroundJobRepository : IBackgroundJobRepository
 
             WHERE patient_id = $patient_id
               AND job_kind = 'steward_rebuild'
+              AND current_stage = 'queued'
               AND job_status = 'queued'
             ORDER BY created_at_utc DESC
             LIMIT 1;

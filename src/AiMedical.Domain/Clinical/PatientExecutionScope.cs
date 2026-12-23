@@ -1,22 +1,18 @@
-using AiMedical.Domain.ControlPlane;
 using AiMedical.Domain.Primitives;
 
 namespace AiMedical.Domain.Clinical;
 
 /// <summary>
-/// Immutable server-resolved clinical tenant and patient execution scope bound exclusively inside <c>AiMedical.Bot.Host</c>
-/// for <c>topic_purpose = 'clinical'</c> threads (dedicated Generalist Forum Topic <c>&gt; 0</c> or legacy <c>0</c> for <c>Self</c>; <c>&gt; 0</c> for dependants).
+/// Immutable clinical identity established by an authenticated host. Transport routing stays in the host.
 /// </summary>
 public sealed record PatientExecutionScope
 {
     /// <summary>
-    /// Initializes a new instance of the <see cref="PatientExecutionScope"/> record and validates clinical thread-isolation invariants.
+    /// Creates a clinical scope for an authorized patient without requiring a messaging account.
     /// </summary>
-    /// <param name="userId">Verified tenant UUIDv7 identifier from <c>control.db.telegram_bindings</c>.</param>
-    /// <param name="patientId">Verified patient UUIDv7 identifier from <c>control.db.topic_patient_routes</c>.</param>
-    /// <param name="relationship">Patient's household relationship (<c>Self</c> uses a dedicated Generalist topic <c>&gt; 0</c> or legacy <c>0</c>; dependants require <c>&gt; 0</c>).</param>
-    /// <param name="telegramChatId">Allowlisted positive private Telegram chat ID.</param>
-    /// <param name="messageThreadId">Normalized Telegram message thread ID.</param>
+    /// <param name="userId">Verified tenant identifier.</param>
+    /// <param name="patientId">Verified patient identifier.</param>
+    /// <param name="relationship">Patient's household relationship.</param>
     /// <param name="dateOfBirth">Patient's verified (or temporary placeholder) calendar date of birth.</param>
     /// <param name="sexAtBirth">Patient's biological sex recorded at birth.</param>
     /// <param name="detectedTurnLanguage">Per-turn BCP-47 user language tag for ADR-005 same-language mirroring.</param>
@@ -25,8 +21,6 @@ public sealed record PatientExecutionScope
         Guid userId,
         Guid patientId,
         PatientRelationship relationship,
-        long telegramChatId,
-        int messageThreadId,
         DateOnly dateOfBirth,
         SexAtBirth sexAtBirth,
         string detectedTurnLanguage,
@@ -42,16 +36,11 @@ public sealed record PatientExecutionScope
             throw new ArgumentException("PatientId must not be empty.", nameof(patientId));
         }
 
-        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(telegramChatId, 0);
         ArgumentException.ThrowIfNullOrWhiteSpace(detectedTurnLanguage);
-        TopicPatientRouteRecord.ValidateThreadAssignment(messageThreadId, TopicPurpose.Clinical, relationship);
 
         UserId = userId;
         PatientId = patientId;
         Relationship = relationship;
-        TelegramChatId = telegramChatId;
-        MessageThreadId = messageThreadId;
-        TopicPurpose = TopicPurpose.Clinical;
         DateOfBirth = dateOfBirth;
         SexAtBirth = sexAtBirth;
         DetectedTurnLanguage = detectedTurnLanguage.Trim();
@@ -72,21 +61,6 @@ public sealed record PatientExecutionScope
     /// Gets the patient's household relationship.
     /// </summary>
     public PatientRelationship Relationship { get; }
-
-    /// <summary>
-    /// Gets the allowlisted positive private Telegram chat ID.
-    /// </summary>
-    public long TelegramChatId { get; }
-
-    /// <summary>
-    /// Gets the normalized Telegram message thread ID (<c>&gt; 0</c> for dedicated Forum Topics; <c>0</c> for legacy <c>Self</c> routes).
-    /// </summary>
-    public int MessageThreadId { get; }
-
-    /// <summary>
-    /// Gets the fixed capability purpose (<see cref="TopicPurpose.Clinical"/>).
-    /// </summary>
-    public TopicPurpose TopicPurpose { get; }
 
     /// <summary>
     /// Gets the patient's verified calendar date of birth.

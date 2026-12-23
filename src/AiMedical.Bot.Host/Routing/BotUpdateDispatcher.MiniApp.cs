@@ -189,7 +189,7 @@ internal sealed partial class BotUpdateDispatcher
         Guid userId,
         PatientProfile patient,
         BackgroundJobRecord claimedJob,
-        ClinicalTurnResultDto turnResult,
+        ClinicalConversationResponse turnResult,
         IntakeFormRequestDto pendingIntake,
         SpecialistPersonaKind persona,
         string locale,
@@ -236,7 +236,7 @@ internal sealed partial class BotUpdateDispatcher
             return false;
         }
 
-        string cardMarkdown = RichMessageFormatter.FormatClinicalTurnMarkdown(patient, age, turnResult, locale);
+        string cardMarkdown = RichMessageFormatter.FormatClinicalTurnMarkdown(patient, age, turnResult.Reply);
         await draft.StreamVerifiedPreviewAsync(cardMarkdown, ct).ConfigureAwait(false);
 
         int msgId = await ActiveTransport.SendRichMessageAsync(

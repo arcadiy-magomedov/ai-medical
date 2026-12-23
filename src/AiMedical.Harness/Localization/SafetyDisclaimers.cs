@@ -15,7 +15,7 @@ public static class SafetyDisclaimers
     /// Mandatory ADR-012 zero-emoji professional plain-text instruction appended to every LLM role's <c>SystemInstructions</c>.
     /// </summary>
     public const string ProfessionalPlainTextToneRule =
-        "TONE RULE: Communicate like a calm, experienced physician in clear, professional plain text. NEVER use emojis, emoticons, or decorative symbols anywhere in your output.";
+        "TONE RULE: Be warm, calm and direct. Use everyday words and speak to the person, not about a case. NEVER use emojis, emoticons, or decorative symbols anywhere in your output.";
 
     private const string DefaultPediatricBadge = "[Pediatric (<18y)]";
 

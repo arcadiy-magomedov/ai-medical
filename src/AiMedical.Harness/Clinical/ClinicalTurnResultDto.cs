@@ -22,4 +22,44 @@ public sealed record ClinicalTurnResultDto(
     bool UsedDeterministicSafeFallback,
     int VerifierRevisionAttempts,
     IntakeFormRequestDto? PendingIntakeForm = null,
-    ClinicalTriagePlanDto? CheckpointedTriagePlan = null);
+    ClinicalTriagePlanDto? CheckpointedTriagePlan = null)
+{
+    /// <summary>Private working memory to commit with the verified reply, never sent to the client.</summary>
+    public ClinicalConversationState? Conversation { get; init; }
+
+    /// <summary>Whether the user explicitly requested the complete clinical breakdown.</summary>
+    public bool IncludeDetails { get; init; }
+
+    /// <summary>Whether to prepare a private plan after delivering a verified clarifying question.</summary>
+    public bool PrepareReview { get; init; }
+
+    /// <summary>Authoritative sources cited in an explicit research reply, resolved from retrieved chunks rather than generated URLs.</summary>
+    public IReadOnlyList<EvidenceChunk> ResearchSources { get; init; } = [];
+
+    /// <summary>Projects a brief answer without clipping sentences or hiding safety-critical guidance.</summary>
+    public IEnumerable<ClinicalClaimDto> VisibleClaims()
+    {
+        if (IncludeDetails || Advice.EmergencyEscalationTriggered)
+        {
+            return Advice.Claims;
+        }
+
+        ClinicalClaimDto? lead = Advice.Claims.FirstOrDefault(static c => c.Section == ClinicalAdviceSection.Summary)
+            ?? (Advice.Claims.Count > 0 ? Advice.Claims[0] : null);
+        if (lead is null)
+        {
+            return [];
+        }
+
+        ClinicalClaimDto? nextStep = Advice.Claims.FirstOrDefault(static c => c.Section == ClinicalAdviceSection.ActionPlan);
+        return Advice.Claims.Where(c => c == nextStep || c.Kind is ClinicalClaimKind.InterferenceOrSafety or ClinicalClaimKind.PediatricNote)
+            .Prepend(lead)
+            .DistinctBy(static c => c.Statement, StringComparer.OrdinalIgnoreCase);
+    }
+
+    /// <summary>Asks one question at a time in chat. Do not repeat a question already in the answer.</summary>
+    public IEnumerable<string> VisibleQuestions() =>
+        Advice.ClarifyingQuestions
+            .Where(q => !VisibleClaims().Any(c => c.Statement.Contains(q, StringComparison.OrdinalIgnoreCase)))
+            .Take(IncludeDetails ? int.MaxValue : 1);
+}

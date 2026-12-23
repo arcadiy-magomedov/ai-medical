@@ -90,6 +90,42 @@ public sealed partial class SotaV2EndToEndAndCalibrationTests : IDisposable
     }
 
     [Fact]
+    public async Task ClinicalHistory_UsesOnlyPreviousDeliveredOutboxesInTheSameChatCompartment_Async()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        (Guid userId, _, PatientProfile patient, SqlCipherConnectionFactory factory, SqliteControlPlaneRepository controlRepo) =
+            await ProvisionSinglePatientVaultAsync(ct).ConfigureAwait(true);
+        var repo = new SqliteBackgroundJobRepository(factory, controlRepo, _workspace.Clock);
+        DateTimeOffset now = _workspace.Clock.GetUtcNow();
+
+        async Task<Guid> StageAsync(long updateId, int threadId, bool delivered)
+        {
+            Guid id = UuidV7.NewUuidV7(now);
+            _ = await repo.EnqueueOrGetJobAsync(userId,
+                new EnqueueBackgroundJobRequest(id, patient.PatientId, updateId, 42L, 42L, threadId, null, TopicPurpose.Clinical,
+                    null, 1L, BackgroundJobKind.ClinicalConsultation, "{}", now), ct).ConfigureAwait(false);
+            BackgroundJobRecord? job = await repo.TryClaimJobAsync(userId, id, "test", TimeSpan.FromMinutes(1), now, ct).ConfigureAwait(false);
+            Assert.NotNull(job);
+            Assert.True(await repo.TryStageReadyToDeliverAsync(userId, id, job.LeaseGeneration,
+                $"{{\"turn\":{updateId}}}", now, ct).ConfigureAwait(false));
+            if (delivered)
+            {
+                Assert.True(await repo.TryMarkCompletedAsync(userId, id, job.LeaseGeneration, 123, now, ct).ConfigureAwait(false));
+            }
+
+            return id;
+        }
+
+        Guid first = await StageAsync(1, 0, true).ConfigureAwait(true);
+        _ = await StageAsync(2, 0, false).ConfigureAwait(true);
+        _ = await StageAsync(3, 101, true).ConfigureAwait(true);
+        Guid replay = await StageAsync(4, 0, false).ConfigureAwait(true);
+        _ = await StageAsync(5, 0, true).ConfigureAwait(true);
+        Assert.Null(await repo.GetPrecedingClinicalOutboxAsync(userId, first, ct).ConfigureAwait(true));
+        Assert.Equal("{\"turn\":1}", await repo.GetPrecedingClinicalOutboxAsync(userId, replay, ct).ConfigureAwait(true));
+    }
+
+    [Fact]
     [Trait("Tier", "Unit")]
     public async Task TerminologyBundle_AndCliVocabularyVerify_ValidateAllOfflineAssetsAndSeriesUnification_Async()
     {
@@ -161,7 +197,7 @@ public sealed partial class SotaV2EndToEndAndCalibrationTests : IDisposable
                 [], SexAtBirth.Male, new DateOnly(2018, 5, 10), null, [], [], false, now, now, IsDemographicsConfirmed: true),
             ct).ConfigureAwait(true);
 
-        PatientExecutionScope exec1 = new(userId, p1.PatientId, PatientRelationship.Self, 100L, 0, p1.DateOfBirth, p1.SexAtBirth, "en", true);
+        PatientExecutionScope exec1 = new(userId, p1.PatientId, PatientRelationship.Self, p1.DateOfBirth, p1.SexAtBirth, "en", true);
         SqlitePatientClinicalScope scope1 = new(exec1, factory, _workspace.Clock);
         StandardizationEngine engine = new(TerminologyBundle.Default);
         DateOnly d = new(2026, 11, 1);
@@ -186,7 +222,7 @@ public sealed partial class SotaV2EndToEndAndCalibrationTests : IDisposable
         Assert.Equal(rev2Id, active[0].ObservationId);
         Assert.Equal(2, active[0].RevisionSeq);
 
-        PatientExecutionScope exec2 = new(userId, p2.PatientId, PatientRelationship.Child, 100L, 2, p2.DateOfBirth, p2.SexAtBirth, "en", true);
+        PatientExecutionScope exec2 = new(userId, p2.PatientId, PatientRelationship.Child, p2.DateOfBirth, p2.SexAtBirth, "en", true);
         SqlitePatientClinicalScope scope2 = new(exec2, factory, _workspace.Clock);
         await Assert.ThrowsAsync<InvalidOperationException>(() =>
             scope2.AppendTimelineEventsAsync(
@@ -200,7 +236,7 @@ public sealed partial class SotaV2EndToEndAndCalibrationTests : IDisposable
         CancellationToken ct = TestContext.Current.CancellationToken;
         (Guid userId, _, PatientProfile patient, SqlCipherConnectionFactory factory, _) =
             await ProvisionSinglePatientVaultAsync(ct).ConfigureAwait(true);
-        PatientExecutionScope exec = new(userId, patient.PatientId, PatientRelationship.Self, 100L, 0, patient.DateOfBirth, patient.SexAtBirth, "en", true);
+        PatientExecutionScope exec = new(userId, patient.PatientId, PatientRelationship.Self, patient.DateOfBirth, patient.SexAtBirth, "en", true);
         SqlitePatientClinicalScope scope = new(exec, factory, _workspace.Clock);
         StandardizationEngine engine = new(TerminologyBundle.Default);
         StandardizedReadingResult standardized = engine.Standardize(new StandardizationDraftInput(
