@@ -401,7 +401,7 @@ public static partial class ClinicalScopedToolFactory
                 decimal? resolvedEgfr = egfrMlMinPer173M2 ?? SpecialtyClinicalDossierBuilder.ResolveLatestEgfr(profile, ResolveCurrentAge(ctx), labs, ctx.Ledger.AnthropometricsById.Values.ToList());
 
                 CalculationOutcome<DrugNutrientEvaluationResult> outcome = NutritionCalculators.EvaluateDrugNutrientInteractions(
-                    new DrugNutrientEvaluationInput(meds, plans, additionalMedicationNames, resolvedK, resolvedEgfr));
+                    new DrugNutrientEvaluationInput(meds, plans, additionalMedicationNames, resolvedK, resolvedEgfr, nowUtc));
                 ctx.Ledger.RecordCalculation(
                     outcome.CalculationProvenanceId,
                     string.Create(CultureInfo.InvariantCulture, $"DrugNutrientInteractions(Alerts={outcome.Value?.Interactions.Count ?? 0}, HighRisk={outcome.Value?.HasHighRiskInteraction})"));

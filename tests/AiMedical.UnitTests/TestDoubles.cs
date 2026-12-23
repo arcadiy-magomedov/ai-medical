@@ -385,6 +385,10 @@ internal static class TestDoubles
 
         public Action<SentBotDraftRecord>? OnDraftSent { get; set; }
 
+        public Func<CancellationToken, Task>? WaitForProgressAsync { get; set; }
+
+        public Func<string, CancellationToken, Task>? BeforeDownloadAsync { get; set; }
+
         public IReadOnlyList<SentBotTextRecord> SentTexts => _sentTexts.ToArray();
 
         public IReadOnlyList<SentBotTextRecord> SentRichMessages => _sentRichMessages.ToArray();
@@ -590,7 +594,7 @@ internal static class TestDoubles
             var draft = new SentBotDraftRecord(chatId, draftId, messageThreadId, text, IsRich: false, canStop);
             _sentDrafts.Enqueue(draft);
             OnDraftSent?.Invoke(draft);
-            return Task.CompletedTask;
+            return WaitForProgressAsync?.Invoke(ct) ?? Task.CompletedTask;
         }
 
         public Task SendRichMessageDraftAsync(
@@ -606,7 +610,7 @@ internal static class TestDoubles
             var draft = new SentBotDraftRecord(chatId, draftId, messageThreadId, richMarkdown, IsRich: true, canStop);
             _sentDrafts.Enqueue(draft);
             OnDraftSent?.Invoke(draft);
-            return Task.CompletedTask;
+            return WaitForProgressAsync?.Invoke(ct) ?? Task.CompletedTask;
         }
 
         public Task SetMyCommandsAsync(
@@ -661,10 +665,15 @@ internal static class TestDoubles
             return Task.FromResult(msgId);
         }
 
-        public Task<byte[]> DownloadFileToMemoryAsync(string fileId, int maxBytes, CancellationToken ct = default)
+        public async Task<byte[]> DownloadFileToMemoryAsync(string fileId, int maxBytes, CancellationToken ct = default)
         {
             ct.ThrowIfCancellationRequested();
             _downloadedFileIds.Enqueue(fileId);
+            if (BeforeDownloadAsync is { } wait)
+            {
+                await wait(fileId, ct).ConfigureAwait(false);
+            }
+
             if (!_filesById.TryGetValue(fileId, out byte[]? payload))
             {
                 throw new FileNotFoundException($"No synthetic test payload registered for file_id '{fileId}'.");
@@ -675,7 +684,7 @@ internal static class TestDoubles
                 throw new InvalidOperationException("Synthetic payload exceeds maxBytes.");
             }
 
-            return Task.FromResult(payload.ToArray());
+            return payload.ToArray();
         }
 
         public Task DeleteMessageIfPossibleAsync(long chatId, int messageId, CancellationToken ct = default)
@@ -696,7 +705,7 @@ internal static class TestDoubles
         {
             ct.ThrowIfCancellationRequested();
             _sentChatActions.Enqueue((chatId, messageThreadId));
-            return Task.CompletedTask;
+            return WaitForProgressAsync?.Invoke(ct) ?? Task.CompletedTask;
         }
     }
 

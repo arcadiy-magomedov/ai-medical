@@ -151,6 +151,7 @@ internal static class CliWireContracts
         [property: JsonPropertyName("telegramUpdatesTotal")] int TelegramUpdatesTotal,
         [property: JsonPropertyName("turnGateWaitMs")] LatencyPercentilesDto TurnGateWaitMs,
         [property: JsonPropertyName("turnLatencyMs")] LatencyPercentilesDto TurnLatencyMs,
+        [property: JsonPropertyName("firstReplyMsByRoute")] IReadOnlyDictionary<string, LatencyPercentilesDto> FirstReplyMsByRoute,
         [property: JsonPropertyName("ingestionLatencyMs")] LatencyPercentilesDto IngestionLatencyMs,
         [property: JsonPropertyName("llmStageLatencyMs")] LatencyPercentilesDto LlmStageLatencyMs,
         [property: JsonPropertyName("llmStages")] IReadOnlyList<LlmStageTelemetryItemDto> LlmStages,

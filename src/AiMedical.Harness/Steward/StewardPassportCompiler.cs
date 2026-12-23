@@ -128,8 +128,8 @@ public static class StewardPassportCompiler
         foreach (MedicationPlanRecord m in medications.Take(20))
         {
             string drug = scrubber.Scrub(m.DisplayName, knownNames);
-            DateOnly eventDate = string.Equals(m.LifecycleStatus, "stopped", StringComparison.Ordinal) && m.EndedDate is DateOnly ed ? ed : m.StartedDate;
-            string polarity = string.Equals(m.LifecycleStatus, "active", StringComparison.Ordinal) ? "present" : "resolved";
+            DateOnly eventDate = m.LifecycleStatus is "stopped" or "washout" && m.EndedDate is DateOnly ed ? ed : m.StartedDate;
+            string polarity = m.LifecycleStatus switch { "active" => "present", "scheduled" => "scheduled", _ => "resolved" };
             string dose = string.IsNullOrEmpty(m.DoseAmountText) ? string.Empty : $" {m.DoseAmountText} {m.DoseUnitUcum}".TrimEnd();
             sink.Add(new StewardFactTupleDto(
                 SourceRid: $"med:{m.PlanId:D}",
@@ -230,6 +230,13 @@ public static class StewardPassportCompiler
             {
                 alerts.Add($"{m.DisplayName}: active assay interference ({string.Join(',', m.LabInterferenceTags)})");
             }
+            else if (m.Period is { WashoutUntilUtc: { } clearAtUtc })
+            {
+                if (m.LifecycleStatus is "washout")
+                {
+                    alerts.Add($"{m.DisplayName}: post-stop washout until {clearAtUtc:yyyy-MM-dd HH:mm}Z");
+                }
+            }
             else if (m.EndedDate is DateOnly ended)
             {
                 DateTimeOffset endUtc = new(ended.ToDateTime(TimeOnly.MaxValue), TimeSpan.Zero);
@@ -253,7 +260,14 @@ public static class StewardPassportCompiler
 
         foreach (MedicationPlanRecord m in medications)
         {
-            if (m.EndedDate is DateOnly ended && m.WashoutWindowHours > 0m)
+            if (m.Period is { } period)
+            {
+                if (period.At(nowUtc).NextChangeUtc is { } change && change < earliest)
+                {
+                    earliest = change;
+                }
+            }
+            else if (m.EndedDate is DateOnly ended && m.WashoutWindowHours > 0m)
             {
                 DateTimeOffset washoutEnd = new DateTimeOffset(ended.ToDateTime(TimeOnly.MaxValue), TimeSpan.Zero)
                     .AddHours((double)m.WashoutWindowHours);

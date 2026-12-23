@@ -15,4 +15,11 @@ public sealed record ClinicalConversationState(
     ClinicalMode Mode,
     IReadOnlyList<ClinicalExchange> RecentTurns,
     IReadOnlyList<PatientReport> PatientReports,
-    ClinicalManagementPlan? Plan);
+    ClinicalManagementPlan? Plan)
+{
+    /// <summary>Alerts from the last delivered turn, never treated as resolved just because time passed.</summary>
+    public IReadOnlyList<Guid> OpenCriticalLabIds { get; init; } = [];
+
+    /// <summary>Opaque identifier for this concern, independent of the transport or patient identifier.</summary>
+    public Guid ConcernId { get; init; }
+}

@@ -162,6 +162,12 @@ public interface IPatientClinicalScope
         int maxResults,
         CancellationToken ct);
 
+    /// <summary>Loads only the requested verified documents belonging to this patient, independent of exam date.</summary>
+    /// <param name="documentIds">Server-selected document identifiers.</param>
+    /// <param name="ct">Cancellation token.</param>
+    /// <returns>Matching verified documents.</returns>
+    Task<IReadOnlyList<ClinicalDocumentRecord>> GetClinicalDocumentsByIdAsync(IReadOnlyCollection<Guid> documentIds, CancellationToken ct);
+
     /// <summary>Reads only verified document header names for the local pre-inference scrubber.</summary>
     /// <param name="ct">Cancellation token.</param>
     /// <returns>Distinct names for this patient, without loading document text.</returns>
@@ -237,7 +243,7 @@ public interface IPatientClinicalScope
     /// <summary>
     /// Queries active unified series observations from <c>v_active_observations</c> for the bound patient (<c>SPEC-09</c> &amp; <c>SPEC-11</c>).
     /// </summary>
-    /// <param name="seriesFilter">Optional exact <c>series_id</c> list.</param>
+    /// <param name="seriesFilter">Optional exact series IDs, codes or <c>obs:uuid</c> references to the same series.</param>
     /// <param name="startDate">Optional inclusive start local date.</param>
     /// <param name="endDate">Optional inclusive end local date.</param>
     /// <param name="maxResults">Maximum rows to return.</param>

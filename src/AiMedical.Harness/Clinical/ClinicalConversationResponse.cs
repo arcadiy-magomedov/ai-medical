@@ -1,4 +1,5 @@
 using System.Text.Json.Serialization;
+using AiMedical.Domain.Observability;
 using AiMedical.Domain.Ui;
 
 namespace AiMedical.Harness.Clinical;
@@ -14,4 +15,9 @@ public sealed record ClinicalConversationResponse(
     [property: JsonIgnore] ClinicalConversationState? Conversation,
     [property: JsonIgnore] bool PrepareReview = false,
     [property: JsonIgnore] IntakeFormRequestDto? PendingIntakeForm = null,
-    [property: JsonIgnore] ClinicalTriagePlanDto? CheckpointedTriagePlan = null);
+    [property: JsonIgnore] ClinicalTriagePlanDto? CheckpointedTriagePlan = null)
+{
+    /// <summary>Non-identifying classification for host-side delivery latency.</summary>
+    [JsonIgnore]
+    public ClinicalReplyRoute Route { get; init; }
+}

@@ -19,7 +19,7 @@ internal sealed partial class ClinicalDialogueContext
     private const int MaxTurns = 4;
     private const int MaxReports = 8;
     private static readonly JsonSerializerOptions _historyOptions = new() { Encoder = JavaScriptEncoder.Create(UnicodeRanges.All) };
-    private readonly ClinicalConversationState _prior;
+    private ClinicalConversationState _prior;
     private readonly DateTimeOffset _now;
     private readonly string _message;
     private readonly LlmPromptPiiScrubber _scrubber;
@@ -42,7 +42,13 @@ internal sealed partial class ClinicalDialogueContext
         _birthDate = profile.DateOfBirth;
         _message = message;
         _prior = prior?.Mode == mode ? prior : new ClinicalConversationState(ctx.Scope.ExecutionScope.UserId, profile.PatientId, mode, [], [], null);
-        if (_prior.Plan is { } plan && (plan.SourceRevision != ctx.StewardPassport?.SourceRevision || now >= plan.ValidUntilUtc))
+        if (_prior.ConcernId == Guid.Empty)
+        {
+            StartConcern();
+        }
+
+        if (_prior.Plan is { } plan && (plan.ConcernId != _prior.ConcernId
+            || plan.SourceRevision != ctx.StewardPassport?.SourceRevision || now >= plan.ValidUntilUtc))
         {
             _prior = _prior with { Plan = null };
         }
@@ -57,16 +63,18 @@ internal sealed partial class ClinicalDialogueContext
 
     internal bool RequestsResearch { get; }
 
+    internal void StartConcern() => _prior = _prior with { ConcernId = UuidV7.NewUuidV7(_now), Plan = null };
+
     internal bool HasReport(string id) => _reports.ContainsKey(id);
 
     internal bool IsSupportedReport(string statement, IReadOnlyList<string> sources)
     {
-        if (!sources.All(HasReport))
+        if (!sources.All(id => HasReport(id.Trim())))
         {
             return true;
         }
 
-        HashSet<string> reportedNumbers = sources.SelectMany(id => NumbersIn(_reports[id])).ToHashSet(StringComparer.Ordinal);
+        HashSet<string> reportedNumbers = sources.SelectMany(id => NumbersIn(_reports[id.Trim()])).ToHashSet(StringComparer.Ordinal);
         return NumbersIn(statement).All(reportedNumbers.Contains);
     }
 
@@ -140,9 +148,16 @@ internal sealed partial class ClinicalDialogueContext
         IEnumerable<ClinicalExchange> turns = sameMode ? _prior.RecentTurns : [];
         IEnumerable<PatientReport> reports = sameMode ? _prior.PatientReports : [];
         ClinicalManagementPlan? plan = sameMode ? _prior.Plan : null;
+        Guid concernId = sameMode ? _prior.ConcernId : UuidV7.NewUuidV7(_now);
         if (result.UsedDeterministicSafeFallback || result.PendingIntakeForm is not null || result.Advice.EmergencyEscalationTriggered)
         {
-            return result with { Conversation = new ClinicalConversationState(_prior.UserId, _prior.PatientId, mode, [.. turns], [.. reports], null) };
+            return result with
+            {
+                Conversation = new ClinicalConversationState(_prior.UserId, _prior.PatientId, mode, [.. turns], [.. reports], null)
+                {
+                    OpenCriticalLabIds = result.RedFlags.TriggeringObservationIds,
+                },
+            };
         }
 
         string message = Clean(_message, activeProfile.DateOfBirth);
@@ -161,7 +176,10 @@ internal sealed partial class ClinicalDialogueContext
                 .Select(c => c with { Statement = Clean(c.Statement, activeProfile.DateOfBirth), Citations = null })
                 .ToArray();
             string[] questions = [.. result.Advice.ClarifyingQuestions.Take(3).Select(q => Clean(q, activeProfile.DateOfBirth))];
-            plan = new ClinicalManagementPlan(_now, reviewedPassport.SourceRevision, reviewedPassport.ValidUntilUtc, items, questions);
+            plan = new ClinicalManagementPlan(_now, reviewedPassport.SourceRevision, reviewedPassport.ValidUntilUtc, items, questions)
+            {
+                ConcernId = concernId,
+            };
         }
 
         string reply = ClinicalReply.FromTurn(result).Text;
@@ -169,7 +187,8 @@ internal sealed partial class ClinicalDialogueContext
         return result with
         {
             Conversation = new ClinicalConversationState(_prior.UserId, _prior.PatientId, mode,
-                [.. turns.Append(exchange).TakeLast(MaxTurns)], [.. reports.TakeLast(MaxReports)], plan),
+                [.. turns.Append(exchange).TakeLast(MaxTurns)], [.. reports.TakeLast(MaxReports)], plan)
+            { ConcernId = concernId },
         };
     }
 

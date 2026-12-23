@@ -237,7 +237,7 @@ internal sealed partial class BotUpdateDispatcher
         }
 
         string cardMarkdown = RichMessageFormatter.FormatClinicalTurnMarkdown(patient, age, turnResult.Reply);
-        await draft.StreamVerifiedPreviewAsync(cardMarkdown, ct).ConfigureAwait(false);
+        draft.EndProgress();
 
         int msgId = await ActiveTransport.SendRichMessageAsync(
             claimedJob.TelegramChatId,

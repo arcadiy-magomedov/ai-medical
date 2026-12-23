@@ -1,10 +1,12 @@
 using System.Diagnostics.CodeAnalysis;
 using System.Text.Json;
+using System.Threading.Channels;
 using AiMedical.Bot.Host.Jobs;
 using AiMedical.Bot.Host.Transport;
 using AiMedical.Domain.Clinical;
 using AiMedical.Domain.ControlPlane;
 using AiMedical.Domain.Jobs;
+using AiMedical.Domain.Observability;
 using AiMedical.Domain.Primitives;
 using AiMedical.Harness.Clinical;
 using AiMedical.Harness.Security;
@@ -18,6 +20,21 @@ internal sealed partial class BotUpdateDispatcher
 {
     private const string DefaultWorkerLeaseOwner = "dispatcher-worker";
     private static readonly TimeSpan _jobLeaseDuration = TimeSpan.FromMinutes(6);
+    private readonly Channel<bool> _reviewSignals = Channel.CreateBounded<bool>(1);
+
+    internal async Task WaitForJobOrSweepAsync(TimeSpan interval, CancellationToken ct)
+    {
+        using var timer = new CancellationTokenSource(interval, _timeProvider);
+        using var wait = CancellationTokenSource.CreateLinkedTokenSource(ct, timer.Token);
+        try
+        {
+            _ = await _reviewSignals.Reader.ReadAsync(wait.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (timer.IsCancellationRequested && !ct.IsCancellationRequested)
+        {
+            // The periodic sweep also recovers jobs interrupted by a previous process.
+        }
+    }
 
     /// <summary>
     /// Replays any interrupted <c>control.db.inbound_update_inbox</c> envelopes and resumes pending/undelivered
@@ -182,6 +199,7 @@ internal sealed partial class BotUpdateDispatcher
         long revision = await _controlPlane.GetAllowlistRevisionAsync(ct).ConfigureAwait(false);
         _ = await _jobRepository.EnqueueCoalescedStewardRebuildAsync(
             userId, patientId, chatId, revision, _timeProvider.GetUtcNow(), ct).ConfigureAwait(false);
+        _ = _reviewSignals.Writer.TryWrite(true);
     }
 
     private async Task<bool> RebuildPatientSummaryAsync(AccountRecord account, BackgroundJobRecord job, CancellationToken ct)
@@ -221,7 +239,7 @@ internal sealed partial class BotUpdateDispatcher
 
         IReadOnlySet<string> names = await ResolveKnownPatientNamesAsync(userId, patient, ct).ConfigureAwait(false);
         ClinicalManagementPlan? plan = await _clinicalOrchestrator.PrepareReviewAsync(scope, state, names, ct).ConfigureAwait(false);
-        if (plan is not null && plan.SourceRevision == job.VaultMutationSeqAtStart
+        if (plan is not null && plan.SourceRevision == job.VaultMutationSeqAtStart && plan.ConcernId == state.ConcernId
             && await IsJobAuthorizationStillValidAsync(userId, job, ct).ConfigureAwait(false))
         {
             _ = await _jobRepository.TryAdvanceCheckpointAsync(userId, job.JobId, job.LeaseGeneration,
@@ -252,25 +270,39 @@ internal sealed partial class BotUpdateDispatcher
         return await ReplayClinicalJobAsync(account, claimed, patient, envelope, ct).ConfigureAwait(false);
     }
 
-    private async Task<ClinicalConversationState?> ReadConversationAsync(Guid userId, BackgroundJobRecord job, CancellationToken ct)
+    private async Task<(ClinicalConversationState? State, Guid? PendingReviewId)> ReadConversationAsync(
+        Guid userId, BackgroundJobRecord job, CancellationToken ct)
     {
         string? previous = await _jobRepository.GetPrecedingClinicalOutboxAsync(userId, job.JobId, ct).ConfigureAwait(false);
         DurableOutboxPayload? payload = previous is null ? null : JsonSerializer.Deserialize<DurableOutboxPayload>(previous);
-        if (payload?.ReviewJobId is not Guid reviewId || payload.Conversation is not { } state)
+        if (payload?.Conversation is not { } state || (payload.ReviewJobId ?? payload.PendingReviewId) is not Guid reviewId)
         {
-            return payload?.Conversation;
+            return (payload?.Conversation, null);
         }
 
         BackgroundJobRecord? review = await _jobRepository.GetJobByIdAsync(userId, reviewId, ct).ConfigureAwait(false);
-        if (review?.JobKind != BackgroundJobKind.StewardRebuild || review.JobStatus != BackgroundJobStatus.Completed
-            || !SameConversation(review, job) || review.CompletedAtUtc > job.CreatedAtUtc
-            || review.VaultMutationSeqAtStart != job.VaultMutationSeqAtStart
-            || string.Equals(review.CheckpointJson, "{}", StringComparison.Ordinal))
+        if (review?.JobKind != BackgroundJobKind.StewardRebuild || !SameConversation(review, job)
+            || review.VaultMutationSeqAtStart != job.VaultMutationSeqAtStart)
         {
-            return state;
+            return (state, null);
         }
 
-        return state with { Plan = JsonSerializer.Deserialize<ClinicalManagementPlan>(review.CheckpointJson) };
+        if (review.JobStatus is BackgroundJobStatus.Queued or BackgroundJobStatus.Running
+            || (review.JobStatus == BackgroundJobStatus.Completed && review.CompletedAtUtc > job.CreatedAtUtc))
+        {
+            return (state, reviewId);
+        }
+
+        if (review.JobStatus == BackgroundJobStatus.Completed && !string.Equals(review.CheckpointJson, "{}", StringComparison.Ordinal)
+            && JsonSerializer.Deserialize<ClinicalManagementPlan>(review.CheckpointJson) is { } plan
+            && state.ConcernId != Guid.Empty && plan.ConcernId == state.ConcernId
+            && plan.SourceRevision == job.VaultMutationSeqAtStart && plan.ValidUntilUtc > _timeProvider.GetUtcNow()
+            && (state.Plan is null || plan.AsOfUtc >= state.Plan.AsOfUtc))
+        {
+            state = state with { Plan = plan };
+        }
+
+        return (state, null);
     }
 
     private async Task<bool> ReplayClinicalJobAsync(
@@ -295,7 +327,7 @@ internal sealed partial class BotUpdateDispatcher
             (AiMedical.Domain.Ui.PatientIntakeSubmissionRecord? resumedIntake, ClinicalTriagePlanDto? resumedTriage) =
                 await TryLoadCheckpointedIntakeResumeStateAsync(account.UserId, patient.PatientId, claimed, ct).ConfigureAwait(false);
 
-            ClinicalConversationState? previous = await ReadConversationAsync(account.UserId, claimed, ct).ConfigureAwait(false);
+            (ClinicalConversationState? previous, Guid? pendingReview) = await ReadConversationAsync(account.UserId, claimed, ct).ConfigureAwait(false);
             var request = new ClinicalConversationRequest(envelope.PromptText)
             {
                 KnownPatientNames = clinNames,
@@ -304,6 +336,7 @@ internal sealed partial class BotUpdateDispatcher
                 Intake = resumedIntake,
                 Triage = resumedTriage,
                 PreviousConversation = previous,
+                FocusDocumentIds = envelope.FocusDocumentIds,
             };
             ClinicalConversationResponse clinResult = await _clinicalOrchestrator.RespondAsync(clinicalScope, request, ct).ConfigureAwait(false);
             PatientProfile latestPatient = await clinicalScope.GetPatientProfileAsync(ct).ConfigureAwait(false);
@@ -313,7 +346,7 @@ internal sealed partial class BotUpdateDispatcher
             return await StageAndDeliverOutboxAsync(
                 account.UserId,
                 claimed,
-                DurableOutboxPayload.FromClinicalReply(clinMarkdown, clinResult, _timeProvider.GetUtcNow()),
+                DurableOutboxPayload.FromClinicalReply(clinMarkdown, clinResult, envelope.ReceivedAtUtc, pendingReview, previous?.ConcernId),
                 draft: null,
                 ct).ConfigureAwait(false);
         }
@@ -462,28 +495,8 @@ internal sealed partial class BotUpdateDispatcher
             return false;
         }
 
-        if (draft is not null)
-        {
-            await draft.StreamVerifiedPreviewAsync(payload.FormattedMarkdown, ct).ConfigureAwait(false);
-        }
-
-        BotWebAppKeyboardButton? outboxWebAppBtn = BuildOptionalOutboxWebAppButton(payload);
-        int sentMessageId = outboxWebAppBtn is not null
-            ? await ActiveTransport.SendRichMessageAsync(
-                stagedJob.TelegramChatId,
-                stagedJob.MessageThreadId,
-                payload.FormattedMarkdown,
-                webAppReplyButton: outboxWebAppBtn,
-                removeReplyKeyboard: false,
-                protectContent: payload.ProtectContent,
-                ct: ct).ConfigureAwait(false)
-            : await ActiveTransport.SendRichMessageAsync(
-                stagedJob.TelegramChatId,
-                stagedJob.MessageThreadId,
-                payload.FormattedMarkdown,
-                inlineKeyboard: null,
-                protectContent: payload.ProtectContent,
-                ct: ct).ConfigureAwait(false);
+        draft?.EndProgress();
+        int sentMessageId = await SendOutboxMessageAsync(stagedJob, payload, ct).ConfigureAwait(false);
 
         if (payload.AttachedUiSessionId is Guid attachedUiSessionId)
         {
@@ -498,9 +511,36 @@ internal sealed partial class BotUpdateDispatcher
                 .ConfigureAwait(false);
         }
 
-        return await _jobRepository
+        bool completed = await _jobRepository
             .TryMarkCompletedAsync(userId, stagedJob.JobId, stagedJob.LeaseGeneration, sentMessageId, _timeProvider.GetUtcNow(), payload.ReviewJobId, ct)
             .ConfigureAwait(false);
+        if (completed && payload.ReviewJobId.HasValue)
+        {
+            _ = _reviewSignals.Writer.TryWrite(true);
+        }
+
+        return completed;
+    }
+
+    private async Task<int> SendOutboxMessageAsync(BackgroundJobRecord job, DurableOutboxPayload payload, CancellationToken ct)
+    {
+        BotWebAppKeyboardButton? button = BuildOptionalOutboxWebAppButton(payload);
+        int messageId = button is not null
+            ? await ActiveTransport.SendRichMessageAsync(job.TelegramChatId, job.MessageThreadId, payload.FormattedMarkdown,
+                webAppReplyButton: button, removeReplyKeyboard: false, protectContent: payload.ProtectContent, ct: ct).ConfigureAwait(false)
+            : await ActiveTransport.SendRichMessageAsync(job.TelegramChatId, job.MessageThreadId, payload.FormattedMarkdown,
+                inlineKeyboard: null, protectContent: payload.ProtectContent, ct: ct).ConfigureAwait(false);
+
+        if (payload.ReceivedAtUtc is { } received)
+        {
+            TelemetryPersistenceScope telemetry = AiMedicalTelemetry.BeginPersistenceScope(_controlPlane, _timeProvider);
+            await using (telemetry.ConfigureAwait(false))
+            {
+                AiMedicalTelemetry.RecordFirstReply(payload.Route, _timeProvider.GetUtcNow() - received);
+            }
+        }
+
+        return messageId;
     }
 
     private async Task DeliverRequestedChartsFromOutboxAsync(

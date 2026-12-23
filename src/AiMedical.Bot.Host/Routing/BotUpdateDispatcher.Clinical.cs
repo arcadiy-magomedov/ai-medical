@@ -61,6 +61,11 @@ internal sealed partial class BotUpdateDispatcher
             return;
         }
 
+        if (await IsPdfAnswerBlockedAsync(update, activePatient, detectedLocale, ct).ConfigureAwait(false))
+        {
+            return;
+        }
+
         if (BotNaturalIntentRouter.TryGetChartQuery(trimmedText, out string chartQuery))
         {
             await RenderAndSendClinicalBiomarkerChartAsync(update.ChatId, activeRoute.MessageThreadId, activePatient, clinicalScope, chartQuery, detectedLocale, nowUtc, ct)
@@ -80,6 +85,7 @@ internal sealed partial class BotUpdateDispatcher
             {
                 _ = await ActiveTransport.SendTextMessageAsync(
                     update.ChatId, activeRoute.MessageThreadId, reply, protectContent: true, ct: ct).ConfigureAwait(false);
+                AiMedicalTelemetry.RecordFirstReply(ClinicalReplyRoute.Social, _timeProvider.GetUtcNow() - nowUtc);
                 return;
             }
 
@@ -138,12 +144,10 @@ internal sealed partial class BotUpdateDispatcher
         string? attachedBlobMimeType = null)
     {
         SqlitePatientClinicalScope clinicalScope = CreateClinicalScope(userId, activePatient, chatId, threadId, detectedLocale);
-        DraftStreamSession draft = await _draftCoordinator
-            .StartDraftSessionAsync(ActiveTransport, chatId, threadId, ct)
-            .ConfigureAwait(false);
+        DraftStreamSession draft = _draftCoordinator.StartDraftSession(ActiveTransport, chatId, threadId, ct);
         await using (draft.ConfigureAwait(false))
         {
-            TypingIndicatorLease typing = await StartTypingPulseAsync(chatId, threadId, draft.TurnToken).ConfigureAwait(false);
+            TypingIndicatorLease typing = new(ActiveTransport, _timeProvider, chatId, threadId, draft.TurnToken);
             await using (typing.ConfigureAwait(false))
             {
                 try
@@ -200,7 +204,9 @@ internal sealed partial class BotUpdateDispatcher
     {
         CancellationToken turnCt = draft.TurnToken;
         DurableTurnEnvelope envelope = BuildClinicalDurableTurnEnvelope(
-            sourceUpdateId, userId, activePatient.PatientId, senderUserId, chatId, threadId, routeId, activePersona, detectedLocale, trimmedText, nowUtc, attachedBlob, attachedBlobMimeType);
+            sourceUpdateId, userId, activePatient.PatientId, senderUserId, chatId, threadId, routeId, activePersona, detectedLocale, trimmedText, nowUtc, attachedBlob, attachedBlobMimeType)
+            with
+        { FocusDocumentIds = GetQuestionDocumentIds(userId, activePatient.PatientId) };
 
         BackgroundJobRecord? claimedJob = await AcceptRelayAndClaimLiveTurnJobAsync(envelope, BackgroundJobKind.ClinicalConsultation, turnCt)
             .ConfigureAwait(false);
@@ -214,7 +220,7 @@ internal sealed partial class BotUpdateDispatcher
         string headerLine = BotLocalizedTextCatalog.FormatPatientContextHeader(detectedLocale, activePatient, initialAge, TopicPurpose.Clinical);
         IElicitationBridge elicitationBridge = _elicitationCoordinator.CreateScopedBridge(ActiveTransport, chatId, threadId, senderUserId, headerLine);
 
-        ClinicalConversationState? previous = await ReadConversationAsync(userId, claimedJob, turnCt).ConfigureAwait(false);
+        (ClinicalConversationState? previous, Guid? pendingReview) = await ReadConversationAsync(userId, claimedJob, turnCt).ConfigureAwait(false);
         var request = new ClinicalConversationRequest(trimmedText)
         {
             Clarification = elicitationBridge,
@@ -224,6 +230,7 @@ internal sealed partial class BotUpdateDispatcher
             Images = imageAttachments,
             SupportsForms = _miniAppOptions.IsConfigured,
             PreviousConversation = previous,
+            FocusDocumentIds = envelope.FocusDocumentIds,
         };
         ClinicalConversationResponse turnResult = await _clinicalOrchestrator.RespondAsync(clinicalScope, request, turnCt).ConfigureAwait(false);
 
@@ -240,7 +247,7 @@ internal sealed partial class BotUpdateDispatcher
         _ = await StageAndDeliverOutboxAsync(
             userId,
             claimedJob,
-            DurableOutboxPayload.FromClinicalReply(formattedMarkdown, turnResult, nowUtc),
+            DurableOutboxPayload.FromClinicalReply(formattedMarkdown, turnResult, nowUtc, pendingReview, previous?.ConcernId),
             draft,
             turnCt).ConfigureAwait(false);
     }
@@ -263,7 +270,7 @@ internal sealed partial class BotUpdateDispatcher
             return;
         }
 
-        TypingIndicatorLease typing = await StartTypingPulseAsync(update.ChatId, update.MessageThreadId, ct).ConfigureAwait(false);
+        TypingIndicatorLease typing = new(ActiveTransport, _timeProvider, update.ChatId, update.MessageThreadId, ct);
         await using (typing.ConfigureAwait(false))
         {
             byte[] rawBytes = await _transport
@@ -334,6 +341,7 @@ internal sealed partial class BotUpdateDispatcher
         if (await IsDuplicateDocumentAsync(clinicalScope, sha256Hex, update.ChatId, update.MessageThreadId, activePatient.DisplayName, detectedLocale, ct).ConfigureAwait(false))
         {
             RecordUploadCompletion("duplicate_skipped", verifiedMimeType, "duplicate", 0, ingestStartTs);
+            await AnswerPdfCaptionAsync(update, senderUserId, account.UserId, activePatient, detectedLocale, nowUtc, ct).ConfigureAwait(false);
             return;
         }
 
@@ -406,9 +414,16 @@ internal sealed partial class BotUpdateDispatcher
         CancellationToken ct)
     {
         IReadOnlyList<ClinicalDocumentRecord> existingDocs = await clinicalScope.GetClinicalDocumentsAsync(200, ct).ConfigureAwait(false);
-        if (!existingDocs.Any(d => string.Equals(d.BlobSha256Hex, sha256Hex, StringComparison.OrdinalIgnoreCase)))
+        ClinicalDocumentRecord? existing = existingDocs.FirstOrDefault(d => string.Equals(d.BlobSha256Hex, sha256Hex, StringComparison.OrdinalIgnoreCase));
+        if (existing is null)
         {
             return false;
+        }
+
+        if (_pdfTurn.Value?.Upload is not null)
+        {
+            var ready = await clinicalScope.GetClinicalDocumentsByIdAsync([existing.DocumentId], ct).ConfigureAwait(false);
+            RecordPdfOutcome(existing.PatientId, existing.DocumentId, needsConfirmation: ready.Count == 0);
         }
 
         string dupText = LanguageMirroringService.NormalizeLocale(locale) switch
@@ -487,28 +502,26 @@ internal sealed partial class BotUpdateDispatcher
                 ct,
                 ingestStartTs).ConfigureAwait(false);
 
-            string? captionQuestion = update.Text?.Trim();
-            if (!string.IsNullOrWhiteSpace(captionQuestion) && !captionQuestion.StartsWith('/') && senderUserId > 0)
-            {
-                await RunSpecialtyClinicalTurnAsync(
-                    update.ChatId,
-                    update.MessageThreadId,
-                    senderUserId,
-                    account.UserId,
-                    committedPatient,
-                    SpecialistPersonaKind.GeneralPhysician,
-                    captionQuestion,
-                    detectedLocale,
-                    nowUtc,
-                    ct).ConfigureAwait(false);
-            }
-
+            await AnswerPdfCaptionAsync(update, senderUserId, account.UserId, committedPatient, detectedLocale, nowUtc, ct).ConfigureAwait(false);
             return;
         }
 
+        RecordPdfOutcome(activePatient.PatientId, null, needsConfirmation: true);
         RecordUploadCompletion("quarantined", verifiedMimeType, branchTag, extracted.LabRows.Count, ingestStartTs);
         await QuarantineUploadAndPromptResolutionAsync(update, senderUserId, account, activePatient, householdPatients, savedBlob, verifiedMimeType, safeFilename, extracted, identityCheck, detectedLocale, nowUtc, ct)
             .ConfigureAwait(false);
+    }
+
+    private async Task AnswerPdfCaptionAsync(
+        BotInboundUpdate update, long senderUserId, Guid userId, PatientProfile patient, string locale, DateTimeOffset nowUtc, CancellationToken ct)
+    {
+        string? caption = update.Text?.Trim();
+        if (!string.IsNullOrWhiteSpace(caption) && !caption.StartsWith('/') && senderUserId > 0
+            && !await IsPdfAnswerBlockedAsync(update, patient, locale, ct).ConfigureAwait(false))
+        {
+            await RunSpecialtyClinicalTurnAsync(update.ChatId, update.MessageThreadId, senderUserId, userId, patient,
+                SpecialistPersonaKind.GeneralPhysician, caption, locale, nowUtc, ct, sourceUpdateId: update.UpdateId).ConfigureAwait(false);
+        }
     }
 
     [SuppressMessage("Major Code Smell", "S107:Methods should not have too many parameters", Justification = "Internal verified document commit and notification helper.")]
@@ -541,6 +554,7 @@ internal sealed partial class BotUpdateDispatcher
         ClinicalDocumentRecord documentRecord = BuildVerifiedDocumentRecord(
             documentId, targetPatient.PatientId, savedBlob, mimeType, originalFilename, extracted, totalExtracted, matchMode, nowUtc);
         await _medicalVault.CommitVerifiedDocumentWithObservationsAsync(account.UserId, documentRecord, observations, ct).ConfigureAwait(false);
+        RecordPdfOutcome(targetPatient.PatientId, documentId, needsConfirmation: ruleReadings.Count > 0);
         await OnDocumentVerifiedAsync(account.UserId, chatId, targetThreadId, targetPatient.PatientId, matchMode, nowUtc, ct).ConfigureAwait(false);
 
         if (ingestStartTs is long startTs)

@@ -76,7 +76,7 @@ internal sealed partial class DurableJobRecoveryService : BackgroundService
 
             try
             {
-                await Task.Delay(_sweepInterval, stoppingToken).ConfigureAwait(false);
+                await concreteDispatcher.WaitForJobOrSweepAsync(_sweepInterval, stoppingToken).ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {

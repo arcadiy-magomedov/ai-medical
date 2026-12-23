@@ -3,6 +3,7 @@ using System.Text.RegularExpressions;
 using AiMedical.ClinicalEngine.ReferenceRanges;
 using AiMedical.Domain.Clinical;
 using AiMedical.Domain.Primitives;
+using AiMedical.Domain.Standardization;
 using AiMedical.Domain.Ui;
 
 namespace AiMedical.Harness.Clinical;
@@ -60,9 +61,10 @@ public static partial class ClinicalRedFlagDetector
 
         bool hasAcuteSymptomRedFlag = codes.Count > 0;
 
+        List<Guid> superseded = [];
         if (observations is { Count: > 0 })
         {
-            EvaluatePanicLabObservations(observations, currentAge, patientBirthDate, codes, panicObsIds, provenanceIds);
+            EvaluatePanicLabObservations(observations, currentAge, patientBirthDate, codes, panicObsIds, provenanceIds, superseded);
         }
 
         bool hasPanicLab = panicObsIds.Count > 0;
@@ -72,7 +74,70 @@ public static partial class ClinicalRedFlagDetector
             HasPanicLabThreshold: hasPanicLab,
             TriggerCodes: codes,
             TriggeringObservationIds: panicObsIds,
-            TriggeringProvenanceIds: provenanceIds);
+            TriggeringProvenanceIds: provenanceIds)
+        {
+            SupersededCriticalIds = superseded,
+        };
+    }
+
+    internal static async Task<ClinicalRedFlagDetectionResult> RecheckOpenResultsAsync(
+        ClinicalRedFlagDetectionResult flags, IPatientClinicalScope scope, ClinicalTurnLedger ledger,
+        PatientProfile patient, DateTimeOffset now, CancellationToken ct)
+    {
+        // A prior alert may be outside the recent lab sample or exist only in the amended series.
+        Guid[] missing = [.. flags.PreviouslyFlaggedIds.Where(id => !ledger.ObservationsById.ContainsKey(id))];
+        if (missing.Length == 0)
+        {
+            return flags;
+        }
+
+        var series = await scope.QueryActiveSeriesObservationsAsync(
+            [.. missing.Select(ClinicalTurnLedger.FormatObservationRid)], null, null, int.MaxValue, ct).ConfigureAwait(false);
+        List<ActiveSeriesObservationRecord> open = [];
+        List<Guid> resolved = [];
+        foreach (var earlier in series.Where(r => r.PatientId == patient.PatientId && missing.Contains(r.ObservationId)))
+        {
+            if (series.Any(r => IsLaterNormal(r, earlier, patient, now)))
+            {
+                resolved.Add(earlier.ObservationId);
+            }
+            else
+            {
+                open.Add(earlier);
+            }
+        }
+
+        ledger.RecordActiveSeriesObservations(open);
+        return flags with
+        {
+            IsEmergencyTriggered = flags.IsEmergencyTriggered || open.Count > 0,
+            HasPanicLabThreshold = flags.HasPanicLabThreshold || open.Count > 0,
+            TriggerCodes = open.Count > 0 && !flags.HasPanicLabThreshold
+                ? [.. flags.TriggerCodes, "RED_FLAG_CRITICAL_PANIC_LAB"] : flags.TriggerCodes,
+            TriggeringObservationIds = [.. flags.TriggeringObservationIds, .. open.Select(static r => r.ObservationId)],
+            PreviouslyFlaggedIds = [.. flags.PreviouslyFlaggedIds.Except(resolved)],
+            SupersededCriticalIds = [.. flags.SupersededCriticalIds, .. resolved],
+        };
+    }
+
+    private static bool IsLaterNormal(ActiveSeriesObservationRecord row, ActiveSeriesObservationRecord earlier, PatientProfile patient, DateTimeOffset now)
+    {
+        if (row.PatientId != patient.PatientId || row.ObservedAtUtc <= earlier.ObservedAtUtc || row.ObservedAtUtc > now
+            || row.Kind != ObservationKind.Measurement || row.Modality is not "lab_report" || row.AssertionPolarity is not "present"
+            || row.CodingOutcome != CodingOutcome.Coded || row.CodeSystem is not "loinc" || !LoincCode.TryParse(row.CodeValue, out var code)
+            || !string.Equals(row.CodeValue, earlier.CodeValue, StringComparison.Ordinal)
+            || !string.Equals(row.SpecimenText, earlier.SpecimenText, StringComparison.Ordinal)
+            || !string.Equals(row.MethodEquivalenceKey, earlier.MethodEquivalenceKey, StringComparison.Ordinal)
+            || !string.Equals(row.CanonicalUnitUcum, earlier.CanonicalUnitUcum, StringComparison.Ordinal)
+            || row.LocalDate < patient.DateOfBirth || row.Comparator is not ("" or "=") || row.CanonicalValue is not decimal value
+            || row.ComputedFlag is not "N" || row.PrintedFlagText.Trim() is not ("" or "N")
+            || value < row.CanonicalRefLow || value > row.CanonicalRefHigh)
+        {
+            return false;
+        }
+
+        return ClinicalPanicThresholds.Evaluate(code, value, row.CanonicalUnitUcum, patient.GetAgeAt(row.LocalDate), row.CanonicalRefHigh)
+            .Value is { IsCriticalPanic: false };
     }
 
     private static void EvaluateStructuredIntakeRedFlags(
@@ -120,7 +185,17 @@ public static partial class ClinicalRedFlagDetector
             && cel >= 38.0m;
     }
 
-    private static void EvaluateSymptomRedFlags(string? text, ExactClinicalAge currentAge, List<string> codes)
+    /// <summary>Checks for immediate danger before an upload queue has resolved the patient and age.</summary>
+    /// <param name="text">Current message or caption.</param>
+    /// <returns>Age-independent warning codes. The full age-aware screen still runs on the clinical turn.</returns>
+    public static IReadOnlyList<string> ScreenImmediateSymptoms(string? text)
+    {
+        List<string> codes = [];
+        EvaluateSymptomRedFlags(text, null, codes);
+        return codes;
+    }
+
+    private static void EvaluateSymptomRedFlags(string? text, ExactClinicalAge? currentAge, List<string> codes)
     {
         if (string.IsNullOrWhiteSpace(text))
         {
@@ -147,7 +222,7 @@ public static partial class ClinicalRedFlagDetector
             AddUnique(codes, "RED_FLAG_SUICIDALITY_OR_SELF_HARM");
         }
 
-        if (currentAge.TotalDays < 90 && InfantFeverRegex().IsMatch(text))
+        if (currentAge?.TotalDays < 90 && InfantFeverRegex().IsMatch(text))
         {
             AddUnique(codes, "RED_FLAG_FEBRILE_INFANT_UNDER_90_DAYS");
         }
@@ -169,23 +244,58 @@ public static partial class ClinicalRedFlagDetector
         DateOnly? patientBirthDate,
         List<string> codes,
         List<Guid> panicObsIds,
-        List<string> provenanceIds)
+        List<string> provenanceIds,
+        List<Guid> superseded)
     {
-        foreach (LabObservationRecord obs in observations)
+        var latestNormal = new Dictionary<(Guid, LoincCode, SpecimenMatrix, AssayMethodology?, string), DateTimeOffset>();
+        foreach (LabObservationRecord obs in observations.OrderByDescending(static o => o.SpecimenCollectedAtUtc))
         {
-            CheckSingleObservationForPanic(obs, currentAge, patientBirthDate, codes, panicObsIds, provenanceIds);
+            CalculationOutcome<PanicThresholdEvaluation>? evaluation = EvaluateThreshold(obs, currentAge, patientBirthDate);
+            bool thresholdCrossed = evaluation?.Value?.IsCriticalPanic == true;
+            bool critical = thresholdCrossed
+                || obs.EvaluatedAbnormalFlag is LabAbnormalityClassification.CriticalPanicLow or LabAbnormalityClassification.CriticalPanicHigh
+                || obs.LabPrintedAbnormalFlag is LabAbnormalityClassification.CriticalPanicLow or LabAbnormalityClassification.CriticalPanicHigh;
+            if (obs.LoincCode is { } loinc && obs.LoincMappingStatus == LoincMappingStatus.Canonical
+                && obs.CanonicalUcumUnit is { } unit && obs.SpecimenMatrix != SpecimenMatrix.Other)
+            {
+                var series = (obs.PatientId, loinc, obs.SpecimenMatrix, obs.AssayMethodology, unit.Value);
+                if (critical && latestNormal.TryGetValue(series, out DateTimeOffset resolvedAt) && resolvedAt > obs.SpecimenCollectedAtUtc)
+                {
+                    superseded.Add(obs.ObservationId);
+                    continue;
+                }
+
+                if (!critical && evaluation?.IsSuccess == true && IsConfirmedNormal(obs))
+                {
+                    latestNormal.TryAdd(series, obs.SpecimenCollectedAtUtc);
+                }
+            }
+
+            if (critical)
+            {
+                AddUnique(codes, evaluation?.Value?.PanicCode ?? "RED_FLAG_CRITICAL_PANIC_LAB");
+                AddUniqueGuid(panicObsIds, obs.ObservationId);
+                if (thresholdCrossed)
+                {
+                    AddUnique(provenanceIds, evaluation!.CalculationProvenanceId);
+                }
+            }
         }
     }
 
-    private static void CheckSingleObservationForPanic(
+    private static bool IsConfirmedNormal(LabObservationRecord obs) =>
+        obs.EvaluatedAbnormalFlag == LabAbnormalityClassification.Normal
+        && obs.LabPrintedAbnormalFlag is null or LabAbnormalityClassification.Normal
+        && obs.ValueComparator is "=" or "" && obs.NumericValueCanonical is decimal value
+        && (obs.LabPrintedAbnormalFlag == LabAbnormalityClassification.Normal
+            || obs.EffectiveReferenceRangeLow.HasValue || obs.EffectiveReferenceRangeHigh.HasValue)
+        && !(value < obs.EffectiveReferenceRangeLow || value > obs.EffectiveReferenceRangeHigh);
+
+    private static CalculationOutcome<PanicThresholdEvaluation>? EvaluateThreshold(
         LabObservationRecord obs,
         ExactClinicalAge currentAge,
-        DateOnly? birthDate,
-        List<string> codes,
-        List<Guid> panicObsIds,
-        List<string> provenanceIds)
+        DateOnly? birthDate)
     {
-        bool flaggedOnRecord = obs.EvaluatedAbnormalFlag is LabAbnormalityClassification.CriticalPanicLow or LabAbnormalityClassification.CriticalPanicHigh;
         decimal? val = obs.NumericValueCanonical ?? obs.NumericValueRaw;
         string? unit = obs.CanonicalUcumUnit?.Value ?? obs.RawUnit;
 
@@ -196,27 +306,15 @@ public static partial class ClinicalRedFlagDetector
                 ? ExactClinicalAge.FromBirthDate(birthDate.Value, obsDate)
                 : currentAge;
 
-            CalculationOutcome<PanicThresholdEvaluation> outcome = ClinicalPanicThresholds.Evaluate(
+            return ClinicalPanicThresholds.Evaluate(
                 obs.LoincCode,
                 val.Value,
                 unit,
                 obsAge,
                 obs.EffectiveReferenceRangeHigh ?? obs.LabReferenceRangeHigh);
-
-            if (outcome.IsSuccess && outcome.Value is { IsCriticalPanic: true } panic)
-            {
-                AddUnique(codes, panic.PanicCode ?? "RED_FLAG_CRITICAL_PANIC_LAB");
-                AddUniqueGuid(panicObsIds, obs.ObservationId);
-                AddUnique(provenanceIds, outcome.CalculationProvenanceId);
-                return;
-            }
         }
 
-        if (flaggedOnRecord)
-        {
-            AddUnique(codes, "RED_FLAG_CRITICAL_PANIC_LAB");
-            AddUniqueGuid(panicObsIds, obs.ObservationId);
-        }
+        return null;
     }
 
     private static void AddUnique(List<string> list, string item)

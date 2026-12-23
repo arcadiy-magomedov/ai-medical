@@ -4,7 +4,8 @@ Private single-chat Telegram medical consultant that runs on your own machine or
 
 - **Single private-chat medical consultant:** Analyzes lab PDFs, specialist notes, and clinical photos in your language with zero Forum Topics setup or managed-bot sprawl.
 - **Per-user encrypted SQLite vaults:** Stores each account's records and documents in an isolated SQLCipher database and AES-256-GCM encrypted blob vault under `--data-root`.
-- **Conversational by default:** Greetings are local. A low-effort dialogue model can look up records, compare results, or ask one focused question. Clinical decisions, images, and requests for detailed analysis use a separate, evidence-checked clinical review. Urgent symptoms bypass model inference.
+- **Conversational by default:** Greetings and unambiguous latest lab results can be answered locally. A dialogue model can look up records, compare results, or ask one focused question. Clinical decisions, images, and requests for detailed analysis use a separate, evidence-checked clinical review. Urgent symptoms bypass model inference.
+- **Questions during PDF uploads:** The bot acknowledges the question while it processes earlier uploads in that chat. The clinical answer uses the verified reports. If a report needs confirmation or cannot be read, the bot explains what to do instead of guessing.
 - **Continuity:** A private checkpoint carries recent exchanges, attributed self-reports and a time- and revision-limited working plan. Background reviews cannot send messages or edit patient records. Ask for a detailed breakdown when you want more than the short answer.
 - **Medical literature:** Explicit research requests use a live, date-sorted PubMed search for guidelines, consensus statements, systematic reviews and meta-analyses. Source links come from retrieved records, not generated URLs. This is not an unrestricted web or individual-trial search.
 - **Household profiles in one chat:** Catch DOB/name mismatches on uploaded PDFs and switch between `Self` and family members via `/patients` or `/dependant` in the same private chat.
@@ -31,6 +32,9 @@ COPILOT_TELEMETRY_DISABLED=true
 AIMED__INFERENCE__MODE=copilot
 # Optional: faster tool-capable dialogue model on the primary provider (defaults to MODEL).
 # AIMED__INFERENCE__DIALOGUEMODEL=
+# Optional: low, medium, or high where supported. Defaults are low for chat and medium for analysis.
+# AIMED__INFERENCE__DIALOGUEREASONINGEFFORT=low
+# AIMED__INFERENCE__CLINICALREASONINGEFFORT=high
 # Required on headless Linux servers when AIMED__INFERENCE__MODE=copilot (no interactive login):
 # COPILOT_GITHUB_TOKEN=
 
@@ -58,6 +62,8 @@ aimed user create --display-name "Alex"
 ```
 
 Once the bot is running, open the `https://t.me/<bot>?start=<token>` link in a **1:1 private Telegram chat** to complete setup. You can also run `aimed doctor` (or `dotnet run --project src/AiMedical.Cli -c Release -- --data-root ./data doctor`) to verify your configuration.
+
+`aimed telemetry summary --hours 24` reports p50 and p95 time to the first delivered answer by route. It includes queue time and excludes typing indicators, upload receipts and draft previews.
 
 ## Using another client
 

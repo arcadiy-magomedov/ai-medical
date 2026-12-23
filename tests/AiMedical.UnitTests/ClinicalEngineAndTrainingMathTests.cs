@@ -172,6 +172,8 @@ public sealed class ClinicalEngineAndTrainingMathTests
         DateTimeOffset lastDose = new(2026, 11, 27, 8, 0, 0, TimeSpan.Zero);
         MedicationRegimenRecord biotin = CreateBiotinRegimen(lastDose);
         var tshLoinc = new LoincCode("3016-3");
+        Assert.Single(ClinicalCalculators.EvaluateLabInterferences(tshLoinc, lastDose.AddDays(-1), [biotin]).Value!);
+        Assert.Empty(ClinicalCalculators.EvaluateLabInterferences(tshLoinc, lastDose.AddDays(-31), [biotin]).Value!);
 
         CalculationOutcome<IReadOnlyList<LabInterferenceAlert>> at71h59m = ClinicalCalculators.EvaluateLabInterferences(
             tshLoinc, lastDose.AddHours(71).AddMinutes(59), [biotin]);

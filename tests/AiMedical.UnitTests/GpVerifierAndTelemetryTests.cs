@@ -80,15 +80,13 @@ public sealed class GpVerifierAndTelemetryTests : IDisposable
 
     [Fact]
     [Trait("Tier", "Unit")]
-    public async Task DraftStreamSession_EmitsPeriodic12SecondElapsedPulsesDuringActiveStage_AndStopsAfterFinalPreview_Async()
+    public async Task DraftStreamSession_EmitsPeriodic12SecondElapsedPulsesDuringActiveStage_AndStopsBeforeDelivery_Async()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
         var transport = new FakeTelegramBotTransport();
         using var coordinator = new DraftGenerationCoordinator(_workspace.Clock);
 
-        DraftStreamSession draft = await coordinator
-            .StartDraftSessionAsync(transport, chatId: 8801L, messageThreadId: 0, ct)
-            .ConfigureAwait(true);
+        DraftStreamSession draft = coordinator.StartDraftSession(transport, chatId: 8801L, messageThreadId: 0, ct);
 
         await using (draft.ConfigureAwait(false))
         {
@@ -105,11 +103,13 @@ public sealed class GpVerifierAndTelemetryTests : IDisposable
                 EmojiToneGuard.AssertZeroEmojis(sent.Text, "DraftStreamSessionPulse");
             }
 
-            await draft.StreamVerifiedPreviewAsync("Verified final clinical guidance text.", ct).ConfigureAwait(true);
-            int countAfterPreview = transport.SentDrafts.Count;
+            draft.EndProgress();
+            int countAtDelivery = transport.SentDrafts.Count;
+            await draft.ReportStageAsync("Late progress", ct).ConfigureAwait(true);
             _workspace.Clock.Advance(TimeSpan.FromSeconds(24));
             await Task.Delay(30, ct).ConfigureAwait(true);
-            Assert.Equal(countAfterPreview, transport.SentDrafts.Count);
+            Assert.Equal(countAtDelivery, transport.SentDrafts.Count);
+            Assert.False(draft.TurnToken.IsCancellationRequested);
         }
     }
 
@@ -568,6 +568,8 @@ public sealed class GpVerifierAndTelemetryTests : IDisposable
         Assert.True(capture.CountFor(AiMedicalTelemetry.TelegramUpdatesMetric) >= 6);
         Assert.True(capture.CountFor(AiMedicalTelemetry.TelegramTurnGateWaitMsMetric) >= 5);
         Assert.True(capture.CountFor(AiMedicalTelemetry.TelegramTurnDurationMsMetric) >= 5);
+        Assert.Contains(capture.MeasurementsFor(AiMedicalTelemetry.TelegramFirstReplyMsMetric), static m =>
+            m.Tags.Count == 1 && string.Equals(m.Tags["route"], "fallback", StringComparison.Ordinal));
         Assert.True(capture.CountFor(AiMedicalTelemetry.IngestionDocumentsMetric) >= 2);
         Assert.True(capture.CountFor(AiMedicalTelemetry.IngestionDurationMsMetric) >= 2);
         Assert.True(capture.CountFor(AiMedicalTelemetry.LlmStageCallsMetric) >= 5);
@@ -633,9 +635,31 @@ public sealed class GpVerifierAndTelemetryTests : IDisposable
 
         using JsonDocument doc = JsonDocument.Parse(jsonOut.ToString().Trim());
         JsonElement root = doc.RootElement;
+        AssertSummaryMetrics(root);
+
+        using StringWriter humanOut = new(CultureInfo.InvariantCulture);
+        using StringWriter humanErr = new(CultureInfo.InvariantCulture);
+        int exitHuman = await CliApplication.RunAsync(
+            ["telemetry", "summary", "--hours", "24"],
+            humanOut,
+            humanErr,
+            env,
+            _workspace.Clock,
+            cancellationToken: ct).ConfigureAwait(false);
+        Assert.Equal(0, exitHuman);
+        Assert.Contains("Clinical gate:", humanOut.ToString(), StringComparison.Ordinal);
+        Assert.Contains("First reply (clinical_review): n=2", humanOut.ToString(), StringComparison.Ordinal);
+        Assert.Contains("Tool reliability:", humanOut.ToString(), StringComparison.Ordinal);
+    }
+
+    private static void AssertSummaryMetrics(JsonElement root)
+    {
         Assert.True(root.GetProperty("ok").GetBoolean());
         Assert.Equal(24, root.GetProperty("windowHours").GetInt32());
         Assert.True(root.GetProperty("turnLatencyMs").GetProperty("count").GetInt32() >= 5);
+        JsonElement replies = root.GetProperty("firstReplyMsByRoute");
+        Assert.Equal(2, replies.GetProperty("clinical_review").GetProperty("count").GetInt32());
+        Assert.Equal(1, replies.GetProperty("fallback").GetProperty("count").GetInt32());
 
         JsonElement hitl = root.GetProperty("hitlExtractions");
         Assert.Equal(2, hitl.GetProperty("staged").GetInt32());
@@ -655,18 +679,6 @@ public sealed class GpVerifierAndTelemetryTests : IDisposable
         Assert.True(root.GetProperty("topDefectCodes").GetArrayLength() >= 1);
         Assert.True(root.GetProperty("tools").GetArrayLength() >= 2);
 
-        using StringWriter humanOut = new(CultureInfo.InvariantCulture);
-        using StringWriter humanErr = new(CultureInfo.InvariantCulture);
-        int exitHuman = await CliApplication.RunAsync(
-            ["telemetry", "summary", "--hours", "24"],
-            humanOut,
-            humanErr,
-            env,
-            _workspace.Clock,
-            cancellationToken: ct).ConfigureAwait(false);
-        Assert.Equal(0, exitHuman);
-        Assert.Contains("Clinical gate:", humanOut.ToString(), StringComparison.Ordinal);
-        Assert.Contains("Tool reliability:", humanOut.ToString(), StringComparison.Ordinal);
     }
 
     private sealed record CapturedMeasurement(string InstrumentName, double Value, IReadOnlyDictionary<string, string> Tags);

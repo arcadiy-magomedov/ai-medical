@@ -25,12 +25,26 @@ public sealed partial class ClinicalHarnessOrchestrator
             && ClinicalDialoguePolicy.GetSocialReply(request.Message) is string greeting)
         {
             string locale = _languageMirroring.DetectUserTurnLocale(request.Message, scope.ExecutionScope.DetectedTurnLanguage);
-            return new ClinicalConversationResponse(new ClinicalReply(locale, greeting, null, null, [], []), request.PreviousConversation);
+            return new ClinicalConversationResponse(new ClinicalReply(locale, greeting, null, null, [], []), request.PreviousConversation)
+            {
+                Route = ClinicalReplyRoute.Social,
+            };
         }
 
         ClinicalTurnResultDto result = await ExecuteCoreAsync(scope, request, intakeBridge: null, isBackgroundReview: false, ct).ConfigureAwait(false);
         return new ClinicalConversationResponse(ClinicalReply.FromTurn(result), result.Conversation,
-            result.PrepareReview, result.PendingIntakeForm, result.CheckpointedTriagePlan);
+            result.PrepareReview, result.PendingIntakeForm, result.CheckpointedTriagePlan)
+        {
+            Route = result switch
+            {
+                { Advice.EmergencyEscalationTriggered: true } => ClinicalReplyRoute.Emergency,
+                { UsedDeterministicSafeFallback: true } => ClinicalReplyRoute.Fallback,
+                { ResearchSources.Count: > 0 } => ClinicalReplyRoute.Research,
+                { Route: ClinicalReplyRoute.Dialogue } when request.PreviousConversation is { RecentTurns.Count: > 0 } prior
+                    && result.Conversation?.ConcernId == prior.ConcernId => ClinicalReplyRoute.FollowUp,
+                _ => result.Route,
+            },
+        };
     }
 
     /// <inheritdoc />
@@ -72,21 +86,18 @@ public sealed partial class ClinicalHarnessOrchestrator
         "return needsConsultation=true, reply=null and sourceIds=[]; the management agent will assess it. " +
         "Set prepareReview=true ONLY when asking a non-urgent clarifying question and reviewing existing evidence in parallel would materially help with the next turn. " +
         "Never defer urgent advice or a safety decision to a background review. " +
+        "Set newConcern=true if the patient changes the subject to a new issue. Ignore the prior working plan on a topic change. " +
         "For a reply put exact supporting record IDs or calculation IDs in sourceIds, not in the text. " +
+        "Preserve lab values, comparators and units as recorded. Use yyyy-MM-dd when quoting dates. " +
         "Use profile:current only for the patient's profile. Use report:current for acknowledging or clarifying this message, report:N for attributed past self-reports only. " +
         "Use update_patient_demographics for explicitly shared demographics, allergies and chronic conditions. Do not infer missing demographics. " +
         "Do not claim to have recorded data unless the tool succeeded. Do not include a disclaimer; the application supplies it. ";
 
-    private async Task<ClinicalTurnResultDto?> TryRunDialogueAsync(
-        ClinicalScopedToolContext ctx,
-        PatientProfile profile,
-        ExactClinicalAge age,
-        string message,
-        ClinicalRedFlagDetectionResult redFlags,
-        CancellationToken ct)
+    private async Task LoadDialogueMedicationsAsync(ClinicalScopedToolContext ctx, CancellationToken ct)
     {
-        IReadOnlyList<MedicationRegimenRecord> medications = await ctx.Scope.GetMedicationsAsync(true, _timeProvider.GetUtcNow(), ct).ConfigureAwait(false);
-        ctx.Ledger.RecordMedications(medications);
+        DateTimeOffset now = _timeProvider.GetUtcNow();
+        IReadOnlyList<MedicationRegimenRecord> medications = await ctx.Scope.GetMedicationsAsync(false, now, ct).ConfigureAwait(false);
+        ctx.Ledger.RecordMedications([.. medications.Where(m => m.IsActiveOrInWashoutAt(now))]);
         if (medications.Count > 0)
         {
             foreach (LabObservationRecord lab in ctx.Ledger.ObservationsById.Values)
@@ -97,7 +108,17 @@ public sealed partial class ClinicalHarnessOrchestrator
                 }
             }
         }
+    }
 
+    private async Task<ClinicalTurnResultDto?> TryRunDialogueAsync(
+        ClinicalScopedToolContext ctx,
+        PatientProfile profile,
+        ExactClinicalAge age,
+        string message,
+        ClinicalRedFlagDetectionResult redFlags,
+        CancellationToken ct)
+    {
+        await LoadDialogueMedicationsAsync(ctx, ct).ConfigureAwait(false);
         string instructions = $"Reply in locale '{ctx.TargetLocale}'. " + DialogueInstructions +
             InternalSpecialistRouter.MemoryRule + InternalSpecialistRouter.ReportCaptureRule + InternalSpecialistRouter.ConciseChatOutputContract +
             SafetyDisclaimers.ProfessionalPlainTextToneRule;
@@ -114,6 +135,11 @@ public sealed partial class ClinicalHarnessOrchestrator
 
         ClinicalDialogueDecisionDto decision = await AgentTurnTelemetryExecutor
             .ExecuteStageAsync<ClinicalDialogueDecisionDto>(_transport, request, _timeProvider, _logger, ct).ConfigureAwait(false);
+        if (decision.NewConcern)
+        {
+            ctx.Ledger.Dialogue?.StartConcern();
+        }
+
         if (decision.NeedsConsultation || string.IsNullOrWhiteSpace(decision.Reply) || !ClinicalDialoguePolicy.IsConversationalReply(decision.Reply)
             || decision.SourceIds is not { Count: > 0 and <= 8 } || decision.SourceIds.Any(string.IsNullOrWhiteSpace))
         {
@@ -124,6 +150,12 @@ public sealed partial class ClinicalHarnessOrchestrator
         ExactClinicalAge currentAge = activeProfile.GetCurrentAge(_timeProvider);
         if (currentAge.Mode != age.Mode)
         {
+            return null;
+        }
+
+        if (!ClinicalEntailmentGate.SupportsDialogueMeasurements(decision.Reply, decision.SourceIds, ctx.Ledger))
+        {
+            AiMedicalTelemetry.RecordClinicalGateDefect("MISQUOTED_LAB_RESULT");
             return null;
         }
 
@@ -142,6 +174,7 @@ public sealed partial class ClinicalHarnessOrchestrator
         RecordClinicalGateOutcome("dialogue", "allow", AiMedicalTelemetry.OutcomeApprovedFirstPass, candidate, verdict, defects);
         return new ClinicalTurnResultDto(candidate, verdict, redFlags, [], false, 0)
         {
+            Route = ClinicalReplyRoute.Dialogue,
             PrepareReview = decision.PrepareReview && claim.Statement.EndsWith('?'),
         };
     }
@@ -159,7 +192,7 @@ public sealed partial class ClinicalHarnessOrchestrator
         sb.AppendLine(CultureInfo.InvariantCulture, $"Profile [profile:current]: {snapshot}. IsPediatric={age.IsPediatric}");
         foreach (MedicationRegimenRecord med in ctx.Ledger.MedicationsById.Values)
         {
-            sb.AppendLine("Medication or washout: " + FormatMedicationLedgerSummary(med, ctx.PiiScrubber, ctx.KnownPatientNames));
+            sb.AppendLine("Medication: " + FormatMedicationLedgerSummary(med, ctx.TimeProvider.GetUtcNow(), ctx.PiiScrubber, ctx.KnownPatientNames));
         }
 
         if (ctx.StewardPassport is { } passport)
@@ -174,7 +207,7 @@ public sealed partial class ClinicalHarnessOrchestrator
         foreach (LabObservationRecord lab in ctx.Ledger.ObservationsById.Values
             .OrderByDescending(static l => l.SpecimenCollectedAtUtc).ThenByDescending(static l => l.ObservationId).Take(8))
         {
-            sb.AppendLine(CultureInfo.InvariantCulture, $"{lab.SpecimenCollectedAtUtc:yyyy-MM-dd} {FormatObservationLedgerSummary(lab, ctx.PiiScrubber, ctx.KnownPatientNames)}");
+            sb.AppendLine(FormatObservationLedgerSummary(lab, ctx.PiiScrubber, ctx.KnownPatientNames));
         }
 
         ctx.Ledger.Dialogue?.AppendHistory(sb);

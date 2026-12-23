@@ -56,7 +56,7 @@ public interface IBackgroundJobRepository
     Task<string?> GetPrecedingClinicalOutboxAsync(Guid userId, Guid jobId, CancellationToken ct);
 
     /// <summary>
-    /// Atomically claims a specific runnable job (queued, ready-to-deliver, or expired-lease running) and increments <c>LeaseGeneration</c>.
+    /// Atomically claims a queued job or a running/staged job without a live lease and increments <c>LeaseGeneration</c>.
     /// </summary>
     /// <param name="userId">Owning account UUIDv7 identifier.</param>
     /// <param name="jobId">Target job UUIDv7 identifier.</param>
@@ -74,7 +74,7 @@ public interface IBackgroundJobRepository
         CancellationToken ct);
 
     /// <summary>
-    /// Lists claimable jobs (queued, ready-to-deliver, or expired-lease running/awaiting) in FIFO order for a user vault.
+    /// Lists queued jobs and running/staged jobs without a live lease in FIFO order for a user vault.
     /// </summary>
     /// <param name="userId">Owning account UUIDv7 identifier.</param>
     /// <param name="nowUtc">Current UTC timestamp.</param>

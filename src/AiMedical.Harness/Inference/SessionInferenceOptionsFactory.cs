@@ -307,7 +307,7 @@ public sealed class SessionInferenceOptionsFactory
         bool allowMultipleToolCalls,
         CancellationToken sessionCancellationToken)
     {
-        string reasoningEffort = ResolveReasoningEffortForRole(role);
+        string reasoningEffort = ResolveReasoningEffortForRole(options, role);
         if (options.Mode == LlmInferenceMode.Copilot)
         {
             return new SessionInferenceOptions
@@ -360,12 +360,22 @@ public sealed class SessionInferenceOptionsFactory
         };
     }
 
-    private static string ResolveReasoningEffortForRole(AgentRoleKind role) =>
-        role switch
+    private static string ResolveReasoningEffortForRole(LlmInferenceOptions options, AgentRoleKind role)
+    {
+        InferenceReasoningEffort effort = role switch
         {
-            AgentRoleKind.ClinicalConsultation or AgentRoleKind.ClinicalSynthesis => "medium",
-            _ => "low",
+            AgentRoleKind.ClinicalDialogue => options.DialogueReasoningEffort,
+            AgentRoleKind.ClinicalConsultation or AgentRoleKind.ClinicalSynthesis => options.ClinicalReasoningEffort,
+            _ => InferenceReasoningEffort.Low,
         };
+        return effort switch
+        {
+            InferenceReasoningEffort.Low => "low",
+            InferenceReasoningEffort.Medium => "medium",
+            InferenceReasoningEffort.High => "high",
+            _ => throw new ArgumentOutOfRangeException(nameof(options), effort, "Unsupported reasoning effort."),
+        };
+    }
 
     private NamedProviderConfig BuildProviderConnection(
         string name,

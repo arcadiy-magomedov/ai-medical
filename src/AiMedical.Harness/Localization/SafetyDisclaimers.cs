@@ -186,6 +186,15 @@ public static class SafetyDisclaimers
         return triggerCodes is { Count: > 0 } ? entry.WithTriggers : entry.Generic;
     }
 
+    internal static string GetOngoingCriticalLabReminder(string locale) =>
+        LanguageMirroringService.NormalizeLocale(locale) switch
+        {
+            LanguageMirroringService.RussianLocale => "Если врач ещё не оценил прежний критический результат, немедленно обратитесь за экстренной помощью (112 / 103).",
+            LanguageMirroringService.CzechLocale => "Pokud lékař dosud neposoudil předchozí kritický výsledek, ihned vyhledejte neodkladnou pomoc (155 / 112).",
+            LanguageMirroringService.EnglishLocale => "If the earlier critical result hasn't been assessed, seek emergency care now (112 / 911 / 155).",
+            _ => GetEmergencyClinicalBanner(locale, ["RED_FLAG_CRITICAL_PANIC_LAB"]),
+        };
+
     [StructLayout(LayoutKind.Auto)]
     private readonly record struct LocalizedDisclaimerEntry(string Core, string PediatricSuffix);
 

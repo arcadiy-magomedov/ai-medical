@@ -3,13 +3,19 @@ using System.Globalization;
 using System.Net;
 using System.Reflection;
 using System.Text.Json;
+using AiMedical.Bot.Host.Hosting;
 using AiMedical.Bot.Host.Routing;
 using AiMedical.Bot.Host.Transport;
+using AiMedical.Cli;
+using AiMedical.ClinicalEngine.Standardization;
+using AiMedical.ClinicalEngine.Terminology;
 using AiMedical.Domain.Clinical;
 using AiMedical.Domain.Configuration;
 using AiMedical.Domain.ControlPlane;
+using AiMedical.Domain.Observability;
 using AiMedical.Domain.Ports;
 using AiMedical.Domain.Primitives;
+using AiMedical.Domain.Standardization;
 using AiMedical.Grounding.Connectors;
 using AiMedical.Grounding.Orchestration;
 using AiMedical.Grounding.Security;
@@ -18,6 +24,7 @@ using AiMedical.Harness.Clinical;
 using AiMedical.Harness.Inference;
 using AiMedical.Harness.Localization;
 using AiMedical.Harness.Security;
+using AiMedical.Storage.Catalog;
 using AiMedical.Storage.Migrations;
 using AiMedical.Storage.Pdf;
 using AiMedical.Storage.Repositories;
@@ -263,6 +270,32 @@ public sealed class GroundingAndHarnessSafetyTests : IDisposable
     }
 
     [Fact]
+    public void DialogueModel_HostAndCliBindIndependentChatAndClinicalReasoningEfforts()
+    {
+        var env = _workspace.CreateCliEnvironment();
+        env["AIMED__INFERENCE__MODE"] = "copilot";
+        env["AIMED__INFERENCE__MODEL"] = "clinical-model";
+        env["AIMED__INFERENCE__DIALOGUEMODEL"] = "chat-model";
+        env["AIMED__INFERENCE__DIALOGUEREASONINGEFFORT"] = "medium";
+        env["AIMED__INFERENCE__CLINICALREASONINGEFFORT"] = "high";
+        var options = BotHostCommandLine.BindCredentialsAndInferenceOptions(env).Inference;
+        Assert.True(CliConfigurationResolver.TryBindInferenceOptions(env, out var cli, out _));
+        Assert.Equal(options.DialogueReasoningEffort, cli.DialogueReasoningEffort);
+        Assert.Equal(options.ClinicalReasoningEffort, cli.ClinicalReasoningEffort);
+        var harness = new CopilotHarnessOptions { EmptyJailDirectory = _workspace.CreateChildDirectory("effort-jail"), Inference = options };
+        var factory = new SessionInferenceOptionsFactory();
+        CreateSessionOptions Session(AgentRoleKind role, AgentModelSlot slot) =>
+            factory.CreateSessionOptions(harness, new AgentTurnRequest(role, slot, "Instructions", "Question", [], "en"), TestContext.Current.CancellationToken);
+        var dialogue = Session(AgentRoleKind.ClinicalDialogue, AgentModelSlot.PrimaryDialogue);
+        var review = Session(AgentRoleKind.ClinicalConsultation, AgentModelSlot.PrimaryReasoning);
+        Assert.Equal("chat-model", dialogue.Model);
+        Assert.Equal("medium", dialogue.Inference?.ReasoningEffort);
+        Assert.Equal("clinical-model", review.Model);
+        Assert.Equal("high", review.Inference?.ReasoningEffort);
+        Assert.Equal("low", Session(AgentRoleKind.ClinicalEntailmentVerifier, AgentModelSlot.VerifierEntailment).Inference?.ReasoningEffort);
+    }
+
+    [Fact]
     [Trait("Tier", "Unit")]
     [SuppressMessage("Minor Code Smell", "S1075:URIs should not be hardcoded", Justification = "Synthetic ADR-008/ADR-010 loopback/remote test endpoints.")]
     public void SessionInferenceOptionsFactory_CopilotAndOpenAiCompatibleModes_EnforceLoopbackAndRemoteHttpsRules()
@@ -482,6 +515,237 @@ public sealed class GroundingAndHarnessSafetyTests : IDisposable
         Assert.True(new LanguageMirroringService().VerifyClinicalAdviceLocale(russianTurn.Advice, "ru").IsCompliant);
         Assert.NotEmpty(evidenceProvider.CapturedQueries);
         Assert.All(evidenceProvider.CapturedQueries, q => Assert.True(new OutboundPhiQueryFirewall().ValidateQuery(q).IsAllowed));
+    }
+
+    [Fact]
+    public async Task LatestLab_QuotesOnlyLatestActiveResult_InThePatientsLanguageWithoutModelCalls_Async()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        using var keyManager = new VaultKeyManager(_workspace.CreateChildDirectory("latest-lab"));
+        var factory = new SqlCipherConnectionFactory(keyManager);
+        await ControlPlaneSchemaMigrator.MigrateAsync(factory, _workspace.Clock, ct).ConfigureAwait(true);
+        (Guid userId, PatientProfile patient) = await SeedAdultCzechLabAndBiotinVaultAsync(factory).ConfigureAwait(true);
+        var scope = new SqlitePatientClinicalScope(
+            new PatientExecutionScope(userId, patient.PatientId, PatientRelationship.Self, patient.DateOfBirth, patient.SexAtBirth, "en"), factory, _workspace.Clock);
+        var evidence = new StaticBiomedicalEvidenceProvider(_workspace.Clock);
+        using var transport = ScriptedCopilotAgentTransport.CreateDefaultGroundedTransport(evidence, _workspace.Clock);
+        var engine = new ClinicalHarnessOrchestrator(transport, evidence, _workspace.Clock, ontologyCatalog: new EmbeddedLoincRxNormCatalog());
+        Guid tshId = Assert.Single(await scope.GetLabObservationsAsync(null, null, null, 2, ct).ConfigureAwait(true)).ObservationId;
+        (string Question, string Locale, string Expected)[] queries =
+        [
+            ("What was my most recent TSH result?", "en", "TSH: 0.03 mIU/L (2026-11-30)."),
+            ("Какой у меня последний ТТГ?", "ru", "ТТГ: 0,03 mIU/L (2026-11-30)."),
+            ("Jaké bylo moje poslední TSH?", "cs", "TSH: 0,03 mIU/L (2026-11-30)."),
+        ];
+        foreach ((string question, string locale, string expected) in queries)
+        {
+            ClinicalTurnResultDto result = await engine.ExecuteTurnAsync(scope, question, ct: ct).ConfigureAwait(true);
+            Assert.Equal(ClinicalReplyRoute.LabLookup, result.Route);
+            Assert.Equal(locale, result.Advice.DetectedLocale);
+            Assert.Equal(expected, ClinicalReply.FromTurn(result).Text);
+            Assert.Equal(tshId, Assert.Single(Assert.Single(result.Advice.Claims).LabObservationIds));
+        }
+
+        var standardizer = new StandardizationEngine(TerminologyBundle.Default);
+        DateTimeOffset at = _workspace.Clock.GetUtcNow().AddHours(-6);
+        DateOnly date = DateOnly.FromDateTime(at.UtcDateTime);
+        StandardizedReadingResult corrected = standardizer.Standardize(new StandardizationDraftInput("TSH", "<0.01", "mIU/L", "0.4-4", LocalDate: date));
+        Guid amendedId = UuidV7.NewUuidV7(at);
+        _ = await scope.AppendSeriesObservationsAsync(
+            [new WriteSeriesObservationRequest(amendedId, corrected, ObservationKind.Measurement, "lab_report", at, date, SupersedesObservationId: tshId)], ct).ConfigureAwait(true);
+        ClinicalTurnResultDto amended = await engine.ExecuteTurnAsync(scope, "My latest TSH?", ct: ct).ConfigureAwait(true);
+        Assert.Equal("TSH: <0.01 mIU/L (2026-11-30).", ClinicalReply.FromTurn(amended).Text);
+        Assert.Equal(amendedId, Assert.Single(Assert.Single(amended.Advice.Claims).LabObservationIds));
+        Assert.Empty(await scope.GetLabObservationsAsync(null, null, null, 1, ct).ConfigureAwait(true));
+        Assert.Empty(transport.CapturedRequests);
+        Assert.Empty(evidence.CapturedQueries);
+    }
+
+    [Fact]
+    public async Task UploadReview_RequiresTheVisibleAnswerToUseAVerifiedReportFromThisPatient_Async()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        using var keyManager = new VaultKeyManager(_workspace.CreateChildDirectory("report-focus"));
+        var factory = new SqlCipherConnectionFactory(keyManager);
+        await ControlPlaneSchemaMigrator.MigrateAsync(factory, _workspace.Clock, ct).ConfigureAwait(true);
+        (Guid userId, PatientProfile patient) = await SeedAdultCzechLabAndBiotinVaultAsync(factory).ConfigureAwait(true);
+        var scope = new SqlitePatientClinicalScope(
+            new PatientExecutionScope(userId, patient.PatientId, PatientRelationship.Self, patient.DateOfBirth, patient.SexAtBirth, "en"), factory, _workspace.Clock);
+        var lab = Assert.Single(await scope.GetLabObservationsAsync(null, null, null, 1, ct).ConfigureAwait(true));
+        var evidence = new StaticBiomedicalEvidenceProvider(_workspace.Clock);
+        using var transport = new ScriptedCopilotAgentTransport((request, _) =>
+        {
+            bool corrected = request.ScrubbedUserPrompt.Contains("MISSING_UPLOAD_SOURCE", StringComparison.Ordinal);
+            var generic = new ClinicalClaimDto(UuidV7.NewUuidV7(), ClinicalAdviceSection.Summary, ClinicalClaimKind.PatientObservation,
+                "This is a generic response.", [], ["report:current"], []);
+            var cited = new ClinicalClaimDto(UuidV7.NewUuidV7(), corrected ? ClinicalAdviceSection.Summary : ClinicalAdviceSection.Labs,
+                ClinicalClaimKind.PatientObservation, "Your report lists TSH at 0.03 mIU/L.", [lab.ObservationId], [], []);
+            return Task.FromResult<object>(new GroundedClinicalAdviceDto("en", false, null, corrected ? [cited] : [generic, cited],
+                [], SafetyDisclaimers.GetClinicalDisclaimer("en")));
+        });
+        var engine = new ClinicalHarnessOrchestrator(transport, evidence, _workspace.Clock);
+        var question = new ClinicalConversationRequest("What does this say?") { FocusDocumentIds = [lab.DocumentId!.Value] };
+        var answer = await engine.RespondAsync(scope, question, ct).ConfigureAwait(true);
+        Assert.Equal("Your report lists TSH at 0.03 mIU/L.", answer.Reply.Text);
+        Assert.Equal(2, transport.CapturedRequests.Count);
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            engine.RespondAsync(scope, question with { FocusDocumentIds = [lab.DocumentId.Value, UuidV7.NewUuidV7()] }, ct)).ConfigureAwait(true);
+        Assert.Equal(2, transport.CapturedRequests.Count);
+    }
+
+    [Fact]
+    public async Task Dialogue_RealObservationIdCannotGroundAWrongNumberUnitComparatorOrDate_Async()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        using var keyManager = new VaultKeyManager(_workspace.CreateChildDirectory("misquoted-lab"));
+        var factory = new SqlCipherConnectionFactory(keyManager);
+        await ControlPlaneSchemaMigrator.MigrateAsync(factory, _workspace.Clock, ct).ConfigureAwait(true);
+        (Guid userId, PatientProfile patient) = await SeedAdultCzechLabAndBiotinVaultAsync(factory).ConfigureAwait(true);
+        var scope = new SqlitePatientClinicalScope(
+            new PatientExecutionScope(userId, patient.PatientId, PatientRelationship.Self, patient.DateOfBirth, patient.SexAtBirth, "en"), factory, _workspace.Clock);
+        Guid labId = Assert.Single(await scope.GetLabObservationsAsync(null, null, null, 1, ct).ConfigureAwait(true)).ObservationId;
+        var evidence = new StaticBiomedicalEvidenceProvider(_workspace.Clock);
+        string[] misquotes = ["99 mIU/L", "0.03 mg/L", ">0.03 mIU/L", "0.03 mIU/L on 2026-11-01", "99"];
+        foreach (string misquote in misquotes)
+        {
+            using var transport = new ScriptedCopilotAgentTransport((req, token) => req.Role == AgentRoleKind.ClinicalDialogue
+                ? Task.FromResult<object>(new ClinicalDialogueDecisionDto(false, $"Your TSH was {misquote}.", [$"obs:{labId:D}"]))
+                : ScriptedCopilotAgentTransport.DispatchDefaultRoleAsync(req, evidence, _workspace.Clock, token));
+            var engine = new ClinicalHarnessOrchestrator(transport, evidence, _workspace.Clock);
+            var answer = await engine.RespondAsync(scope, new("What did the report list for TSH?"), ct).ConfigureAwait(true);
+            Assert.Equal(ClinicalReplyRoute.ClinicalReview, answer.Route);
+            Assert.DoesNotContain(misquote, answer.Reply.Text, StringComparison.Ordinal);
+        }
+    }
+
+    [Fact]
+    public async Task LatestLab_DoesNotGuessBetweenSimultaneousConflictingReports_OrQuoteCriticalValuesAsRoutine_Async()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        using var keyManager = new VaultKeyManager(_workspace.CreateChildDirectory("ambiguous-lab"));
+        var factory = new SqlCipherConnectionFactory(keyManager);
+        await ControlPlaneSchemaMigrator.MigrateAsync(factory, _workspace.Clock, ct).ConfigureAwait(true);
+        (Guid userId, PatientProfile patient) = await SeedAdultCzechLabAndBiotinVaultAsync(factory).ConfigureAwait(true);
+        var scope = new SqlitePatientClinicalScope(
+            new PatientExecutionScope(userId, patient.PatientId, PatientRelationship.Self, patient.DateOfBirth, patient.SexAtBirth, "en"), factory, _workspace.Clock);
+        var evidence = new StaticBiomedicalEvidenceProvider(_workspace.Clock);
+        using var transport = ScriptedCopilotAgentTransport.CreateDefaultGroundedTransport(evidence, _workspace.Clock);
+        var engine = new ClinicalHarnessOrchestrator(transport, evidence, _workspace.Clock, ontologyCatalog: new EmbeddedLoincRxNormCatalog());
+        var standardizer = new StandardizationEngine(TerminologyBundle.Default);
+        DateTimeOffset at = _workspace.Clock.GetUtcNow().AddDays(-2);
+        DateOnly date = DateOnly.FromDateTime(at.UtcDateTime);
+        WriteSeriesObservationRequest Hb(string value, DateTimeOffset instant) => new(UuidV7.NewUuidV7(instant),
+            standardizer.Standardize(new StandardizationDraftInput("Hemoglobin", value, "g/L", "130-175", LocalDate: date)),
+            ObservationKind.Measurement, "lab_report", instant, date);
+        _ = await scope.AppendSeriesObservationsAsync([Hb("132", at), Hb("151", at)], ct).ConfigureAwait(true);
+        var ambiguous = await engine.RespondAsync(scope, new("What was my last hemoglobin?"), ct).ConfigureAwait(true);
+        Assert.Equal(ClinicalReplyRoute.ClinicalReview, ambiguous.Route);
+        Assert.Equal(AgentRoleKind.ClinicalConsultation, Assert.Single(transport.CapturedRequests).Role);
+
+        var critical = Hb("60", at.AddHours(1));
+        _ = await scope.AppendSeriesObservationsAsync([critical], ct).ConfigureAwait(true);
+        var urgent = await engine.RespondAsync(scope, new("What was my last hemoglobin?"), ct).ConfigureAwait(true);
+        Assert.Equal(ClinicalReplyRoute.Emergency, urgent.Route);
+        Assert.Equal(critical.ObservationId, Assert.Single(urgent.Conversation!.OpenCriticalLabIds));
+        Assert.NotNull(urgent.Reply.EmergencyBanner);
+        var followUp = await engine.RespondAsync(scope, new("What does that mean?") { PreviousConversation = urgent.Conversation }, ct).ConfigureAwait(true);
+        Assert.Contains("earlier critical result", followUp.Reply.EmergencyBanner, StringComparison.Ordinal);
+        _ = await scope.AppendSeriesObservationsAsync([Hb("148", at.AddHours(2))], ct).ConfigureAwait(true);
+        var resolved = await engine.RespondAsync(scope, new("My last hemoglobin?") { PreviousConversation = followUp.Conversation }, ct).ConfigureAwait(true);
+        Assert.Null(resolved.Reply.EmergencyBanner);
+        Assert.Contains("148 g/L", resolved.Reply.Body, StringComparison.Ordinal);
+        Assert.Empty(resolved.Conversation!.OpenCriticalLabIds);
+    }
+
+    [Fact]
+    public void CriticalLab_OnlyAStrictlyLaterComparableConfirmedNormalSupersedesAnAlert()
+    {
+        DateTimeOffset now = _workspace.Clock.GetUtcNow();
+        var age = ExactClinicalAge.FromBirthDate(new DateOnly(1984, 5, 12), DateOnly.FromDateTime(now.UtcDateTime));
+        LabObservationRecord critical = Potassium(UuidV7.NewUuidV7(now), UuidV7.NewUuidV7(now), now.AddHours(-1), 7.2m);
+        LabObservationRecord normal = Potassium(critical.PatientId, UuidV7.NewUuidV7(now), now, 4.1m);
+        LabObservationRecord[] nonComparable =
+        [
+            normal with { PatientId = UuidV7.NewUuidV7(now) },
+            normal with { SpecimenMatrix = SpecimenMatrix.UrineSpot },
+            normal with { AssayMethodology = AssayMethodology.Enzymatic },
+            normal with { LoincCode = new LoincCode("3016-3") },
+            normal with { LoincMappingStatus = LoincMappingStatus.Provisional },
+            normal with { CanonicalUcumUnit = new UcumUnit("mg/L") },
+            normal with { ValueComparator = "<" },
+            normal with { SpecimenCollectedAtUtc = critical.SpecimenCollectedAtUtc },
+            normal with { LabPrintedAbnormalFlag = LabAbnormalityClassification.High },
+            normal with { NumericValueCanonical = null },
+        ];
+        foreach (LabObservationRecord other in nonComparable)
+        {
+            var flags = ClinicalRedFlagDetector.Detect(null, age, [critical, other]);
+            Assert.Contains(critical.ObservationId, flags.TriggeringObservationIds);
+            Assert.Empty(flags.SupersededCriticalIds);
+        }
+
+        var resolved = ClinicalRedFlagDetector.Detect(null, age, [normal, critical]);
+        Assert.False(resolved.IsEmergencyTriggered);
+        Assert.Equal(critical.ObservationId, Assert.Single(resolved.SupersededCriticalIds));
+        Assert.True(ClinicalRedFlagDetector.Detect("I have chest pain", age, [critical, normal]).HasAcuteSymptomRedFlag);
+    }
+
+    private static LabObservationRecord Potassium(Guid patientId, Guid docId, DateTimeOffset collectedAt, decimal value) =>
+        new(UuidV7.NewUuidV7(collectedAt), patientId, docId, collectedAt, new LoincCode("2823-3"), LoincMappingStatus.Canonical,
+            "Potassium", "K", SpecimenMatrix.SerumOrPlasma, FastingStatus.Fasting, AssayMethodology.IonSelectiveElectrode,
+            "=", value, "mmol/L", value, new UcumUnit("mmol/L"), null, 3.5m, 5.1m, "3.5-5.1", null,
+            value > 5.1m ? LabAbnormalityClassification.High : LabAbnormalityClassification.Normal,
+            3.5m, 5.1m, ReferenceRangeSource.LabPrinted, 15542, ClinicalMode.Adult, 1m, collectedAt);
+
+    [Fact]
+    public async Task CriticalLab_UnresolvedResultKeepsUrgencyWithoutRepeatingTheInitialBanner_Async()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        using var keyManager = new VaultKeyManager(_workspace.CreateChildDirectory("open-critical"));
+        var factory = new SqlCipherConnectionFactory(keyManager);
+        await ControlPlaneSchemaMigrator.MigrateAsync(factory, _workspace.Clock, ct).ConfigureAwait(true);
+        (Guid userId, PatientProfile patient) = await SeedAdultCzechLabAndBiotinVaultAsync(factory).ConfigureAwait(true);
+        var scope = new SqlitePatientClinicalScope(
+            new PatientExecutionScope(userId, patient.PatientId, PatientRelationship.Self, patient.DateOfBirth, patient.SexAtBirth, "en"), factory, _workspace.Clock);
+        var evidence = new StaticBiomedicalEvidenceProvider(_workspace.Clock);
+        using var transport = ScriptedCopilotAgentTransport.CreateDefaultGroundedTransport(evidence, _workspace.Clock);
+        var engine = new ClinicalHarnessOrchestrator(transport, evidence, _workspace.Clock, ontologyCatalog: new EmbeddedLoincRxNormCatalog());
+        ClinicalDocumentRecord template = Assert.Single(await scope.GetClinicalDocumentsAsync(1, ct).ConfigureAwait(true));
+        var vault = new SqliteMedicalVaultRepository(factory, _workspace.Clock);
+        async Task<Guid> AddResultAsync(decimal value, char hash, int hours)
+        {
+            DateTimeOffset at = _workspace.Clock.GetUtcNow().AddHours(hours);
+            Guid blob = UuidV7.NewUuidV7(at);
+            var doc = template with
+            {
+                DocumentId = UuidV7.NewUuidV7(at),
+                BlobId = blob,
+                BlobSha256Hex = new string(hash, 64),
+                BlobRelativePath = $"blobs/{blob:D}.enc",
+                SpecimenOrExamAtUtc = at,
+                ReportedAtUtc = at,
+            };
+            LabObservationRecord potassium = Potassium(patient.PatientId, doc.DocumentId, at, value);
+            await vault.CommitVerifiedDocumentWithObservationsAsync(userId, doc, [potassium], ct).ConfigureAwait(false);
+            return potassium.ObservationId;
+        }
+
+        Guid critical = await AddResultAsync(7.2m, 'b', -3).ConfigureAwait(true);
+        var first = await engine.RespondAsync(scope, new("My latest potassium?"), ct).ConfigureAwait(true);
+        Assert.Equal(ClinicalReplyRoute.Emergency, first.Route);
+        Assert.Equal(critical, Assert.Single(first.Conversation!.OpenCriticalLabIds));
+        Assert.Contains("URGENT MEDICAL ESCALATION", first.Reply.EmergencyBanner, StringComparison.Ordinal);
+        var next = await engine.RespondAsync(scope, new("What now?") { PreviousConversation = first.Conversation }, ct).ConfigureAwait(true);
+        Assert.Contains("earlier critical result", next.Reply.EmergencyBanner, StringComparison.Ordinal);
+        Assert.Equal(critical, Assert.Single(next.Conversation!.OpenCriticalLabIds));
+        var acute = await engine.RespondAsync(scope, new("I have chest pain") { PreviousConversation = next.Conversation }, ct).ConfigureAwait(true);
+        Assert.Equal(first.Reply.EmergencyBanner, acute.Reply.EmergencyBanner);
+        _ = await AddResultAsync(4.1m, 'c', -1).ConfigureAwait(true);
+        var final = await engine.RespondAsync(scope, new("What was my last potassium?") { PreviousConversation = acute.Conversation }, ct).ConfigureAwait(true);
+        Assert.Equal(ClinicalReplyRoute.LabLookup, final.Route);
+        Assert.Null(final.Reply.EmergencyBanner);
+        Assert.Empty(final.Conversation!.OpenCriticalLabIds);
+        Assert.Contains("4.1 mmol/L", final.Reply.Body, StringComparison.Ordinal);
     }
 
     [Fact]

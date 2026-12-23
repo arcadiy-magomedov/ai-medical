@@ -813,6 +813,8 @@ public sealed class StorageAndCliTests : IDisposable
     [Theory]
     [Trait("Tier", "Unit")]
     [InlineData("AIMED__INFERENCE__MODE", "bogus")]
+    [InlineData("AIMED__INFERENCE__DIALOGUEREASONINGEFFORT", "bogus")]
+    [InlineData("AIMED__INFERENCE__CLINICALREASONINGEFFORT", "bogus")]
     [InlineData("AIMED__INFERENCE__AUTH", "bogus")]
     [InlineData("AIMED__INFERENCE__WIREAPI", "bogus")]
     [InlineData("AIMED__INFERENCE__ALLOWLOOPBACKHTTP", "notabool")]
@@ -827,6 +829,8 @@ public sealed class StorageAndCliTests : IDisposable
         env[invalidEnvVarName] = invalidValue;
 
         Assert.Throws<FormatException>(() => BotHostCommandLine.BindCredentialsAndInferenceOptions(env));
+        Assert.False(CliConfigurationResolver.TryBindInferenceOptions(env, out _, out var errors));
+        Assert.Contains(errors, e => e.Contains(invalidEnvVarName, StringComparison.Ordinal));
 
         using var stdout = new StringWriter();
         using var stderr = new StringWriter();

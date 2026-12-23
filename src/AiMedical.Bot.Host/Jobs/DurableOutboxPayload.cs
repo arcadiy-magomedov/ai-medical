@@ -1,3 +1,4 @@
+using AiMedical.Domain.Observability;
 using AiMedical.Harness.Clinical;
 
 namespace AiMedical.Bot.Host.Jobs;
@@ -26,7 +27,15 @@ internal sealed record DurableOutboxPayload(
     /// <summary>Identifier of a private plan preparation job created only when the question is delivered.</summary>
     public Guid? ReviewJobId { get; init; }
 
-    internal static DurableOutboxPayload FromClinicalReply(string markdown, ClinicalConversationResponse result, DateTimeOffset nowUtc)
+    /// <summary>Outstanding review from an earlier turn. Never enqueue this job twice.</summary>
+    public Guid? PendingReviewId { get; init; }
+
+    public ClinicalReplyRoute Route { get; init; }
+
+    public DateTimeOffset? ReceivedAtUtc { get; init; }
+
+    internal static DurableOutboxPayload FromClinicalReply(
+        string markdown, ClinicalConversationResponse result, DateTimeOffset receivedAtUtc, Guid? pendingReviewId, Guid? previousConcernId)
     {
         string[] charts = result.Reply.RequestedCharts
             .Select(static c => c.LoincCode?.Value)
@@ -36,7 +45,11 @@ internal sealed record DurableOutboxPayload(
         return new DurableOutboxPayload(markdown, charts)
         {
             Conversation = result.Conversation,
-            ReviewJobId = result.PrepareReview ? Domain.Primitives.UuidV7.NewUuidV7(nowUtc) : null,
+            Route = result.Route,
+            ReceivedAtUtc = receivedAtUtc,
+            ReviewJobId = result.PrepareReview ? Domain.Primitives.UuidV7.NewUuidV7(receivedAtUtc) : null,
+            PendingReviewId = !result.PrepareReview && result.Route is ClinicalReplyRoute.Dialogue or ClinicalReplyRoute.FollowUp or ClinicalReplyRoute.LabLookup
+                && result.Conversation?.ConcernId == previousConcernId ? pendingReviewId : null,
         };
     }
 }

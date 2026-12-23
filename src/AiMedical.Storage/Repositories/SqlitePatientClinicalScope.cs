@@ -1,3 +1,4 @@
+using System.Text.Json;
 using AiMedical.Domain.Clinical;
 using AiMedical.Domain.Primitives;
 using AiMedical.Storage.Internal;
@@ -122,6 +123,10 @@ public sealed partial class SqlitePatientClinicalScope : IPatientClinicalScope
                        age_days_at_observation, clinical_mode_at_obs, extraction_confidence, created_at_utc
                 FROM lab_observations
                 WHERE patient_id = $patient_id
+                  AND NOT EXISTS (
+                      SELECT 1 FROM observations o
+                      WHERE o.patient_id = $patient_id AND o.observation_id = lab_observations.observation_id
+                        AND o.record_status <> 'final')
                   AND ($loinc IS NULL OR loinc_code = $loinc)
                   AND ($from_utc IS NULL OR specimen_collected_at_utc >= $from_utc)
                   AND ($to_utc IS NULL OR specimen_collected_at_utc <= $to_utc)
@@ -221,7 +226,7 @@ public sealed partial class SqlitePatientClinicalScope : IPatientClinicalScope
                 );
                 """;
             BindAnthropometricInsertParameters(cmd, measurementId, computedBmi, request);
-            await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            await ExecutePatientMutationAsync(connection, cmd, ct).ConfigureAwait(false);
 
             return new AnthropometricEntry(
                 MeasurementId: measurementId,
@@ -240,6 +245,18 @@ public sealed partial class SqlitePatientClinicalScope : IPatientClinicalScope
                 SourceDocumentId: null,
                 Notes: request.Notes,
                 RecordedAtUtc: request.RecordedAtUtc);
+        }
+    }
+
+    private async Task ExecutePatientMutationAsync(SqliteConnection connection, SqliteCommand cmd, CancellationToken ct)
+    {
+        var tx = (SqliteTransaction)await connection.BeginTransactionAsync(ct).ConfigureAwait(false);
+        await using (tx.ConfigureAwait(false))
+        {
+            cmd.Transaction = tx;
+            _ = await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            await IncrementVaultMutationSeqAsync(connection, tx, ct).ConfigureAwait(false);
+            await tx.CommitAsync(ct).ConfigureAwait(false);
         }
     }
 
@@ -607,7 +624,7 @@ public sealed partial class SqlitePatientClinicalScope : IPatientClinicalScope
             cmd.Parameters.AddWithValue("$linked_regimen", SqliteValueCodec.FormatNullableGuid(request.LinkedRegimenId));
             cmd.Parameters.AddWithValue("$notes", SqliteValueCodec.FormatNullableString(request.Notes));
             cmd.Parameters.AddWithValue("$recorded_utc", SqliteValueCodec.FormatUtc(request.RecordedAtUtc));
-            await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            await ExecutePatientMutationAsync(connection, cmd, ct).ConfigureAwait(false);
 
             return new SymptomEpisodeRecord(
                 EpisodeId: episodeId,
@@ -627,9 +644,20 @@ public sealed partial class SqlitePatientClinicalScope : IPatientClinicalScope
     }
 
     /// <inheritdoc />
-    public async Task<IReadOnlyList<ClinicalDocumentRecord>> GetClinicalDocumentsAsync(
-        int maxResults,
-        CancellationToken ct)
+    public Task<IReadOnlyList<ClinicalDocumentRecord>> GetClinicalDocumentsAsync(int maxResults, CancellationToken ct) =>
+        ReadVerifiedDocumentsAsync(maxResults, null, ct);
+
+    /// <inheritdoc />
+    public Task<IReadOnlyList<ClinicalDocumentRecord>> GetClinicalDocumentsByIdAsync(IReadOnlyCollection<Guid> documentIds, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(documentIds);
+        return documentIds.Count == 0
+            ? Task.FromResult<IReadOnlyList<ClinicalDocumentRecord>>([])
+            : ReadVerifiedDocumentsAsync(documentIds.Count, JsonSerializer.Serialize(documentIds), ct);
+    }
+
+    private async Task<IReadOnlyList<ClinicalDocumentRecord>> ReadVerifiedDocumentsAsync(
+        int maxResults, string? documentIdsJson, CancellationToken ct)
     {
         ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(maxResults, 0);
 
@@ -645,10 +673,16 @@ public sealed partial class SqlitePatientClinicalScope : IPatientClinicalScope
                        extracted_header_name, extracted_header_dob, ingested_at_utc, extracted_redacted_text
                 FROM clinical_documents
                 WHERE patient_id = $patient_id AND verification_state = 'verified'
+                  AND ($documents IS NULL OR (
+                      document_id IN (SELECT value FROM json_each($documents)) AND NOT EXISTS (
+                          SELECT 1 FROM extractions e
+                          WHERE e.patient_id = $patient_id AND e.source_document_id = clinical_documents.document_id
+                            AND e.review_state = 'awaiting_user_confirmation')))
                 ORDER BY coalesce(specimen_or_exam_at_utc, ingested_at_utc) DESC, document_id ASC
                 LIMIT $limit;
                 """;
             cmd.Parameters.AddWithValue("$patient_id", _canonicalPatientId);
+            cmd.Parameters.AddWithValue("$documents", SqliteValueCodec.FormatNullableString(documentIdsJson));
             cmd.Parameters.AddWithValue("$limit", maxResults);
 
             List<ClinicalDocumentRecord> documents = [];

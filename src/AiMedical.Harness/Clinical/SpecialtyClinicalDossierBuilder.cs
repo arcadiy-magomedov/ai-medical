@@ -80,7 +80,7 @@ internal static class SpecialtyClinicalDossierBuilder
 
     internal static bool HasActiveGlp1Therapy(IReadOnlyList<MedicationRegimenRecord> meds, IReadOnlyList<MedicationPlanRecord> plans)
     {
-        foreach (MedicationRegimenRecord m in meds.Where(static r => r.ActiveUntilUtc is null))
+        foreach (MedicationRegimenRecord m in meds)
         {
             string combined = $"{m.CanonicalNameEn} {m.RawDisplayName}".ToUpperInvariant();
             if (Array.Exists(_glp1Tokens, t => combined.Contains(t, StringComparison.Ordinal)))
@@ -156,7 +156,7 @@ internal static class SpecialtyClinicalDossierBuilder
             sb.AppendLine(CultureInfo.InvariantCulture, $"- Anthropometrics/BP: Weight={latestAnthro.WeightKg} kg, BMI={latestAnthro.BmiKgPerM2}, Waist={latestAnthro.WaistCm} cm, BP={latestAnthro.SystolicBpMmHg}/{latestAnthro.DiastolicBpMmHg} mmHg");
         }
 
-        string activeMeds = string.Join(", ", meds.Where(static m => m.ActiveUntilUtc is null).Select(m => piiScrubber.Scrub(m.CanonicalNameEn ?? m.RawDisplayName, knownNames)));
+        string activeMeds = string.Join(", ", meds.Select(m => piiScrubber.Scrub(m.CanonicalNameEn ?? m.RawDisplayName, knownNames)));
         sb.AppendLine(CultureInfo.InvariantCulture, $"- ActivePharmacotherapy: {(activeMeds.Length > 0 ? activeMeds : "none recorded")}");
         return sb.ToString().TrimEnd();
     }
@@ -283,7 +283,7 @@ internal static class SpecialtyClinicalDossierBuilder
         sb.AppendLine(CultureInfo.InvariantCulture, $"- SafetyScreen [{redFlags.CalculationProvenanceId}]: DeficitBlocked={redFlags.Value?.AutonomousCaloricDeficitBlocked}, Triggers=[{string.Join(", ", redFlags.Value?.TriggerCodes ?? [])}]");
 
         CalculationOutcome<DrugNutrientEvaluationResult> drugNutr = NutritionCalculators.EvaluateDrugNutrientInteractions(
-            new DrugNutrientEvaluationInput(meds, v2Plans, null, serumK, latestEgfr));
+            new DrugNutrientEvaluationInput(meds, v2Plans, null, serumK, latestEgfr, nowUtc));
         ledger.RecordCalculation(drugNutr.CalculationProvenanceId, string.Create(CultureInfo.InvariantCulture, $"DrugNutrientInteractions(Count={drugNutr.Value?.Interactions.Count ?? 0})"));
         if (drugNutr.Value is { Interactions.Count: > 0 } dni)
         {
@@ -396,7 +396,7 @@ internal static class SpecialtyClinicalDossierBuilder
             referralSignals.Add("nutritionist(MNT_Anthropometric_Or_Renal_Indication)");
         }
 
-        sb.AppendLine(CultureInfo.InvariantCulture, $"- AbnormalLabCount: {labs.Count(static l => l.EvaluatedAbnormalFlag != LabAbnormalityClassification.Normal)} of {labs.Count}; ActiveMedications: {meds.Count(static m => m.ActiveUntilUtc is null)}");
+        sb.AppendLine(CultureInfo.InvariantCulture, $"- AbnormalLabCount: {labs.Count(static l => l.EvaluatedAbnormalFlag != LabAbnormalityClassification.Normal)} of {labs.Count}; ActiveMedications: {meds.Count}");
         sb.AppendLine(CultureInfo.InvariantCulture, $"- SubspecialtyReferralScreeningSignals: {(referralSignals.Count > 0 ? string.Join(", ", referralSignals) : "none_flagged_automatically")}");
         return sb.ToString().TrimEnd();
     }

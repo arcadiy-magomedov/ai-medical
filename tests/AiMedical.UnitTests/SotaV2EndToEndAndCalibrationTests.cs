@@ -86,6 +86,9 @@ public sealed partial class SotaV2EndToEndAndCalibrationTests : IDisposable
             userId, jobId, worker2.LeaseGeneration, "{\"text\":\"verified\"}", tExpired, ct).ConfigureAwait(true);
         Assert.True(freshWorker2Outbox);
 
+        Assert.Empty(await repo.ListClaimableJobsAsync(userId, tExpired.AddSeconds(1), 10, ct).ConfigureAwait(true));
+        Assert.Null(await repo.TryClaimJobAsync(userId, jobId, "recovery", TimeSpan.FromSeconds(30), tExpired.AddSeconds(1), ct).ConfigureAwait(true));
+        Assert.Equal(jobId, Assert.Single(await repo.ListClaimableJobsAsync(userId, tExpired.AddSeconds(30), 10, ct).ConfigureAwait(true)).JobId);
         Assert.True(await repo.TryMarkCompletedAsync(userId, jobId, worker2.LeaseGeneration, 777, tExpired.AddSeconds(1), ct).ConfigureAwait(true));
     }
 

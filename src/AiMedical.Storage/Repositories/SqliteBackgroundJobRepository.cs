@@ -26,6 +26,12 @@ public sealed class SqliteBackgroundJobRepository : IBackgroundJobRepository
         FROM background_jobs
         """;
 
+    // The live worker retains ownership between staging the outbox and confirming delivery.
+    private const string ClaimableJobSql = """
+        (job_status = 'queued' OR
+         (job_status IN ('running', 'ready_to_deliver') AND (lease_expires_at_utc IS NULL OR lease_expires_at_utc <= $now)))
+        """;
+
     private readonly SqlCipherConnectionFactory _connectionFactory;
     private readonly IControlPlaneRepository _controlPlane;
     private readonly TimeProvider _timeProvider;
@@ -178,12 +184,8 @@ public sealed class SqliteBackgroundJobRepository : IBackgroundJobRepository
                     lease_expires_at_utc = $expires,
                     attempt_count = attempt_count + 1,
                     updated_at_utc = $now
-                WHERE job_id = $job_id
-                  AND (
-                      job_status IN ('queued', 'ready_to_deliver')
-                      OR (job_status = 'running' AND (lease_expires_at_utc IS NULL OR lease_expires_at_utc <= $now))
-                  );
-                """;
+                WHERE job_id = $job_id AND
+                """ + ClaimableJobSql;
             cmd.Parameters.AddWithValue("$owner", workerOwnerId);
             cmd.Parameters.AddWithValue("$expires", expiresIso);
             cmd.Parameters.AddWithValue("$now", nowIso);
@@ -210,13 +212,7 @@ public sealed class SqliteBackgroundJobRepository : IBackgroundJobRepository
         await using (connection.ConfigureAwait(false))
         {
             using SqliteCommand cmd = connection.CreateCommand();
-            cmd.CommandText = SelectJobColumnsSql + """
-
-                WHERE job_status IN ('queued', 'ready_to_deliver')
-                   OR (job_status = 'running' AND (lease_expires_at_utc IS NULL OR lease_expires_at_utc <= $now))
-                ORDER BY created_at_utc ASC
-                LIMIT $limit;
-                """;
+            cmd.CommandText = SelectJobColumnsSql + " WHERE " + ClaimableJobSql + " ORDER BY created_at_utc ASC LIMIT $limit;";
             cmd.Parameters.AddWithValue("$now", nowIso);
             cmd.Parameters.AddWithValue("$limit", clamped);
 
@@ -267,6 +263,8 @@ public sealed class SqliteBackgroundJobRepository : IBackgroundJobRepository
                         updated_at_utc = $now
                     WHERE job_id = $job_id
                       AND lease_generation = $gen
+                      AND (current_stage <> 'prepare_plan' OR vault_mutation_seq_at_start = (
+                          SELECT vault_mutation_seq FROM patients WHERE patient_id = background_jobs.patient_id))
                       AND job_status = 'running';
                     """;
                 cmd.Parameters.AddWithValue("$stage", nextStage);

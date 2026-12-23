@@ -14,6 +14,9 @@ public sealed record ClinicalConversationRequest(string Message)
     /// <summary>Previous server checkpoint, loaded for the authorized patient and conversation only.</summary>
     public ClinicalConversationState? PreviousConversation { get; init; }
 
+    /// <summary>Host-selected verified documents that must be available to answer this turn, scoped to the authenticated patient.</summary>
+    public IReadOnlyList<Guid> FocusDocumentIds { get; init; } = [];
+
     /// <summary>Optional in-memory image observations.</summary>
     public IReadOnlyList<AgentImageAttachment>? Images { get; init; }
 

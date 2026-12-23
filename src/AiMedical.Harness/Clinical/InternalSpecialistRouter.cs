@@ -181,6 +181,7 @@ public static class InternalSpecialistRouter
 
         const string managementRule =
             "Reassess only the current concern and what has changed. Treat specialist pathways as internal checks, not an output checklist. " +
+            "The initial data is a recent sample, not the entire record. Query older documents, medications or individual series with the scoped tools before inferring absence or drawing conclusions about trends. " +
             "Put the complete brief answer and the most useful next step in the first summary claim. Put urgent warnings in interference_or_safety claims. " +
             "When useful, keep separately sourced working hypotheses under differentials, possible investigations under clinician_questions and follow-up under action_plan. " +
             "Keep hypotheses tentative. Before suggesting a test to discuss with a clinician, check for prior results and explain what it would change. " +

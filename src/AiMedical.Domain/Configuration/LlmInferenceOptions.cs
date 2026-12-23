@@ -29,6 +29,12 @@ public sealed record LlmInferenceOptions
     /// <summary>Optional low-latency model or deployment for dialogue. Defaults to <see cref="Model"/>.</summary>
     public string? DialogueModel { get; init; }
 
+    /// <summary>Reasoning effort for short conversational turns and record retrieval.</summary>
+    public InferenceReasoningEffort DialogueReasoningEffort { get; init; } = InferenceReasoningEffort.Low;
+
+    /// <summary>Reasoning effort for clinical analysis, including private background reviews.</summary>
+    public InferenceReasoningEffort ClinicalReasoningEffort { get; init; } = InferenceReasoningEffort.Medium;
+
     /// <summary>
     /// Gets the optional vision/multimodal extraction model override; defaults to <see cref="Model"/> when <see langword="null"/>.
     /// </summary>

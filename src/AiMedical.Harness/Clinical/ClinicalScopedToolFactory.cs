@@ -259,7 +259,7 @@ public static partial class ClinicalScopedToolFactory
                 int boundedMax = Math.Clamp(maxResults <= 0 ? 50 : maxResults, 1, 200);
                 LoincCode? filter = LoincCode.TryParse(loincCode, out LoincCode? parsed) ? parsed : null;
                 IReadOnlyList<LabObservationRecord> rows = await ctx.Scope
-                    .GetLabObservationsAsync(filter, null, null, boundedMax, ct)
+                    .GetLabObservationsAsync(filter, null, ctx.TimeProvider.GetUtcNow(), boundedMax, ct)
                     .ConfigureAwait(false);
                 ctx.Ledger.RecordObservations(rows);
                 return rows.Select(r => FormatObservationProjection(r, ctx)).ToArray();
@@ -279,6 +279,10 @@ public static partial class ClinicalScopedToolFactory
                 return meds.Select(m => new
                 {
                     RegimenId = UuidV7.FormatCanonical(m.RegimenId),
+                    Status = m.StatusAt(nowUtc),
+                    m.ActiveFromUtc,
+                    m.ActiveUntilUtc,
+                    m.WashoutUntilUtc,
                     CanonicalNameEn = m.CanonicalNameEn is null ? null : ctx.PiiScrubber.Scrub(m.CanonicalNameEn, ctx.KnownPatientNames),
                     RawDisplayName = ctx.PiiScrubber.Scrub(m.RawDisplayName, ctx.KnownPatientNames),
                     m.SingleDoseAmount,
@@ -289,7 +293,7 @@ public static partial class ClinicalScopedToolFactory
                 }).ToArray();
             },
             name: "get_medications_and_washouts",
-            description: "Loads active and washout-window medications and supplements (including Biotin) for the bound patient.");
+            description: "Loads current medications and supplements with status and dates. Set activeOrInWashoutOnly=false to include stopped and scheduled regimens. Only active means currently taken.");
 
     private static AIFunction CreateAnthropometricsTool(ClinicalScopedToolContext ctx) =>
         AIFunctionFactory.Create(

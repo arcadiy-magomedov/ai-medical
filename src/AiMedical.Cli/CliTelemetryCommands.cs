@@ -86,6 +86,11 @@ internal static class CliTelemetryCommands
             TelegramUpdatesTotal: updatesTotal,
             TurnGateWaitMs: gateWait,
             TurnLatencyMs: turnLat,
+            FirstReplyMsByRoute: events
+                .Where(static e => string.Equals(e.MetricName, AiMedicalTelemetry.TelegramFirstReplyMsMetric, StringComparison.Ordinal))
+                .GroupBy(static e => GetTagOrDefault(e.Tags, "route", "unknown"), StringComparer.Ordinal)
+                .OrderBy(static g => g.Key, StringComparer.Ordinal)
+                .ToDictionary(static g => g.Key, static g => ComputePercentiles(g.Select(static r => r.DurationMs).OfType<double>()), StringComparer.Ordinal),
             IngestionLatencyMs: ingestLat,
             LlmStageLatencyMs: llmLat,
             LlmStages: llmStages,
@@ -288,6 +293,11 @@ internal static class CliTelemetryCommands
 
     private static void AppendHumanCollectionLines(StringBuilder sb, TelemetrySummaryJsonResponseDto s)
     {
+        foreach ((string route, LatencyPercentilesDto latency) in s.FirstReplyMsByRoute)
+        {
+            sb.AppendLine(CultureInfo.InvariantCulture, $"First reply ({route}): n={latency.Count} p50={latency.P50Ms:0.##}ms p95={latency.P95Ms:0.##}ms");
+        }
+
         if (s.IngestionRoutes.Count > 0)
         {
             sb.AppendLine("Ingestion routes: " + string.Join(", ", s.IngestionRoutes.Select(static r =>
