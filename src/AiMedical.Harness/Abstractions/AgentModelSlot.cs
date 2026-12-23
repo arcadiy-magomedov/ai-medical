@@ -19,4 +19,7 @@ public enum AgentModelSlot
     /// Independent cross-model <c>OnAgentStop</c> safety and entailment verifier slot (<c>verifier/entailment</c> or <c>LlmInferenceOptions.VerifierModel</c>).
     /// </summary>
     VerifierEntailment = 2,
+
+    /// <summary>Low-latency patient dialogue using the primary provider and optional dialogue model override.</summary>
+    PrimaryDialogue = 3,
 }

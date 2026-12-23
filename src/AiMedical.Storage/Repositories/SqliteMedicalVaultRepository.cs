@@ -385,6 +385,11 @@ public sealed class SqliteMedicalVaultRepository
                     await InsertLabObservationInternalAsync(connection, sqliteTx, obs, ct).ConfigureAwait(false);
                 }
 
+                if (observations.Count == 0)
+                {
+                    await AdvancePatientRevisionAsync(connection, sqliteTx, canonicalPatientId, ct).ConfigureAwait(false);
+                }
+
                 await transaction.CommitAsync(ct).ConfigureAwait(false);
             }
         }
@@ -603,7 +608,15 @@ public sealed class SqliteMedicalVaultRepository
 
         await InsertMirroredV3ObservationRowAsync(connection, transaction, canonicalObsId, canonicalPatientId, obs, ct).ConfigureAwait(false);
         await InsertMirroredV3CodingRowAsync(connection, transaction, canonicalObsId, canonicalPatientId, obs, ct).ConfigureAwait(false);
+        await AdvancePatientRevisionAsync(connection, transaction, canonicalPatientId, ct).ConfigureAwait(false);
+    }
 
+    private static async Task AdvancePatientRevisionAsync(
+        SqliteConnection connection,
+        SqliteTransaction? transaction,
+        string canonicalPatientId,
+        CancellationToken ct)
+    {
         using SqliteCommand bumpSeq = connection.CreateCommand();
         bumpSeq.Transaction = transaction;
         bumpSeq.CommandText = "UPDATE patients SET vault_mutation_seq = vault_mutation_seq + 1 WHERE patient_id = $patient_id;";
@@ -837,6 +850,7 @@ public sealed class SqliteMedicalVaultRepository
                         known_allergies_json = $allergies_json,
                         chronic_conditions_json = $conditions_json,
                         demographics_confirmed = $demographics_confirmed,
+                        vault_mutation_seq = vault_mutation_seq + 1,
                         updated_at_utc = $updated_at
                     WHERE patient_id = $patient_id;
                     """;

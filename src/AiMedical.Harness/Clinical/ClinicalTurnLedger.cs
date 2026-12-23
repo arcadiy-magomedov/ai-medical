@@ -43,6 +43,8 @@ public sealed class ClinicalTurnLedger
     private string? _specialtyDossierSummary;
     private string? _activeCopilotSessionId;
 
+    internal ClinicalDialogueContext? Dialogue { get; set; }
+
     /// <summary>
     /// Gets the active purpose-isolated <c>CopilotSessionId</c> bound for this turn, if recorded (<c>SPEC-14</c>).
     /// </summary>

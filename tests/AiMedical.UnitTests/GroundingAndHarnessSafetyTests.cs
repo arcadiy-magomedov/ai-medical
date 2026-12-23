@@ -93,6 +93,55 @@ public sealed class GroundingAndHarnessSafetyTests : IDisposable
         Assert.Equal(EvidenceTier.PracticeGuideline, retained.Tier);
     }
 
+    [Fact]
+    public async Task ResearchRequest_UsesLivePubMedEvenWithWarmCache_AndRendersOnlyRetrievedLinks_Async()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        using var keys = new VaultKeyManager(_workspace.CreateChildDirectory("current-research"));
+        var factory = new SqlCipherConnectionFactory(keys);
+        await ControlPlaneSchemaMigrator.MigrateAsync(factory, _workspace.Clock, ct).ConfigureAwait(true);
+        (Guid userId, PatientProfile adult) = await SeedAdultCzechLabAndBiotinVaultAsync(factory).ConfigureAwait(true);
+        var scope = new SqlitePatientClinicalScope(
+            new PatientExecutionScope(userId, adult.PatientId, PatientRelationship.Self, adult.DateOfBirth, adult.SexAtBirth, "en"), factory);
+        using RecordingHttpMessageHandler handler = CreatePubMedCaseReportMockHandler();
+        using var client = new HttpClient(handler, disposeHandler: false);
+        var firewall = new OutboundPhiQueryFirewall();
+        var evidence = new CompositeBiomedicalEvidenceProvider(firewall, new SqliteGroundingCacheRepository(factory, _workspace.Clock),
+            [new NcbiPubMedGuidelinesClient(client, firewall, _workspace.Clock)], _workspace.Clock);
+        const string topic = "subclinical hypothyroidism TSH monitoring";
+        _ = await evidence.SearchAsync(new BiomedicalEvidenceQuery(topic, [], [], false, 1), ct).ConfigureAwait(true);
+        int previousRequests = handler.CapturedRequests.Count;
+        using var transport = new ScriptedCopilotAgentTransport(async (request, token) =>
+        {
+            Assert.Equal(AgentRoleKind.ClinicalConsultation, request.Role);
+            JsonElement[]? hits = await ScriptedCopilotAgentTransport.InvokeAllowedToolAsync<JsonElement[]>(request, "search_biomedical_evidence",
+                new Dictionary<string, object?>(StringComparer.Ordinal)
+                {
+                    ["canonicalEnglishQuery"] = topic,
+                    ["loincCodes"] = null,
+                    ["rxCuis"] = null,
+                    ["maxChunks"] = 1,
+                }, token).ConfigureAwait(false);
+            JsonElement hit = Assert.Single(hits!);
+            Assert.Equal(2024, hit.GetProperty("publicationYear").GetInt32());
+            return new GroundedClinicalAdviceDto("en", false, null,
+                [new ClinicalClaimDto(UuidV7.NewUuidV7(), ClinicalAdviceSection.Summary, ClinicalClaimKind.GuidelineRecommendation,
+                    "The 2024 guideline discusses how to monitor TSH.", [], [], [hit.GetProperty("evidenceChunkId").GetGuid()])],
+                [], SafetyDisclaimers.GetClinicalDisclaimer("en"));
+        });
+        var harness = new ClinicalHarnessOrchestrator(transport, evidence, _workspace.Clock);
+        ClinicalTurnResultDto answer = await harness.ExecuteTurnAsync(scope, "Check the latest research on TSH for Jan Novák.", ct: ct).ConfigureAwait(true);
+        Assert.True(answer.FinalVerdict.IsApproved);
+        Assert.Single(transport.CapturedRequests);
+        string markdown = RichMessageFormatter.FormatClinicalTurnMarkdown(adult, adult.GetCurrentAge(_workspace.Clock), ClinicalReply.FromTurn(answer));
+        Assert.Contains("pubmed.ncbi.nlm.nih.gov/222222/", markdown, StringComparison.Ordinal);
+        Assert.DoesNotContain("111111", markdown, StringComparison.Ordinal);
+        CapturedHttpRequest search = Assert.Single(handler.CapturedRequests.Skip(previousRequests),
+            static r => r.RequestUri.AbsolutePath.EndsWith("esearch.fcgi", StringComparison.Ordinal));
+        Assert.Contains("sort=pub_date", search.RequestUri.Query, StringComparison.Ordinal);
+        Assert.DoesNotContain("Jan", search.RequestUri.Query, StringComparison.OrdinalIgnoreCase);
+    }
+
     private static RecordingHttpMessageHandler CreatePubMedCaseReportMockHandler() =>
         new(req =>
         {
@@ -174,6 +223,43 @@ public sealed class GroundingAndHarnessSafetyTests : IDisposable
         Assert.Contains(canonicalUuid, result.ScrubbedText, StringComparison.Ordinal);
         Assert.Contains("Graves disease", result.ScrubbedText, StringComparison.Ordinal);
         Assert.Contains("Gilbert syndrome", result.ScrubbedText, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(LlmInferenceMode.Copilot)]
+    [InlineData(LlmInferenceMode.OpenAiCompatible)]
+    [InlineData(LlmInferenceMode.AzureFoundry)]
+    public void DialogueModel_UsesPrimaryProviderAtLowEffort_WithoutChangingManagement(LlmInferenceMode mode)
+    {
+        var options = new LlmInferenceOptions
+        {
+            Mode = mode,
+            Model = "clinical-primary",
+            DialogueModel = "quick-chat",
+            BaseUrl = mode == LlmInferenceMode.Copilot ? null : "https://sample.openai.azure.com/openai/v1",
+            Auth = mode == LlmInferenceMode.Copilot ? InferenceAuthMode.None : InferenceAuthMode.ApiKey,
+            ApiKey = mode == LlmInferenceMode.Copilot ? null : TestConstants.RedactedApiKeyPlaceholder,
+        };
+        var harness = new CopilotHarnessOptions { EmptyJailDirectory = _workspace.CreateChildDirectory("dialogue-jail"), Inference = options };
+        var factory = new SessionInferenceOptionsFactory();
+        var dialogue = new AgentTurnRequest(AgentRoleKind.ClinicalDialogue, AgentModelSlot.PrimaryDialogue, "Instructions", "Question", [], "en");
+        CreateSessionOptions session = factory.CreateSessionOptions(harness, dialogue, TestContext.Current.CancellationToken);
+        Assert.Equal("low", session.Inference?.ReasoningEffort);
+        Assert.Equal(mode == LlmInferenceMode.Copilot ? "quick-chat" : "primary/dialogue", session.Model);
+        CreateSessionOptions review = factory.CreateSessionOptions(harness, dialogue with
+        {
+            Role = AgentRoleKind.ClinicalConsultation,
+            ModelSlot = AgentModelSlot.PrimaryReasoning,
+        }, TestContext.Current.CancellationToken);
+        Assert.Equal("medium", review.Inference?.ReasoningEffort);
+        Assert.Equal(mode == LlmInferenceMode.Copilot ? "clinical-primary" : "primary/reasoning", review.Model);
+        if (mode != LlmInferenceMode.Copilot)
+        {
+            Assert.Contains(session.Inference!.Models!, static model =>
+                string.Equals(model.Id, "dialogue", StringComparison.Ordinal) && string.Equals(model.WireModel, "quick-chat", StringComparison.Ordinal));
+        }
+
+        Assert.False(InferenceOptionsValidator.Validate(options with { DialogueModel = options.VerifierModel }).IsValid);
     }
 
     [Fact]
@@ -367,7 +453,7 @@ public sealed class GroundingAndHarnessSafetyTests : IDisposable
         var orchestrator = new ClinicalHarnessOrchestrator(countingTransport, evidenceProvider, _workspace.Clock);
 
         var adultScope = new SqlitePatientClinicalScope(
-            new PatientExecutionScope(userId, adultProfile.PatientId, PatientRelationship.Self, 7001L, 0, adultProfile.DateOfBirth, adultProfile.SexAtBirth, "en"),
+            new PatientExecutionScope(userId, adultProfile.PatientId, PatientRelationship.Self, adultProfile.DateOfBirth, adultProfile.SexAtBirth, "en"),
             factory);
 
         (string Prompt, string ExpectedBanner)[] emergencyCases =
@@ -386,7 +472,7 @@ public sealed class GroundingAndHarnessSafetyTests : IDisposable
         }
 
         var ruScope = new SqlitePatientClinicalScope(
-            new PatientExecutionScope(userId, adultProfile.PatientId, PatientRelationship.Self, 7001L, 0, adultProfile.DateOfBirth, adultProfile.SexAtBirth, "ru"),
+            new PatientExecutionScope(userId, adultProfile.PatientId, PatientRelationship.Self, adultProfile.DateOfBirth, adultProfile.SexAtBirth, "ru"),
             factory);
         ClinicalTurnResultDto russianTurn = await orchestrator.ExecuteTurnAsync(
             ruScope, "Расшифруй мои чешские анализы крови: почему снижен ТТГ на фоне приёма биотина?", ct: TestContext.Current.CancellationToken).ConfigureAwait(true);
@@ -396,6 +482,119 @@ public sealed class GroundingAndHarnessSafetyTests : IDisposable
         Assert.True(new LanguageMirroringService().VerifyClinicalAdviceLocale(russianTurn.Advice, "ru").IsCompliant);
         Assert.NotEmpty(evidenceProvider.CapturedQueries);
         Assert.All(evidenceProvider.CapturedQueries, q => Assert.True(new OutboundPhiQueryFirewall().ValidateQuery(q).IsAllowed));
+    }
+
+    [Fact]
+    public async Task Dialogue_RecordLookupUsesActualLabToolWithoutSearchingUnrelatedGuidelines_Async()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        using var keyManager = new VaultKeyManager(_workspace.CreateChildDirectory("quick-history-lookup"));
+        var factory = new SqlCipherConnectionFactory(keyManager);
+        await ControlPlaneSchemaMigrator.MigrateAsync(factory, _workspace.Clock, ct).ConfigureAwait(true);
+        (Guid userId, PatientProfile adult) = await SeedAdultCzechLabAndBiotinVaultAsync(factory).ConfigureAwait(true);
+        var scope = new SqlitePatientClinicalScope(
+            new PatientExecutionScope(userId, adult.PatientId, PatientRelationship.Self, adult.DateOfBirth, adult.SexAtBirth, "en"),
+            factory);
+        var evidence = new StaticBiomedicalEvidenceProvider(_workspace.Clock);
+        using var transport = new ScriptedCopilotAgentTransport(async (request, token) =>
+        {
+            Assert.Equal(AgentRoleKind.ClinicalDialogue, request.Role);
+            Assert.Equal(AgentModelSlot.PrimaryDialogue, request.ModelSlot);
+            JsonElement[]? rows = await ScriptedCopilotAgentTransport.InvokeAllowedToolAsync<JsonElement[]>(
+                request, "get_lab_observations",
+                new Dictionary<string, object?>(StringComparer.Ordinal) { ["loincCode"] = "3016-3", ["maxResults"] = 1 }, token).ConfigureAwait(false);
+            JsonElement lab = Assert.Single(rows!);
+            return new ClinicalDialogueDecisionDto(false, $"Your last TSH was {lab.GetProperty("value")} mIU/L.", [lab.GetProperty("observationId").GetString()!]);
+        });
+        var orchestrator = new ClinicalHarnessOrchestrator(transport, evidence, _workspace.Clock);
+
+        ClinicalTurnResultDto turn = await orchestrator.ExecuteTurnAsync(scope, "What was my last TSH?", ct: ct).ConfigureAwait(true);
+
+        Assert.True(turn.FinalVerdict.IsApproved);
+        Assert.Equal("Your last TSH was 0.03 mIU/L.", Assert.Single(turn.Advice.Claims).Statement);
+        AgentTurnRequest request = Assert.Single(transport.CapturedRequests);
+        Assert.Contains("0.03 m[iU]/L", request.ScrubbedUserPrompt, StringComparison.Ordinal);
+        Assert.Contains("Biotin", request.ScrubbedUserPrompt, StringComparison.Ordinal);
+        Assert.DoesNotContain("SpecialtyClinicalDossier", request.ScrubbedUserPrompt, StringComparison.Ordinal);
+        Assert.DoesNotContain("VerifiedClinicalDocuments", request.ScrubbedUserPrompt, StringComparison.Ordinal);
+        Assert.DoesNotContain(request.AllowedTools, static tool => string.Equals(tool.Name, "search_biomedical_evidence", StringComparison.Ordinal));
+        Assert.Empty(evidence.CapturedQueries);
+        Assert.Null(turn.Conversation?.Plan);
+    }
+
+    [Fact]
+    public async Task ConversationEngine_PlainTranscriptClient_ResumesPrivatelyAndRejectsCrossPatientState_Async()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        using var keys = new VaultKeyManager(_workspace.CreateChildDirectory("plain-client"));
+        var factory = new SqlCipherConnectionFactory(keys);
+        await ControlPlaneSchemaMigrator.MigrateAsync(factory, _workspace.Clock, ct).ConfigureAwait(true);
+        (Guid userId, PatientProfile adult, PatientProfile child) = await SeedClinicalHouseholdVaultAsync(factory).ConfigureAwait(true);
+        SqlitePatientClinicalScope ScopeFor(PatientProfile patient) => new(
+            new PatientExecutionScope(userId, patient.PatientId, patient.Relationship, patient.DateOfBirth, patient.SexAtBirth, "en"), factory);
+
+        var evidence = new StaticBiomedicalEvidenceProvider(_workspace.Clock);
+        using var transport = new ScriptedCopilotAgentTransport(static (request, _) =>
+        {
+            Assert.DoesNotContain(request.AllowedTools, static tool => tool.Name is "present_intake_form");
+            return Task.FromResult<object>(new ClinicalDialogueDecisionDto(false, "When did it start?", ["report:current"]));
+        });
+        var engine = Assert.IsAssignableFrom<IClinicalConversationEngine>(new ClinicalHarnessOrchestrator(transport, evidence, _workspace.Clock));
+        ClinicalConversationResponse greeting = await engine.RespondAsync(ScopeFor(adult), new("Hello!"), ct).ConfigureAwait(true);
+        Assert.Null(greeting.Reply.Disclaimer);
+        Assert.Empty(transport.CapturedRequests);
+        ClinicalConversationResponse first = await engine.RespondAsync(ScopeFor(adult), new("My ankle hurts."), ct).ConfigureAwait(true);
+        Assert.Equal("When did it start?", first.Reply.Text);
+        Assert.NotNull(first.Conversation);
+        string wire = JsonSerializer.Serialize(first);
+        Assert.DoesNotContain("ankle", wire, StringComparison.Ordinal);
+        Assert.DoesNotContain("Conversation", wire, StringComparison.Ordinal);
+        Assert.DoesNotContain(adult.PatientId.ToString("D"), wire, StringComparison.Ordinal);
+
+        var followUp = new ClinicalConversationRequest("Yesterday.") { PreviousConversation = first.Conversation };
+        _ = await engine.RespondAsync(ScopeFor(adult), followUp, ct).ConfigureAwait(true);
+        Assert.Contains("My ankle hurts.", transport.CapturedRequests[^1].ScrubbedUserPrompt, StringComparison.Ordinal);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => engine.RespondAsync(ScopeFor(child), followUp, ct)).ConfigureAwait(true);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => engine.PrepareReviewAsync(ScopeFor(child), first.Conversation, ct: ct)).ConfigureAwait(true);
+        ClinicalConversationResponse urgent = await engine.RespondAsync(ScopeFor(adult), new("Now I have chest pain."), ct).ConfigureAwait(true);
+        Assert.StartsWith("URGENT MEDICAL ESCALATION", urgent.Reply.Text, StringComparison.Ordinal);
+        Assert.DoesNotContain("<details>", urgent.Reply.Text, StringComparison.Ordinal);
+        Assert.Equal(2, transport.CapturedRequests.Count);
+    }
+
+    [Fact]
+    public async Task PatientReports_CannotSubstituteForUnreportedValuesOrCurrentLiterature_Async()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        using var keys = new VaultKeyManager(_workspace.CreateChildDirectory("reports-not-evidence"));
+        var factory = new SqlCipherConnectionFactory(keys);
+        await ControlPlaneSchemaMigrator.MigrateAsync(factory, _workspace.Clock, ct).ConfigureAwait(true);
+        (Guid userId, PatientProfile adult) = await SeedAdultCzechLabAndBiotinVaultAsync(factory).ConfigureAwait(true);
+        var scope = new SqlitePatientClinicalScope(
+            new PatientExecutionScope(userId, adult.PatientId, adult.Relationship, adult.DateOfBirth, adult.SexAtBirth, "en"), factory);
+        var evidence = new StaticBiomedicalEvidenceProvider(_workspace.Clock);
+        using var transport = new ScriptedCopilotAgentTransport(static (req, _) =>
+        {
+            if (req.Role == AgentRoleKind.ClinicalDialogue)
+            {
+                return Task.FromResult<object>(new ClinicalDialogueDecisionDto(false, "Your TSH is 99.", ["report:current"]));
+            }
+
+            return Task.FromResult<object>(new GroundedClinicalAdviceDto("en", false, null,
+                [new ClinicalClaimDto(UuidV7.NewUuidV7(), ClinicalAdviceSection.Summary, ClinicalClaimKind.ClinicalInterpretation,
+                    "Unverified medical interpretation.", [], ["report:current"], [])], [], SafetyDisclaimers.GetClinicalDisclaimer("en")));
+        });
+        var engine = new ClinicalHarnessOrchestrator(transport, evidence, _workspace.Clock);
+
+        ClinicalTurnResultDto lookup = await engine.ExecuteTurnAsync(scope, "What was my last TSH?", ct: ct).ConfigureAwait(true);
+        Assert.True(lookup.UsedDeterministicSafeFallback);
+        Assert.Contains(lookup.FinalVerdict.RevisionDirectives, static d => d.DefectCode is "REPORT_NOT_CLINICAL_EVIDENCE");
+        Assert.DoesNotContain("99", Assert.Single(lookup.Advice.Claims).Statement, StringComparison.Ordinal);
+        Assert.Null(lookup.Conversation?.Plan);
+        ClinicalConversationResponse research = await engine.RespondAsync(scope, new("Check the latest research about TSH."), ct).ConfigureAwait(true);
+        Assert.Contains("couldn't verify", research.Reply.Text, StringComparison.Ordinal);
+        Assert.Empty(research.Reply.Sources);
+        Assert.Null(research.Conversation?.Plan);
     }
 
     private async Task<(Guid UserId, PatientProfile AdultProfile)> SeedAdultCzechLabAndBiotinVaultAsync(SqlCipherConnectionFactory factory)
@@ -431,7 +630,7 @@ public sealed class GroundingAndHarnessSafetyTests : IDisposable
             CancellationToken.None).ConfigureAwait(false);
 
         var scope = new SqlitePatientClinicalScope(
-            new PatientExecutionScope(userId, adultPatientId, PatientRelationship.Self, 7001L, 0, adult.DateOfBirth, adult.SexAtBirth, "en"), factory);
+            new PatientExecutionScope(userId, adultPatientId, PatientRelationship.Self, adult.DateOfBirth, adult.SexAtBirth, "en"), factory);
         await scope.UpsertMedicationRegimenAsync(
             new UpsertMedicationRegimenRequestDto(
                 null, MedicationItemCategory.Supplement, new RxCui("1592"), null, "Biotin", "Biotin 10 mg", 10m, new UcumUnit("mg"),
@@ -457,7 +656,7 @@ public sealed class GroundingAndHarnessSafetyTests : IDisposable
             userId, new PatientProfile(youthId, PatientRelationship.Child, "Tomáš Novák", "Tomáš Novák", [], SexAtBirth.Male, new DateOnly(2011, 6, 15), null, [], [], false, now, now), CancellationToken.None).ConfigureAwait(false);
 
         var clinicalSeedScope = new SqlitePatientClinicalScope(
-            new PatientExecutionScope(userId, adultId, PatientRelationship.Self, 7001L, 0, adult.DateOfBirth, adult.SexAtBirth, "en"), factory);
+            new PatientExecutionScope(userId, adultId, PatientRelationship.Self, adult.DateOfBirth, adult.SexAtBirth, "en"), factory);
         await clinicalSeedScope.RecordAnthropometricEntryAsync(
             new RecordAnthropometricRequestDto(now.AddDays(-3), 78.5m, 182.0m, HeightMeasurementMethod.StandingStature, null, null, null, null, null, null, now), CancellationToken.None).ConfigureAwait(false);
         await clinicalSeedScope.RecordSymptomEpisodeAsync(
@@ -482,7 +681,7 @@ public sealed class GroundingAndHarnessSafetyTests : IDisposable
 
         (Guid userId, PatientProfile adultProfile) = await SeedFractionalBiomarkerAndAnthropometricVaultAsync(factory).ConfigureAwait(true);
         var scope = new SqlitePatientClinicalScope(
-            new PatientExecutionScope(userId, adultProfile.PatientId, PatientRelationship.Self, 7001L, 0, adultProfile.DateOfBirth, adultProfile.SexAtBirth, "cs"),
+            new PatientExecutionScope(userId, adultProfile.PatientId, PatientRelationship.Self, adultProfile.DateOfBirth, adultProfile.SexAtBirth, "cs"),
             factory);
 
         CultureInfo originalCulture = CultureInfo.CurrentCulture;
@@ -559,7 +758,7 @@ public sealed class GroundingAndHarnessSafetyTests : IDisposable
 
         var orchestrator = new ClinicalHarnessOrchestrator(transport, evidenceProvider, _workspace.Clock);
         var clinicalScope = new SqlitePatientClinicalScope(
-            new PatientExecutionScope(userId, adult.PatientId, PatientRelationship.Self, 7001L, 0, adult.DateOfBirth, adult.SexAtBirth, "en"),
+            new PatientExecutionScope(userId, adult.PatientId, PatientRelationship.Self, adult.DateOfBirth, adult.SexAtBirth, "en"),
             factory);
         _ = await orchestrator.ExecuteTurnAsync(clinicalScope, "Check my labs and fatigue for Jan Novák (jan.novak@clinic.example, +420 602 111 222, RČ 840512/0000)", bridge).ConfigureAwait(false);
 
@@ -605,7 +804,7 @@ public sealed class GroundingAndHarnessSafetyTests : IDisposable
             CancellationToken.None).ConfigureAwait(false);
 
         var scope = new SqlitePatientClinicalScope(
-            new PatientExecutionScope(userId, adult.PatientId, PatientRelationship.Self, 7001L, 0, adult.DateOfBirth, adult.SexAtBirth, "cs"),
+            new PatientExecutionScope(userId, adult.PatientId, PatientRelationship.Self, adult.DateOfBirth, adult.SexAtBirth, "cs"),
             factory);
         _ = await scope.RecordAnthropometricEntryAsync(
             new RecordAnthropometricRequestDto(now.AddHours(-2), 78.5m, 182.0m, HeightMeasurementMethod.StandingStature, null, null, null, null, null, null, now),
@@ -833,8 +1032,6 @@ public sealed class GroundingAndHarnessSafetyTests : IDisposable
                 userId,
                 adultProfile.PatientId,
                 PatientRelationship.Self,
-                7001L,
-                0,
                 adultProfile.DateOfBirth,
                 adultProfile.SexAtBirth,
                 "en"),
@@ -1116,7 +1313,7 @@ public sealed class GroundingAndHarnessSafetyTests : IDisposable
             PatientProfile.CreateUnconfirmedSelf(UuidV7.NewUuidV7(now.AddSeconds(1)), "Martin Synth", now),
             ct).ConfigureAwait(false);
         var unconfirmedScope = new SqlitePatientClinicalScope(
-            new PatientExecutionScope(userId, unconfirmedSelf.PatientId, PatientRelationship.Self, 9401L, 101, unconfirmedSelf.DateOfBirth, unconfirmedSelf.SexAtBirth, "en", isDemographicsConfirmed: false),
+            new PatientExecutionScope(userId, unconfirmedSelf.PatientId, PatientRelationship.Self, unconfirmedSelf.DateOfBirth, unconfirmedSelf.SexAtBirth, "en", isDemographicsConfirmed: false),
             factory,
             _workspace.Clock);
 
@@ -1193,7 +1390,7 @@ public sealed class GroundingAndHarnessSafetyTests : IDisposable
             ct).ConfigureAwait(false);
 
         var childScope = new SqlitePatientClinicalScope(
-            new PatientExecutionScope(userId, confirmedChild.PatientId, PatientRelationship.Child, 9401L, 102, confirmedChild.DateOfBirth, confirmedChild.SexAtBirth, "en", isDemographicsConfirmed: true),
+            new PatientExecutionScope(userId, confirmedChild.PatientId, PatientRelationship.Child, confirmedChild.DateOfBirth, confirmedChild.SexAtBirth, "en", isDemographicsConfirmed: true),
             factory,
             _workspace.Clock);
         AIFunction childDemoTool = CreateTriageDemographicsTool(childScope, confirmedChild);
@@ -1402,8 +1599,6 @@ public sealed class GroundingAndHarnessSafetyTests : IDisposable
                     userId,
                     youthProfile.PatientId,
                     PatientRelationship.Child,
-                    7001L,
-                    0,
                     youthProfile.DateOfBirth,
                     youthProfile.SexAtBirth,
                     locale),

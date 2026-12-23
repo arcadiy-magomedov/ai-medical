@@ -236,7 +236,7 @@ public sealed class StorageAndCliTests : IDisposable
             15, 7001L, true, 7001L, 0, DocumentAttachment: new BotDocumentAttachment("file-reinstall-pdf", "lab.pdf", "application/pdf", pdfBytes.Length))).ConfigureAwait(false);
 
         var scopeA = new SqlitePatientClinicalScope(
-            new PatientExecutionScope(userId, selfPatientId, PatientRelationship.Self, 7001L, 0, new DateOnly(1984, 5, 12), SexAtBirth.Male, "en"),
+            new PatientExecutionScope(userId, selfPatientId, PatientRelationship.Self, new DateOnly(1984, 5, 12), SexAtBirth.Male, "en"),
             hostAFactory);
         Guid blobId = Assert.Single(await scopeA.GetClinicalDocumentsAsync(10, CancellationToken.None).ConfigureAwait(false)).BlobId;
         return new ReinstallSnapshot(selfPatientId, childPatientId, blobId, expectedSha);
@@ -262,7 +262,7 @@ public sealed class StorageAndCliTests : IDisposable
         Assert.Contains(reattachedPatients, p => p.PatientId == snapshot.ChildPatientId);
 
         var clinicalScopeB = new SqlitePatientClinicalScope(
-            new PatientExecutionScope(userId, snapshot.SelfPatientId, PatientRelationship.Self, 7001L, 0, new DateOnly(1984, 5, 12), SexAtBirth.Male, "en"),
+            new PatientExecutionScope(userId, snapshot.SelfPatientId, PatientRelationship.Self, new DateOnly(1984, 5, 12), SexAtBirth.Male, "en"),
             hostBFactory);
         IReadOnlyList<LabObservationRecord> labsB = await clinicalScopeB.GetLabObservationsAsync(null, null, null, 20, CancellationToken.None).ConfigureAwait(false);
         Assert.Equal("2160-0", Assert.Single(labsB).LoincCode?.Value);
@@ -1030,7 +1030,7 @@ public sealed class StorageAndCliTests : IDisposable
         }
 
         var scope = new SqlitePatientClinicalScope(
-            new PatientExecutionScope(userId, selfRoute.PatientId, PatientRelationship.Self, 7555L, selfRoute.MessageThreadId, new DateOnly(1988, 7, 19), SexAtBirth.Male, "en"),
+            new PatientExecutionScope(userId, selfRoute.PatientId, PatientRelationship.Self, new DateOnly(1988, 7, 19), SexAtBirth.Male, "en"),
             factory);
         Assert.Empty(await scope.GetLabObservationsAsync(null, null, null, 20, CancellationToken.None).ConfigureAwait(false));
         Assert.Empty(await scope.GetClinicalDocumentsAsync(20, CancellationToken.None).ConfigureAwait(false));

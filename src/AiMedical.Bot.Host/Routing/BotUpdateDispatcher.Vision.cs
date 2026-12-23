@@ -232,7 +232,7 @@ internal sealed partial class BotUpdateDispatcher
             ExtractedRedactedText: summaryText);
 
         await _medicalVault.CommitVerifiedDocumentWithObservationsAsync(account.UserId, photoRecord, [], ct).ConfigureAwait(false);
-        await AppendDocumentVerifiedAuditAsync(account.UserId, update.ChatId, update.MessageThreadId, activePatient.PatientId, DocumentIdentityMatchMode.ExactMatch, nowUtc, ct)
+        await OnDocumentVerifiedAsync(account.UserId, update.ChatId, update.MessageThreadId, activePatient.PatientId, DocumentIdentityMatchMode.ExactMatch, nowUtc, ct)
             .ConfigureAwait(false);
 
         string effectivePrompt = ResolveVisualConsultationPrompt(update.Text, detectedLocale);
@@ -301,7 +301,7 @@ internal sealed partial class BotUpdateDispatcher
             documentId, activePatient.PatientId, savedBlob, mimeType, safeFilename, syntheticExtracted, totalExtracted, DocumentIdentityMatchMode.ExactMatch, nowUtc);
 
         await _medicalVault.CommitVerifiedDocumentWithObservationsAsync(account.UserId, docRecord, [], ct).ConfigureAwait(false);
-        await AppendDocumentVerifiedAuditAsync(account.UserId, update.ChatId, update.MessageThreadId, activePatient.PatientId, DocumentIdentityMatchMode.ExactMatch, nowUtc, ct)
+        await OnDocumentVerifiedAsync(account.UserId, update.ChatId, update.MessageThreadId, activePatient.PatientId, DocumentIdentityMatchMode.ExactMatch, nowUtc, ct)
             .ConfigureAwait(false);
         RecordUploadCompletion(ingestionRoute, mimeType, "verified_match", totalExtracted, ingestStartTs);
 
@@ -509,26 +509,16 @@ internal sealed partial class BotUpdateDispatcher
         string normalized = LanguageMirroringService.NormalizeLocale(locale);
         return normalized switch
         {
-            LanguageMirroringService.EnglishLocale =>
-                "Please examine the attached photo, describe any clinically relevant visible findings or limitations of the image, ask clarifying questions about symptoms and onset, and advise on safe next steps.",
-            LanguageMirroringService.RussianLocale =>
-                "Пожалуйста, осмотрите прикреплённое фото, опишите клинически значимые видимые изменения или ограничения снимка, задайте уточняющие вопросы о симптомах и давности и подскажите безопасные дальнейшие шаги.",
-            LanguageMirroringService.CzechLocale =>
-                "Prosím prohlédněte přiloženou fotografii, popište klinicky významné viditelné nálezy nebo omezení snímku, položte doplňující otázky k příznakům a trvání a doporučte bezpečný další postup.",
-            LanguageMirroringService.UkrainianLocale =>
-                "Будь ласка, огляньте прикріплене фото, опишіть клінічно значущі видимі зміни або обмеження знімка, поставте уточнювальні запитання про симптоми та порадьте безпечні подальші кроки.",
-            LanguageMirroringService.GermanLocale =>
-                "Bitte prüfen Sie das beigefügte Foto, beschreiben Sie klinisch relevante sichtbare Befunde sowie Bildgrenzen, stellen Sie Rückfragen zu Symptomen und empfehlen Sie sichere nächste Schritte.",
-            LanguageMirroringService.SpanishLocale =>
-                "Por favor examine la foto adjunta, describa los hallazgos visibles clínicamente relevantes y las limitaciones de la imagen, formule preguntas sobre los síntomas e indique los siguientes pasos seguros.",
-            LanguageMirroringService.FrenchLocale =>
-                "Veuillez examiner la photo jointe, décrire les éléments cliniques visibles et les limites de l'image, poser des questions sur les symptômes et indiquer les prochaines étapes sûres.",
-            LanguageMirroringService.PolishLocale =>
-                "Proszę ocenić załączone zdjęcie, opisać istotne klinicznie widoczne zmiany oraz ograniczenia obrazu, zadać pytania o objawy i wskazać bezpieczne dalsze kroki.",
-            LanguageMirroringService.ItalianLocale =>
-                "Per favore esamini la foto allegata, descriva i reperti visibili clinicamente rilevanti e i limiti dell'immagine, ponga domande sui sintomi e indichi i passi successivi sicuri.",
-            LanguageMirroringService.PortugueseLocale =>
-                "Por favor examine a foto anexada, descreva os achados visíveis clinicamente relevantes e as limitações da imagem, faça perguntas sobre os sintomas e oriente próximos passos seguros.",
+            LanguageMirroringService.EnglishLocale => "What can you tell from this photo, and what should I do next?",
+            LanguageMirroringService.RussianLocale => "Что видно на фото и что мне делать дальше?",
+            LanguageMirroringService.CzechLocale => "Co je na fotce vidět a co mám dělat dál?",
+            LanguageMirroringService.UkrainianLocale => "Що видно на фото і що мені робити далі?",
+            LanguageMirroringService.GermanLocale => "Was ist auf dem Foto zu erkennen und was sollte ich jetzt tun?",
+            LanguageMirroringService.SpanishLocale => "¿Qué se ve en la foto y qué debería hacer ahora?",
+            LanguageMirroringService.FrenchLocale => "Que voyez-vous sur la photo et que dois-je faire maintenant ?",
+            LanguageMirroringService.PolishLocale => "Co widać na zdjęciu i co mam teraz zrobić?",
+            LanguageMirroringService.ItalianLocale => "Cosa si vede nella foto e cosa dovrei fare adesso?",
+            LanguageMirroringService.PortugueseLocale => "O que se vê na foto e o que devo fazer agora?",
             _ =>
                 $"\"Examine attached clinical photo and advise safe next steps in '{normalized}'.\"",
         };

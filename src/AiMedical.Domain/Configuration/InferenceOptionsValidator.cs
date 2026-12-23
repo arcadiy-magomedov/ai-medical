@@ -96,6 +96,19 @@ public static class InferenceOptionsValidator
         bool modelAutoOrBlank = IsAutoOrBlankModel(options.Model);
         bool verifierAutoOrBlank = IsAutoOrBlankModel(options.VerifierModel);
 
+        if (!string.IsNullOrWhiteSpace(options.DialogueModel))
+        {
+            if (!isCopilotMode && IsAutoOrBlankModel(options.DialogueModel))
+            {
+                errors.Add("AIMED__INFERENCE__DIALOGUEMODEL cannot be 'auto' when Mode is not 'copilot'.");
+            }
+
+            if (!verifierAutoOrBlank && string.Equals(options.DialogueModel.Trim(), options.VerifierModel.Trim(), StringComparison.OrdinalIgnoreCase))
+            {
+                errors.Add("DialogueModel and VerifierModel must be distinct to prevent self-grading.");
+            }
+        }
+
         if (!isCopilotMode)
         {
             if (string.IsNullOrWhiteSpace(options.Model))

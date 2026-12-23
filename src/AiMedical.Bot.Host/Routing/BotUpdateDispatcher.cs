@@ -40,7 +40,7 @@ internal sealed partial class BotUpdateDispatcher : IBotUpdateDispatcher, IDispo
     private readonly SqliteMedicalVaultRepository _medicalVault;
     private readonly SqlCipherConnectionFactory _connectionFactory;
     private readonly IEncryptedBlobStore _blobStore;
-    private readonly IClinicalHarnessOrchestrator _clinicalOrchestrator;
+    private readonly IClinicalConversationEngine _clinicalOrchestrator;
     private readonly TimeProvider _timeProvider;
     private readonly ILoincRxNormCatalog _catalog;
     private readonly IClinicalChartRenderer _clinicalChartRenderer;
@@ -84,7 +84,7 @@ internal sealed partial class BotUpdateDispatcher : IBotUpdateDispatcher, IDispo
         SqliteMedicalVaultRepository medicalVault,
         SqlCipherConnectionFactory connectionFactory,
         IEncryptedBlobStore blobStore,
-        IClinicalHarnessOrchestrator clinicalOrchestrator,
+        IClinicalConversationEngine clinicalOrchestrator,
         TimeProvider? timeProvider = null,
         ILoincRxNormCatalog? catalog = null,
         IClinicalChartRenderer? clinicalChartRenderer = null,

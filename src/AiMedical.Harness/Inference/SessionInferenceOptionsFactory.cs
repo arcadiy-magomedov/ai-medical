@@ -43,6 +43,9 @@ public sealed class SessionInferenceOptionsFactory
     /// </summary>
     public const string PrimaryReasoningSelectionId = "primary/reasoning";
 
+    /// <summary>Session model identifier for fast conversational turns on the primary provider.</summary>
+    public const string PrimaryDialogueSelectionId = "primary/dialogue";
+
     /// <summary>
     /// Qualified model selection identifier for multimodal/vision extraction sessions on custom providers.
     /// </summary>
@@ -241,6 +244,8 @@ public sealed class SessionInferenceOptionsFactory
             return slot switch
             {
                 AgentModelSlot.PrimaryReasoning => NormalizeCopilotModelIdentifier(options.Model),
+                AgentModelSlot.PrimaryDialogue => NormalizeCopilotModelIdentifier(
+                    string.IsNullOrWhiteSpace(options.DialogueModel) ? options.Model : options.DialogueModel),
                 AgentModelSlot.PrimaryVision => string.IsNullOrWhiteSpace(options.ExtractionVisionModel)
                     ? NormalizeCopilotModelIdentifier(options.Model)
                     : NormalizeCopilotModelIdentifier(options.ExtractionVisionModel),
@@ -252,6 +257,7 @@ public sealed class SessionInferenceOptionsFactory
         return slot switch
         {
             AgentModelSlot.PrimaryReasoning => PrimaryReasoningSelectionId,
+            AgentModelSlot.PrimaryDialogue => PrimaryDialogueSelectionId,
             AgentModelSlot.PrimaryVision => PrimaryVisionSelectionId,
             AgentModelSlot.VerifierEntailment => VerifierEntailmentSelectionId,
             _ => throw new ArgumentOutOfRangeException(nameof(slot), slot, "Unsupported AgentModelSlot."),
@@ -430,6 +436,12 @@ public sealed class SessionInferenceOptionsFactory
             Id = "reasoning",
             Provider = PrimaryProviderName,
             WireModel = options.Model.Trim(),
+        },
+        new ProviderModelConfig
+        {
+            Id = "dialogue",
+            Provider = PrimaryProviderName,
+            WireModel = string.IsNullOrWhiteSpace(options.DialogueModel) ? options.Model.Trim() : options.DialogueModel.Trim(),
         },
         new ProviderModelConfig
         {

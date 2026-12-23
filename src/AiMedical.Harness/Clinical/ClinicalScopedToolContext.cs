@@ -38,6 +38,10 @@ public sealed record ClinicalScopedToolContext(
     /// </summary>
     public SpecialistPersonaKind ActivePersona { get; init; } = SpecialistPersonaKind.GeneralPhysician;
 
+    internal bool IsBackgroundReview { get; init; }
+
+    internal bool SupportsForms { get; init; } = true;
+
     /// <summary>
     /// Gets or initializes the optional real-time streaming progress sink.
     /// </summary>

@@ -247,7 +247,7 @@ public sealed partial class MiniAppAgentCanvasTests
         await DispatchWebAppDataAsync(graph, updateId: 203, threadId: 10, confirmJson, ct).ConfigureAwait(false);
         Assert.Equal(UiSessionStatus.Completed, (await uiRepo.GetByIdAsync(userId, hitlSession.UiSessionId, ct).ConfigureAwait(false))?.Status);
 
-        var exec = new PatientExecutionScope(userId, patient.PatientId, PatientRelationship.Self, 777001L, 10, patient.DateOfBirth, patient.SexAtBirth, "en", true);
+        var exec = new PatientExecutionScope(userId, patient.PatientId, PatientRelationship.Self, patient.DateOfBirth, patient.SexAtBirth, "en", true);
         SqlitePatientClinicalScope clinicalScope = new(exec, factory);
         IReadOnlyList<ActiveSeriesObservationRecord> obs = await clinicalScope
             .QueryActiveSeriesObservationsAsync(null, null, null, 10, ct)

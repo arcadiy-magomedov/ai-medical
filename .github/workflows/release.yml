@@ -173,6 +173,10 @@ jobs:
 
           test -x "${BUNDLE_DIR}/bin/AiMedical.Bot.Host"
           test -x "${BUNDLE_DIR}/bin/aimed"
+          NATIVE="${BUNDLE_DIR}/bin/runtimes/${RID}/native"
+          test -x "${NATIVE}/copilot-runtime"
+          test -s "${NATIVE}/runtime.node"
+          test -s "${BUNDLE_DIR}/bin/libe_sqlcipher.so"
 
           if [[ "${RID}" == "linux-x64" ]]; then
             echo "Running native linux-x64 CLI smoke check..."

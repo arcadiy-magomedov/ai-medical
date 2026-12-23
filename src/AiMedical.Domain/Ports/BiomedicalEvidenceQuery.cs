@@ -15,4 +15,8 @@ public sealed record BiomedicalEvidenceQuery(
     IReadOnlyList<LoincCode> LoincCodes,
     IReadOnlyList<RxCui> RxCuis,
     bool IsPediatricContext,
-    int MaxChunks = 8);
+    int MaxChunks = 8)
+{
+    /// <summary>Request a live, publication-date-ordered PubMed consensus search without stale or offline substitution.</summary>
+    public bool RecentPubMedOnly { get; init; }
+}

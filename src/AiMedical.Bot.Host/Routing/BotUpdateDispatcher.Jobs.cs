@@ -7,6 +7,8 @@ using AiMedical.Domain.ControlPlane;
 using AiMedical.Domain.Jobs;
 using AiMedical.Domain.Primitives;
 using AiMedical.Harness.Clinical;
+using AiMedical.Harness.Security;
+using AiMedical.Harness.Steward;
 using AiMedical.Storage.Repositories;
 using Microsoft.Extensions.Logging;
 
@@ -131,21 +133,6 @@ internal sealed partial class BotUpdateDispatcher
         CancellationToken ct)
     {
         DateTimeOffset nowUtc = _timeProvider.GetUtcNow();
-        if (candidate.JobKind == BackgroundJobKind.StewardRebuild)
-        {
-            BackgroundJobRecord? claimedSteward = await _jobRepository
-                .TryClaimJobAsync(account.UserId, candidate.JobId, DefaultWorkerLeaseOwner, _jobLeaseDuration, nowUtc, ct)
-                .ConfigureAwait(false);
-            if (claimedSteward is null)
-            {
-                return false;
-            }
-
-            return await _jobRepository
-                .TryMarkCompletedAsync(account.UserId, claimedSteward.JobId, claimedSteward.LeaseGeneration, deliveredMessageId: null, _timeProvider.GetUtcNow(), ct)
-                .ConfigureAwait(false);
-        }
-
         if (!await IsJobAuthorizationStillValidAsync(account.UserId, candidate, ct).ConfigureAwait(false))
         {
             await _jobRepository
@@ -164,6 +151,11 @@ internal sealed partial class BotUpdateDispatcher
 
         try
         {
+            if (claimed.JobKind == BackgroundJobKind.StewardRebuild)
+            {
+                return await RebuildPatientSummaryAsync(account, claimed, ct).ConfigureAwait(false);
+            }
+
             if (claimed.JobStatus == BackgroundJobStatus.ReadyToDeliver && !string.IsNullOrWhiteSpace(claimed.VerifiedResponseOutboxJson))
             {
                 return await DeliverStagedOutboxAndCompleteAsync(account.UserId, claimed, draft: null, ct).ConfigureAwait(false);
@@ -185,6 +177,63 @@ internal sealed partial class BotUpdateDispatcher
         }
     }
 
+    private async Task QueuePatientSummaryAsync(Guid userId, Guid patientId, long chatId, CancellationToken ct)
+    {
+        long revision = await _controlPlane.GetAllowlistRevisionAsync(ct).ConfigureAwait(false);
+        _ = await _jobRepository.EnqueueCoalescedStewardRebuildAsync(
+            userId, patientId, chatId, revision, _timeProvider.GetUtcNow(), ct).ConfigureAwait(false);
+    }
+
+    private async Task<bool> RebuildPatientSummaryAsync(AccountRecord account, BackgroundJobRecord job, CancellationToken ct)
+    {
+        PatientProfile patient = await _medicalVault.GetPatientByIdAsync(account.UserId, job.PatientId, ct).ConfigureAwait(false)
+            ?? throw new InvalidOperationException("Patient unavailable during clinical summary rebuild.");
+        SqlitePatientClinicalScope scope = CreateClinicalScope(account.UserId, patient, job.TelegramChatId, job.MessageThreadId, account.PreferredLanguageTag);
+        var passport = await StewardPassportCompiler.GetOrCompileCurrentPassportAsync(
+            scope, patient, new LlmPromptPiiScrubber(), _timeProvider.GetUtcNow(), ct).ConfigureAwait(false);
+        if (string.Equals(job.CurrentStage, "prepare_plan", StringComparison.Ordinal)
+            && passport.SourceRevision == job.VaultMutationSeqAtStart)
+        {
+            await PreparePrivatePlanAsync(account.UserId, job, patient, scope, ct).ConfigureAwait(false);
+        }
+
+        return await _jobRepository.TryMarkCompletedAsync(
+            account.UserId, job.JobId, job.LeaseGeneration, deliveredMessageId: null, _timeProvider.GetUtcNow(), ct).ConfigureAwait(false);
+    }
+
+    private async Task PreparePrivatePlanAsync(
+        Guid userId, BackgroundJobRecord job, PatientProfile patient, SqlitePatientClinicalScope scope, CancellationToken ct)
+    {
+        using JsonDocument input = JsonDocument.Parse(job.InputEnvelopeJson);
+        Guid sourceId = input.RootElement.GetProperty("SourceJobId").GetGuid();
+        BackgroundJobRecord? source = await _jobRepository.GetJobByIdAsync(userId, sourceId, ct).ConfigureAwait(false);
+        if (source?.JobStatus != BackgroundJobStatus.Completed || source.VerifiedResponseOutboxJson is null
+            || !SameConversation(source, job) || source.DeliveredMessageId is null)
+        {
+            throw new InvalidOperationException("Missing or mismatched dialogue source for private review.");
+        }
+
+        DurableOutboxPayload? payload = JsonSerializer.Deserialize<DurableOutboxPayload>(source.VerifiedResponseOutboxJson);
+        if (payload?.ReviewJobId != job.JobId || payload.Conversation is not { RecentTurns.Count: > 0 } state)
+        {
+            throw new InvalidOperationException("Missing or mismatched private review checkpoint.");
+        }
+
+        IReadOnlySet<string> names = await ResolveKnownPatientNamesAsync(userId, patient, ct).ConfigureAwait(false);
+        ClinicalManagementPlan? plan = await _clinicalOrchestrator.PrepareReviewAsync(scope, state, names, ct).ConfigureAwait(false);
+        if (plan is not null && plan.SourceRevision == job.VaultMutationSeqAtStart
+            && await IsJobAuthorizationStillValidAsync(userId, job, ct).ConfigureAwait(false))
+        {
+            _ = await _jobRepository.TryAdvanceCheckpointAsync(userId, job.JobId, job.LeaseGeneration,
+                "plan_ready", JsonSerializer.Serialize(plan), effectReceipt: null, _timeProvider.GetUtcNow(), ct).ConfigureAwait(false);
+        }
+    }
+
+    private static bool SameConversation(BackgroundJobRecord first, BackgroundJobRecord second) =>
+        first.PatientId == second.PatientId && first.TelegramChatId == second.TelegramChatId
+        && first.InitiatingTelegramUserId == second.InitiatingTelegramUserId
+        && first.MessageThreadId == second.MessageThreadId && first.TopicPurpose == second.TopicPurpose;
+
     private async Task<bool> ReplayInterruptedReasoningJobAsync(
         AccountRecord account,
         BackgroundJobRecord claimed,
@@ -201,6 +250,27 @@ internal sealed partial class BotUpdateDispatcher
         }
 
         return await ReplayClinicalJobAsync(account, claimed, patient, envelope, ct).ConfigureAwait(false);
+    }
+
+    private async Task<ClinicalConversationState?> ReadConversationAsync(Guid userId, BackgroundJobRecord job, CancellationToken ct)
+    {
+        string? previous = await _jobRepository.GetPrecedingClinicalOutboxAsync(userId, job.JobId, ct).ConfigureAwait(false);
+        DurableOutboxPayload? payload = previous is null ? null : JsonSerializer.Deserialize<DurableOutboxPayload>(previous);
+        if (payload?.ReviewJobId is not Guid reviewId || payload.Conversation is not { } state)
+        {
+            return payload?.Conversation;
+        }
+
+        BackgroundJobRecord? review = await _jobRepository.GetJobByIdAsync(userId, reviewId, ct).ConfigureAwait(false);
+        if (review?.JobKind != BackgroundJobKind.StewardRebuild || review.JobStatus != BackgroundJobStatus.Completed
+            || !SameConversation(review, job) || review.CompletedAtUtc > job.CreatedAtUtc
+            || review.VaultMutationSeqAtStart != job.VaultMutationSeqAtStart
+            || string.Equals(review.CheckpointJson, "{}", StringComparison.Ordinal))
+        {
+            return state;
+        }
+
+        return state with { Plan = JsonSerializer.Deserialize<ClinicalManagementPlan>(review.CheckpointJson) };
     }
 
     private async Task<bool> ReplayClinicalJobAsync(
@@ -225,34 +295,25 @@ internal sealed partial class BotUpdateDispatcher
             (AiMedical.Domain.Ui.PatientIntakeSubmissionRecord? resumedIntake, ClinicalTriagePlanDto? resumedTriage) =
                 await TryLoadCheckpointedIntakeResumeStateAsync(account.UserId, patient.PatientId, claimed, ct).ConfigureAwait(false);
 
-            ClinicalTurnResultDto clinResult = await _clinicalOrchestrator
-                .ExecuteTurnAsync(
-                    clinicalScope,
-                    envelope.PromptText,
-                    elicitationBridge: null,
-                    clinNames,
-                    envelope.ActivePersona,
-                    progressSink: null,
-                    recoveredAttachments,
-                    miniAppIntakeBridge: null,
-                    resolvedIntakeSubmission: resumedIntake,
-                    checkpointedTriagePlan: resumedTriage,
-                    ct)
-                .ConfigureAwait(false);
+            ClinicalConversationState? previous = await ReadConversationAsync(account.UserId, claimed, ct).ConfigureAwait(false);
+            var request = new ClinicalConversationRequest(envelope.PromptText)
+            {
+                KnownPatientNames = clinNames,
+                PreferredPersona = envelope.ActivePersona,
+                Images = recoveredAttachments,
+                Intake = resumedIntake,
+                Triage = resumedTriage,
+                PreviousConversation = previous,
+            };
+            ClinicalConversationResponse clinResult = await _clinicalOrchestrator.RespondAsync(clinicalScope, request, ct).ConfigureAwait(false);
             PatientProfile latestPatient = await clinicalScope.GetPatientProfileAsync(ct).ConfigureAwait(false);
             ExactClinicalAge latestAge = latestPatient.GetCurrentAge(_timeProvider);
             string clinMarkdown = RichMessageFormatter.FormatClinicalTurnMarkdown(
-                latestPatient, latestAge, clinResult, envelope.DetectedLocale);
-            string[] chartLoincs = clinResult.Advice.RequestedCharts?
-                .Select(static c => c.LoincCode?.Value)
-                .OfType<string>()
-                .Where(static v => !string.IsNullOrWhiteSpace(v))
-                .ToArray() ?? [];
-
+                latestPatient, latestAge, clinResult.Reply);
             return await StageAndDeliverOutboxAsync(
                 account.UserId,
                 claimed,
-                new DurableOutboxPayload(clinMarkdown, chartLoincs),
+                DurableOutboxPayload.FromClinicalReply(clinMarkdown, clinResult, _timeProvider.GetUtcNow()),
                 draft: null,
                 ct).ConfigureAwait(false);
         }
@@ -438,7 +499,7 @@ internal sealed partial class BotUpdateDispatcher
         }
 
         return await _jobRepository
-            .TryMarkCompletedAsync(userId, stagedJob.JobId, stagedJob.LeaseGeneration, sentMessageId, _timeProvider.GetUtcNow(), ct)
+            .TryMarkCompletedAsync(userId, stagedJob.JobId, stagedJob.LeaseGeneration, sentMessageId, _timeProvider.GetUtcNow(), payload.ReviewJobId, ct)
             .ConfigureAwait(false);
     }
 

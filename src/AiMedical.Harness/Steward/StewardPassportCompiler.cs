@@ -21,6 +21,18 @@ public static class StewardPassportCompiler
 {
     private static readonly TimeSpan _defaultMaxSnapshotTtl = TimeSpan.FromHours(24);
 
+    internal static async Task<StewardClinicalPassportDto?> ReadCurrentPassportAsync(
+        IPatientClinicalScope scope, DateTimeOffset nowUtc, CancellationToken ct)
+    {
+        (long revision, StewardSnapshotRecord? active) = await scope.GetCurrentStewardStateAsync(nowUtc, ct).ConfigureAwait(false);
+        return ReadIfCurrent(active, revision, nowUtc);
+    }
+
+    private static StewardClinicalPassportDto? ReadIfCurrent(StewardSnapshotRecord? active, long revision, DateTimeOffset nowUtc) =>
+        active is not null && active.SourceRevision == revision && active.ValidUntilUtc > nowUtc
+            ? JsonSerializer.Deserialize<StewardClinicalPassportDto>(active.SnapshotJson)
+            : null;
+
     /// <summary>
     /// Ensures a fresh, unexpired <see cref="StewardClinicalPassportDto"/> exists for the current <c>vault_mutation_seq</c>,
     /// recompiling from primary SQLite rows and publishing via CAS when stale or missing.
@@ -37,13 +49,9 @@ public static class StewardPassportCompiler
         ArgumentNullException.ThrowIfNull(piiScrubber);
 
         (long mutationSeq, StewardSnapshotRecord? active) = await scope.GetCurrentStewardStateAsync(nowUtc, ct).ConfigureAwait(false);
-        if (active is not null && active.SourceRevision == mutationSeq && active.ValidUntilUtc > nowUtc)
+        if (ReadIfCurrent(active, mutationSeq, nowUtc) is { } cached)
         {
-            StewardClinicalPassportDto? cached = JsonSerializer.Deserialize<StewardClinicalPassportDto>(active.SnapshotJson);
-            if (cached is not null)
-            {
-                return cached;
-            }
+            return cached;
         }
 
         return await CompileAndPublishFreshAsync(scope, patient, piiScrubber, mutationSeq, active?.VersionNumber ?? 0, nowUtc, ct)

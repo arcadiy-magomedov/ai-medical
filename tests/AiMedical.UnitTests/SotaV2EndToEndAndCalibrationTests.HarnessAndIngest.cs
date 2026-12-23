@@ -161,7 +161,7 @@ public sealed partial class SotaV2EndToEndAndCalibrationTests
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
         (Guid userId, _, PatientProfile patient, SqlCipherConnectionFactory factory, _) = await ProvisionSinglePatientVaultAsync(ct).ConfigureAwait(true);
-        PatientExecutionScope exec = new(userId, patient.PatientId, PatientRelationship.Self, 100L, 0, patient.DateOfBirth, patient.SexAtBirth, "en", true);
+        PatientExecutionScope exec = new(userId, patient.PatientId, PatientRelationship.Self, patient.DateOfBirth, patient.SexAtBirth, "en", true);
         SqlitePatientClinicalScope scope = new(exec, factory, _workspace.Clock);
         StandardizationEngine engine = new(TerminologyBundle.Default);
 
@@ -252,7 +252,7 @@ public sealed partial class SotaV2EndToEndAndCalibrationTests
         CancellationToken ct = TestContext.Current.CancellationToken;
         (Guid userId, ReadOnlyMemory<byte> salt, PatientProfile patient, SqlCipherConnectionFactory factory, _) =
             await ProvisionSinglePatientVaultAsync(ct).ConfigureAwait(true);
-        PatientExecutionScope exec = new(userId, patient.PatientId, PatientRelationship.Self, 100L, 0, patient.DateOfBirth, patient.SexAtBirth, "en", true);
+        PatientExecutionScope exec = new(userId, patient.PatientId, PatientRelationship.Self, patient.DateOfBirth, patient.SexAtBirth, "en", true);
         SqlitePatientClinicalScope scope = new(exec, factory, _workspace.Clock);
         SqliteExtractionStagingRepository repo = new(factory, _workspace.Clock);
         StandardizationEngine engine = new(TerminologyBundle.Default);

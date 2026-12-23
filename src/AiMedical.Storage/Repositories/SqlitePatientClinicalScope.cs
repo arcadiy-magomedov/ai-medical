@@ -125,7 +125,7 @@ public sealed partial class SqlitePatientClinicalScope : IPatientClinicalScope
                   AND ($loinc IS NULL OR loinc_code = $loinc)
                   AND ($from_utc IS NULL OR specimen_collected_at_utc >= $from_utc)
                   AND ($to_utc IS NULL OR specimen_collected_at_utc <= $to_utc)
-                ORDER BY specimen_collected_at_utc ASC, observation_id ASC
+                ORDER BY specimen_collected_at_utc DESC, observation_id DESC
                 LIMIT $limit;
                 """;
             cmd.Parameters.AddWithValue("$patient_id", _canonicalPatientId);
@@ -144,6 +144,7 @@ public sealed partial class SqlitePatientClinicalScope : IPatientClinicalScope
                 }
             }
 
+            observations.Reverse();
             return observations;
         }
     }
@@ -661,6 +662,33 @@ public sealed partial class SqlitePatientClinicalScope : IPatientClinicalScope
             }
 
             return documents;
+        }
+    }
+
+    /// <inheritdoc />
+    public async Task<IReadOnlyList<string>> GetVerifiedDocumentNamesAsync(CancellationToken ct)
+    {
+        SqliteConnection connection = await _connectionFactory.OpenMedicalVaultConnectionAsync(ExecutionScope.UserId, ct).ConfigureAwait(false);
+        await using (connection.ConfigureAwait(false))
+        {
+            using SqliteCommand cmd = connection.CreateCommand();
+            cmd.CommandText = """
+                SELECT DISTINCT extracted_header_name FROM clinical_documents
+                WHERE patient_id = $patient_id AND verification_state = 'verified'
+                  AND extracted_header_name IS NOT NULL;
+                """;
+            cmd.Parameters.AddWithValue("$patient_id", _canonicalPatientId);
+            List<string> names = [];
+            SqliteDataReader reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+            await using (reader.ConfigureAwait(false))
+            {
+                while (await reader.ReadAsync(ct).ConfigureAwait(false))
+                {
+                    names.Add(reader.GetString(0));
+                }
+            }
+
+            return names;
         }
     }
 

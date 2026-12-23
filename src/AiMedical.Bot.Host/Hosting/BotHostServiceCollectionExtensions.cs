@@ -245,6 +245,7 @@ internal static class BotHostServiceCollectionExtensions
                 sp.GetRequiredService<SessionInferenceOptionsFactory>(),
                 sp.GetService<ILogger<CopilotSdkAgentTransport>>()));
 
+        services.TryAddSingleton<IClinicalConversationEngine>(sp => sp.GetRequiredService<IClinicalHarnessOrchestrator>());
         services.TryAddSingleton<IClinicalHarnessOrchestrator>(sp =>
             new ClinicalHarnessOrchestrator(
                 sp.GetRequiredService<ICopilotAgentTransport>(),

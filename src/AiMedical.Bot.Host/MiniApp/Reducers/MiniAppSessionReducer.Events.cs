@@ -215,9 +215,10 @@ internal sealed partial class MiniAppSessionReducer
 
     private SqlitePatientClinicalScope CreateClinicalScope(AccountRecord account, PatientProfile patient, long chatId, int threadId)
     {
+        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(chatId, 0);
+        TopicPatientRouteRecord.ValidateThreadAssignment(threadId, TopicPurpose.Clinical, patient.Relationship);
         var exec = new PatientExecutionScope(
-            account.UserId, patient.PatientId, patient.Relationship, chatId,
-            threadId, patient.DateOfBirth, patient.SexAtBirth,
+            account.UserId, patient.PatientId, patient.Relationship, patient.DateOfBirth, patient.SexAtBirth,
             account.PreferredLanguageTag, patient.IsDemographicsConfirmed);
         return new SqlitePatientClinicalScope(exec, _connectionFactory, _timeProvider);
     }

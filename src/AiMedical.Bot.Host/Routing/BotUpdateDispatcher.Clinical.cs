@@ -76,6 +76,13 @@ internal sealed partial class BotUpdateDispatcher
                 return;
             }
 
+            if (ClinicalDialoguePolicy.GetSocialReply(trimmedText) is { } reply)
+            {
+                _ = await ActiveTransport.SendTextMessageAsync(
+                    update.ChatId, activeRoute.MessageThreadId, reply, protectContent: true, ct: ct).ConfigureAwait(false);
+                return;
+            }
+
             await RunSpecialtyClinicalTurnAsync(
                 update.ChatId,
                 activeRoute.MessageThreadId,
@@ -99,12 +106,12 @@ internal sealed partial class BotUpdateDispatcher
         int messageThreadId,
         string detectedLocale)
     {
+        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(chatId, 0);
+        TopicPatientRouteRecord.ValidateThreadAssignment(messageThreadId, TopicPurpose.Clinical, patient.Relationship);
         PatientExecutionScope executionScope = new(
             userId: userId,
             patientId: patient.PatientId,
             relationship: patient.Relationship,
-            telegramChatId: chatId,
-            messageThreadId: messageThreadId,
             dateOfBirth: patient.DateOfBirth,
             sexAtBirth: patient.SexAtBirth,
             detectedTurnLanguage: detectedLocale,
@@ -207,9 +214,18 @@ internal sealed partial class BotUpdateDispatcher
         string headerLine = BotLocalizedTextCatalog.FormatPatientContextHeader(detectedLocale, activePatient, initialAge, TopicPurpose.Clinical);
         IElicitationBridge elicitationBridge = _elicitationCoordinator.CreateScopedBridge(ActiveTransport, chatId, threadId, senderUserId, headerLine);
 
-        ClinicalTurnResultDto turnResult = await _clinicalOrchestrator
-            .ExecuteTurnAsync(clinicalScope, trimmedText, elicitationBridge, knownPatientNames, activePersona, draft, imageAttachments, turnCt)
-            .ConfigureAwait(false);
+        ClinicalConversationState? previous = await ReadConversationAsync(userId, claimedJob, turnCt).ConfigureAwait(false);
+        var request = new ClinicalConversationRequest(trimmedText)
+        {
+            Clarification = elicitationBridge,
+            KnownPatientNames = knownPatientNames,
+            PreferredPersona = activePersona,
+            Progress = draft,
+            Images = imageAttachments,
+            SupportsForms = _miniAppOptions.IsConfigured,
+            PreviousConversation = previous,
+        };
+        ClinicalConversationResponse turnResult = await _clinicalOrchestrator.RespondAsync(clinicalScope, request, turnCt).ConfigureAwait(false);
 
         if (turnResult.PendingIntakeForm is { } pendingIntake
             && await TryParkAndDeliverClinicalIntakeMiniAppAsync(userId, activePatient, claimedJob, turnResult, pendingIntake, activePersona, detectedLocale, nowUtc, draft, turnCt).ConfigureAwait(false))
@@ -219,18 +235,12 @@ internal sealed partial class BotUpdateDispatcher
 
         PatientProfile latestPatient = await clinicalScope.GetPatientProfileAsync(turnCt).ConfigureAwait(false);
         ExactClinicalAge latestAge = latestPatient.GetCurrentAge(_timeProvider);
-        string formattedMarkdown = RichMessageFormatter.FormatClinicalTurnMarkdown(latestPatient, latestAge, turnResult, detectedLocale);
-
-        string[] chartLoincCodes = turnResult.Advice.RequestedCharts?
-            .Select(static c => c.LoincCode?.Value)
-            .OfType<string>()
-            .Where(static v => !string.IsNullOrWhiteSpace(v))
-            .ToArray() ?? [];
+        string formattedMarkdown = RichMessageFormatter.FormatClinicalTurnMarkdown(latestPatient, latestAge, turnResult.Reply);
 
         _ = await StageAndDeliverOutboxAsync(
             userId,
             claimedJob,
-            new DurableOutboxPayload(formattedMarkdown, chartLoincCodes),
+            DurableOutboxPayload.FromClinicalReply(formattedMarkdown, turnResult, nowUtc),
             draft,
             turnCt).ConfigureAwait(false);
     }
@@ -531,7 +541,7 @@ internal sealed partial class BotUpdateDispatcher
         ClinicalDocumentRecord documentRecord = BuildVerifiedDocumentRecord(
             documentId, targetPatient.PatientId, savedBlob, mimeType, originalFilename, extracted, totalExtracted, matchMode, nowUtc);
         await _medicalVault.CommitVerifiedDocumentWithObservationsAsync(account.UserId, documentRecord, observations, ct).ConfigureAwait(false);
-        await AppendDocumentVerifiedAuditAsync(account.UserId, chatId, targetThreadId, targetPatient.PatientId, matchMode, nowUtc, ct).ConfigureAwait(false);
+        await OnDocumentVerifiedAsync(account.UserId, chatId, targetThreadId, targetPatient.PatientId, matchMode, nowUtc, ct).ConfigureAwait(false);
 
         if (ingestStartTs is long startTs)
         {
@@ -646,7 +656,7 @@ internal sealed partial class BotUpdateDispatcher
             IngestedAtUtc: nowUtc,
             ExtractedRedactedText: string.IsNullOrWhiteSpace(extracted.RedactedFullText) ? null : extracted.RedactedFullText);
 
-    private Task<long> AppendDocumentVerifiedAuditAsync(
+    private async Task OnDocumentVerifiedAsync(
         Guid userId,
         long chatId,
         int threadId,
@@ -662,7 +672,7 @@ internal sealed partial class BotUpdateDispatcher
             _ => SecurityAuditEventType.PdfIdentityVerified,
         };
 
-        return _controlPlane.AppendSecurityAuditEventAsync(
+        _ = await _controlPlane.AppendSecurityAuditEventAsync(
             new NewSecurityAuditEvent(
                 OccurredAtUtc: nowUtc,
                 EventType: auditType,
@@ -672,7 +682,8 @@ internal sealed partial class BotUpdateDispatcher
                 TelegramChatId: chatId,
                 MessageThreadId: threadId,
                 PatientId: patientId),
-            ct);
+            ct).ConfigureAwait(false);
+        await QueuePatientSummaryAsync(userId, patientId, chatId, ct).ConfigureAwait(false);
     }
 
     [SuppressMessage("Major Code Smell", "S107:Methods should not have too many parameters", Justification = "Internal quarantine staging and resolution keyboard builder.")]

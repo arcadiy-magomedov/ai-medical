@@ -176,7 +176,7 @@ public sealed class GpVerifierAndTelemetryTests : IDisposable
                 [], SexAtBirth.Female, new DateOnly(1986, 7, 19), null, [], [], false, now, now, IsDemographicsConfirmed: true),
             ct).ConfigureAwait(false);
 
-        PatientExecutionScope exec = new(userId, patient.PatientId, PatientRelationship.Self, 9100L, 0, patient.DateOfBirth, patient.SexAtBirth, "en", true);
+        PatientExecutionScope exec = new(userId, patient.PatientId, PatientRelationship.Self, patient.DateOfBirth, patient.SexAtBirth, "en", true);
         return (userId, patient, new SqlitePatientClinicalScope(exec, factory, _workspace.Clock), vault, blobStore, km);
     }
 

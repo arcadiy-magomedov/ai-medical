@@ -48,6 +48,13 @@ public interface IBackgroundJobRepository
         Guid jobId,
         CancellationToken ct);
 
+    /// <summary>Reads the last successfully delivered clinical outbox preceding a job in the same patient and chat compartment.</summary>
+    /// <param name="userId">Owning vault.</param>
+    /// <param name="jobId">Accepted clinical job that bounds the history, including on replay.</param>
+    /// <param name="ct">Cancellation token.</param>
+    /// <returns>Previous verified outbox JSON, or null for a new conversation.</returns>
+    Task<string?> GetPrecedingClinicalOutboxAsync(Guid userId, Guid jobId, CancellationToken ct);
+
     /// <summary>
     /// Atomically claims a specific runnable job (queued, ready-to-deliver, or expired-lease running) and increments <c>LeaseGeneration</c>.
     /// </summary>

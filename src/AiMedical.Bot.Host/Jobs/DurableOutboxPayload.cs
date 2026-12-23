@@ -1,3 +1,5 @@
+using AiMedical.Harness.Clinical;
+
 namespace AiMedical.Bot.Host.Jobs;
 
 /// <summary>
@@ -16,4 +18,25 @@ internal sealed record DurableOutboxPayload(
     bool ProtectContent = true,
     string? WebAppButtonText = null,
     string? WebAppLaunchUrl = null,
-    Guid? AttachedUiSessionId = null);
+    Guid? AttachedUiSessionId = null)
+{
+    /// <summary>Private checkpoint; only completed deliveries can seed a subsequent turn.</summary>
+    public ClinicalConversationState? Conversation { get; init; }
+
+    /// <summary>Identifier of a private plan preparation job created only when the question is delivered.</summary>
+    public Guid? ReviewJobId { get; init; }
+
+    internal static DurableOutboxPayload FromClinicalReply(string markdown, ClinicalConversationResponse result, DateTimeOffset nowUtc)
+    {
+        string[] charts = result.Reply.RequestedCharts
+            .Select(static c => c.LoincCode?.Value)
+            .OfType<string>()
+            .Where(static code => !string.IsNullOrWhiteSpace(code))
+            .ToArray();
+        return new DurableOutboxPayload(markdown, charts)
+        {
+            Conversation = result.Conversation,
+            ReviewJobId = result.PrepareReview ? Domain.Primitives.UuidV7.NewUuidV7(nowUtc) : null,
+        };
+    }
+}

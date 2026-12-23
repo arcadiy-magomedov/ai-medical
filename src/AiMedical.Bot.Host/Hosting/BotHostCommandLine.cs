@@ -440,6 +440,7 @@ internal static partial class BotHostCommandLine
             Mode = mode,
             BaseUrl = NullIfBlank(GetEnv(env, "AIMED__INFERENCE__BASEURL")),
             Model = NullIfBlank(GetEnv(env, "AIMED__INFERENCE__MODEL")) ?? defaultPrimaryModel,
+            DialogueModel = NullIfBlank(GetEnv(env, "AIMED__INFERENCE__DIALOGUEMODEL")),
             ExtractionVisionModel = NullIfBlank(GetEnv(env, "AIMED__INFERENCE__EXTRACTIONVISIONMODEL")),
             VerifierBaseUrl = NullIfBlank(GetEnv(env, "AIMED__INFERENCE__VERIFIERBASEURL")),
             VerifierModel = NullIfBlank(GetEnv(env, "AIMED__INFERENCE__VERIFIERMODEL")) ?? defaultVerifierModel,

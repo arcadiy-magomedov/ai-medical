@@ -60,7 +60,7 @@ public sealed class MultimodalClinicalVisionTests : IDisposable
         Assert.Contains("topical steroid", reply, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain("unavailable", reply, StringComparison.OrdinalIgnoreCase);
         Assert.Empty(Directory.EnumerateFiles(vaultDir, "*.png", SearchOption.AllDirectories));
-        await AssertStoredClinicalPhotoDocumentAsync(graph, factory, userId, clinicalThreadId, ct).ConfigureAwait(true);
+        await AssertStoredClinicalPhotoDocumentAsync(graph, factory, userId, ct).ConfigureAwait(true);
     }
 
     private EvidenceChunk CreateDermatologyGuidelineChunk() =>
@@ -94,12 +94,11 @@ public sealed class MultimodalClinicalVisionTests : IDisposable
         DisposableHostGraph graph,
         SqlCipherConnectionFactory factory,
         Guid userId,
-        int clinicalThreadId,
         CancellationToken ct)
     {
         PatientProfile self = Assert.Single(await graph.VaultRepo.ListHouseholdPatientsAsync(userId, false, ct).ConfigureAwait(false));
         var scope = new SqlitePatientClinicalScope(
-            new PatientExecutionScope(userId, self.PatientId, PatientRelationship.Self, 8801L, clinicalThreadId, self.DateOfBirth, self.SexAtBirth, "en", self.IsDemographicsConfirmed),
+            new PatientExecutionScope(userId, self.PatientId, PatientRelationship.Self, self.DateOfBirth, self.SexAtBirth, "en", self.IsDemographicsConfirmed),
             factory);
         ClinicalDocumentRecord storedPhotoDoc = Assert.Single(await scope.GetClinicalDocumentsAsync(10, ct).ConfigureAwait(false));
         Assert.Equal("image/png", storedPhotoDoc.MimeType);
@@ -155,7 +154,7 @@ public sealed class MultimodalClinicalVisionTests : IDisposable
 
         PatientProfile self = Assert.Single(await graph.VaultRepo.ListHouseholdPatientsAsync(userId, false, ct).ConfigureAwait(true));
         var scope = new SqlitePatientClinicalScope(
-            new PatientExecutionScope(userId, self.PatientId, PatientRelationship.Self, 8802L, clinicalThreadId, self.DateOfBirth, self.SexAtBirth, "ru", self.IsDemographicsConfirmed),
+            new PatientExecutionScope(userId, self.PatientId, PatientRelationship.Self, self.DateOfBirth, self.SexAtBirth, "ru", self.IsDemographicsConfirmed),
             factory);
         IReadOnlyList<ActiveSeriesObservationRecord> active = await scope
             .QueryActiveSeriesObservationsAsync(null, null, null, int.MaxValue, ct)

@@ -3,9 +3,7 @@ using System.Text;
 using AiMedical.Domain.Clinical;
 using AiMedical.Domain.Observability;
 using AiMedical.Domain.Primitives;
-using AiMedical.Domain.Steward;
 using AiMedical.Domain.Ui;
-using AiMedical.Harness.Abstractions;
 using AiMedical.Harness.Localization;
 using AiMedical.Harness.Security;
 
@@ -13,30 +11,6 @@ namespace AiMedical.Harness.Clinical;
 
 public sealed partial class ClinicalHarnessOrchestrator
 {
-    [System.Diagnostics.CodeAnalysis.SuppressMessage("Major Code Smell", "S107:Methods should not have too many parameters", Justification = "Internal tool context factory forwarding per-turn scope, ledger, and SPEC-13 Mini App bridge.")]
-    private ClinicalScopedToolContext CreateTurnToolContext(
-        IPatientClinicalScope scope,
-        ClinicalTurnLedger ledger,
-        IReadOnlySet<string> knownNames,
-        SpecialistPersonaKind activePersona,
-        string detectedLocale,
-        ITurnProgressSink? progressSink,
-        ClinicalDataDomainAvailability dataAvailability,
-        StewardClinicalPassportDto stewardPassport,
-        IReadOnlyList<AgentImageAttachment>? imageAttachments,
-        IMiniAppIntakeBridge? miniAppIntakeBridge) =>
-        new(scope, ledger, _evidenceProvider, _phiFirewall, _piiScrubber, knownNames, _timeProvider)
-        {
-            OntologyCatalog = _ontologyCatalog,
-            ActivePersona = activePersona,
-            TargetLocale = detectedLocale,
-            ProgressSink = progressSink,
-            AvailableDataDomains = dataAvailability,
-            StewardPassport = stewardPassport,
-            ImageAttachments = imageAttachments,
-            MiniAppIntakeBridge = miniAppIntakeBridge,
-        };
-
     [System.Diagnostics.CodeAnalysis.SuppressMessage("Major Code Smell", "S107:Methods should not have too many parameters", Justification = "Evaluates synchronous vs parked present_intake_form outcomes and mandatory post-intake red-flag re-checks (F5, F12).")]
     private bool TryHandleCapturedIntakeStageOutcome(
         ClinicalScopedToolContext ctx,

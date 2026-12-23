@@ -346,7 +346,7 @@ public sealed class SpecialistReferralAndNutritionistTests : IDisposable
         _ = await vaultRepo.ConfirmPatientDemographicsFromDocumentAsync(userId, patientId, new DateOnly(1988, 3, 20), "Lukas Marek", now, CancellationToken.None).ConfigureAwait(false);
 
         var clinScope = new SqlitePatientClinicalScope(
-            new PatientExecutionScope(userId, patientId, PatientRelationship.Self, 8805L, 1, new DateOnly(1988, 3, 20), SexAtBirth.Male, "en"),
+            new PatientExecutionScope(userId, patientId, PatientRelationship.Self, new DateOnly(1988, 3, 20), SexAtBirth.Male, "en"),
             factory,
             clock);
         _ = await clinScope.RecordAnthropometricEntryAsync(

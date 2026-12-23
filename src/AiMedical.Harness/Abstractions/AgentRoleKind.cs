@@ -51,7 +51,10 @@ public enum AgentRoleKind
     ClinicalVisionIntake = 10,
 
     /// <summary>
-    /// Single-call internally routed clinical specialist consultation agent (<see cref="Clinical.InternalSpecialistRouter"/>).
+    /// Management reasoning agent with internal specialist routing (<see cref="Clinical.InternalSpecialistRouter"/>).
     /// </summary>
     ClinicalConsultation = 11,
+
+    /// <summary>Low-latency dialogue, targeted record lookup and escalation to clinical management.</summary>
+    ClinicalDialogue = 12,
 }

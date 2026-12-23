@@ -848,6 +848,7 @@ internal static class TestDoubles
             string locale = LanguageMirroringService.NormalizeLocale(req.TargetLocale);
             object result = req.Role switch
             {
+                AgentRoleKind.ClinicalDialogue => new ClinicalDialogueDecisionDto(true, null, []),
                 AgentRoleKind.ClinicalConsultation or AgentRoleKind.ClinicalSynthesis =>
                     BuildDefaultGroundedClinicalAdvice(evidenceProvider.ConfiguredChunks[0], locale, req.ScrubbedUserPrompt),
                 AgentRoleKind.ClinicalTriageRouter => new ClinicalTriagePlanDto(false, null, [], false, null, [ClinicalSpecialistKind.EndocrinologyMetabolic], ["chronic kidney disease eGFR KDIGO guideline"]),
@@ -885,7 +886,7 @@ internal static class TestDoubles
                     new ClinicalClaimDto(
                     ClaimId: claimId,
                     Section: ClinicalAdviceSection.Labs,
-                    Kind: ClinicalClaimKind.GuidelineRecommendation,
+                    Kind: chunkPresentInPrompt ? ClinicalClaimKind.GuidelineRecommendation : ClinicalClaimKind.PatientObservation,
                     Statement: statement,
                     LabObservationIds: [],
                     CalculationProvenanceIds: calcProvId is not null ? [calcProvId] : [],
